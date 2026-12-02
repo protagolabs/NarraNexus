@@ -65,14 +65,22 @@ def _shell_env(ctx: ToolContext) -> dict[str, str]:
     return env
 
 
-#: Ceiling on the command output one call returns, counted in BYTES the
-#: command wrote (decoded, that is at most as many characters). The
-#: exit-code line is appended after it, and on failure ``as_text`` puts
-#: the ERROR line in front of it. Same number as the old character cap,
-#: but bytes: the capture can then be bounded before decoding, and bytes
-#: track token cost more closely than characters. The effect is that
-#: CJK-heavy output (3 bytes a character) keeps about a third as many
-#: characters as it did under the character cap.
+#: Ceiling on the command output one call returns. It bounds the BYTES
+#: THE COMMAND WROTE that are kept, the elision marker included in the
+#: budget. The rendered text has at most this many characters, always;
+#: for valid UTF-8 it is also at most this many bytes. Output that is not
+#: valid UTF-8 renders at most one U+FFFD (3 bytes encoded) per
+#: undecodable byte, so its encoded size can reach 3x the ceiling — as
+#: on dev, which capped characters. So this is not a payload ceiling for
+#: non-UTF-8 output.
+#:
+#: Intent: a token budget, about 15K tokens of ASCII output. Bytes rather
+#: than characters because the capture can then be bounded before
+#: decoding, and bytes track token cost more closely. CJK text takes
+#: about 3 bytes a character, so CJK-heavy output keeps about a third as
+#: many characters as under the old 60_000-character cap. The exit-code
+#: line is appended after the output, and on failure ``as_text`` puts the
+#: ERROR line in front of it.
 _MAX_OUTPUT_BYTES = 60_000
 _ELISION = (
     "\n[{elided} of {total} bytes elided from the middle; redirect the "
@@ -136,7 +144,9 @@ async def bash(call_id: str, args: dict, ctx: ToolContext) -> ToolResult:
     except asyncio.TimeoutError:
         _kill_group(process.pid)
         # What the command printed before the kill is often why it hung.
-        with contextlib.suppress(asyncio.TimeoutError):
+        # Best effort: a drain that times out or hits a pipe error must not
+        # cost the timeout reason and the output already captured.
+        with contextlib.suppress(asyncio.TimeoutError, OSError):
             await asyncio.wait_for(_read_into(process, capture), _DRAIN_AFTER_KILL_S)
         await process.wait()
         return ToolResult(
@@ -172,10 +182,10 @@ class _OutputCapture:
 
     Memory does not grow with the output: between reads it holds at most
     twice the ceiling, however much a command prints, and the byte count
-    stays exact. Bytes are decoded only once, at
-    render time, so a character split across reads stays whole; a
-    character cut by the head/tail seam is dropped whole and counted as
-    elided, never turned into U+FFFD.
+    stays exact. Bytes are decoded only once, at render time, so a
+    character split across reads stays whole; a character cut by the
+    head/tail seam is dropped whole and counted as elided, never turned
+    into U+FFFD.
 
     Both ends matter: the head says what ran, the tail is where a failing
     build or test run prints its error.
@@ -190,6 +200,11 @@ class _OutputCapture:
         self._tail = bytearray()
         self.total = 0
 
+    @property
+    def held_bytes(self) -> int:
+        """Bytes currently kept in memory (head plus rolling tail)."""
+        return len(self._head) + len(self._tail)
+
     def feed(self, chunk: bytes) -> None:
         self.total += len(chunk)
         room = self._limit - len(self._head)
@@ -201,8 +216,12 @@ class _OutputCapture:
             del self._tail[: -self._limit]
 
     def render(self) -> str:
-        """The output text, at most ``limit`` bytes' worth including the
-        elision marker."""
+        """The output text: at most ``limit`` characters, always (each
+        decoded character consumes at least one kept byte, and the marker
+        is ASCII and inside the budget). For valid UTF-8 that is also at
+        most ``limit`` bytes; output that is not valid UTF-8 shows at most
+        one U+FFFD per undecodable byte, so its encoded size can reach 3x
+        ``limit``."""
         if self.total <= self._limit:
             return bytes(self._head).decode("utf-8", errors="replace")
         # Sized with ``elided=total``: the real count has no more digits.
@@ -218,7 +237,9 @@ class _OutputCapture:
 
 
 def _complete_suffix(data: bytes) -> bytes:
-    """``data`` without the continuation bytes its cut start begins with."""
+    """``data`` without the continuation bytes its cut start begins with
+    (in output that is not UTF-8, up to three stray bytes there go the
+    same way, counted as elided)."""
     start = 0
     while start < min(3, len(data)) and 0x80 <= data[start] < 0xC0:
         start += 1

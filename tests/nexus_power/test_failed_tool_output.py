@@ -8,9 +8,11 @@ Runs the real loop with a scripted model over the real dispatcher and the
 real builtin ``bash`` tool, and reads what the NEXT model request carries
 in its tool message: a non-zero exit, a timeout and a killed command all
 keep the command's output next to the error line; a long output, failed
-or successful, keeps its beginning and its end within the same byte
-ceiling, with an exact elided count and bounded memory however much the
-command prints. Guards pin what must not move: ``as_text()`` of a success
+or successful, keeps its beginning and its end within the same ceiling
+(on the bytes the command wrote; the text is bounded in characters, and
+output that is not valid UTF-8 can encode past the ceiling), with an exact
+elided count and bounded memory however much the command prints. A pipe
+error while draining after a timeout kill keeps the timeout and output. Guards pin what must not move: ``as_text()`` of a success
 is byte-identical to the old format (as is a bash output under the
 ceiling — over it, the format is deliberately head + marker + tail), a
 failure without content is still the bare error line, and an MCP
@@ -67,6 +69,9 @@ from narranexus_plugins.frameworks_nexus_power.core._nexus_power_impl.session.tu
 )
 from narranexus_plugins.frameworks_nexus_power.core._nexus_power_impl.tooling.builtin import (
     BuiltinToolset,
+)
+from narranexus_plugins.frameworks_nexus_power.core._nexus_power_impl.tooling.builtin import (
+    shell as shell_module,
 )
 from narranexus_plugins.frameworks_nexus_power.core._nexus_power_impl.tooling.builtin.shell import (
     _MAX_OUTPUT_BYTES,
@@ -213,6 +218,28 @@ async def test_timeout_drain_is_bounded_when_a_detached_process_holds_the_pipe(t
 
 
 @pytest.mark.asyncio
+async def test_a_pipe_error_during_the_drain_keeps_the_timeout_and_the_output(tmp_path, monkeypatch):
+    """The post-kill drain is best effort: an OSError there must not turn
+    the result into a bare channel failure that loses both."""
+    real_read_into = shell_module._read_into
+    calls = []
+
+    async def drain_fails(process, capture):
+        calls.append(None)
+        if len(calls) == 1:  # the main read: real
+            return await real_read_into(process, capture)
+        raise OSError("pipe reset")  # the drain after the kill
+
+    monkeypatch.setattr(shell_module, "_read_into", drain_fails)
+    seen, _ = await _bash(tmp_path, "echo 'before the reset'; exec sleep 30", timeout_s=2)
+    assert len(calls) == 2
+    assert seen == (
+        "ERROR: command timed out after 2s (process group terminated)\n"
+        "before the reset\n"
+    )
+
+
+@pytest.mark.asyncio
 async def test_timeout_with_no_output_is_the_bare_error_line(tmp_path):
     seen, _ = await _bash(tmp_path, "sleep 5", timeout_s=1)
     assert seen == "ERROR: command timed out after 1s (process group terminated)"
@@ -276,7 +303,7 @@ def test_capture_memory_is_bounded_by_the_ceiling():
     capture = _OutputCapture(limit=1_000)
     for i in range(10_000):
         capture.feed(bytes([65 + i % 26]) * 977)
-        assert len(capture._head) + len(capture._tail) <= 2_000
+        assert capture.held_bytes <= 2_000
     assert capture.total == 10_000 * 977
     text = capture.render()
     assert len(text.encode()) <= 1_000
@@ -310,6 +337,93 @@ def test_the_head_tail_seams_drop_cut_characters_whole():
         kept = len(text[: notice.start()].encode()) + len(text[notice.end():].encode())
         assert kept + int(notice.group(1)) == len(data) == int(notice.group(2))
         assert text[: notice.start()].strip("é") == "" and text[notice.end():].strip("😀") == ""
+
+
+# ---- output that is not valid UTF-8 -------------------------------------
+#
+# The ceiling bounds kept BYTES of what the command wrote; the rendered
+# text is bounded in CHARACTERS. Undecodable bytes become U+FFFD (3 bytes
+# encoded), so for such output the encoded text can exceed the ceiling.
+
+_NOTICE = re.compile(r"\n\[(\d+) of (\d+) bytes elided[^\]]*\]\n")
+
+
+def _render(data: bytes, limit: int, step: int = 7) -> str:
+    capture = _OutputCapture(limit=limit)
+    for i in range(0, len(data), step):
+        capture.feed(data[i:i + step])
+    return capture.render()
+
+
+def _split(text: str) -> tuple[str, int, int, str]:
+    [notice] = list(_NOTICE.finditer(text))
+    return text[: notice.start()], int(notice.group(1)), int(notice.group(2)), text[notice.end():]
+
+
+def _raw_prefix_len(data: bytes, head: str) -> int:
+    """How many leading bytes of ``data`` decode to exactly ``head``."""
+    [k] = [k for k in range(len(head), min(len(data), 4 * len(head)) + 1)
+           if data[:k].decode("utf-8", errors="replace") == head]
+    return k
+
+
+def _raw_suffix_len(data: bytes, tail: str) -> int:
+    """How many trailing bytes of ``data`` decode to exactly ``tail``."""
+    [m] = [m for m in range(len(tail), min(len(data), 4 * len(tail)) + 1)
+           if data[len(data) - m:].decode("utf-8", errors="replace") == tail]
+    return m
+
+
+def test_invalid_bytes_under_the_limit_are_char_bounded_not_byte_bounded():
+    limit = 1_000
+    text = _render(bytes([0x80]) * limit, limit)  # exactly at the limit: no cut
+    assert text == "\ufffd" * limit
+    assert len(text) == limit
+    assert len(text.encode()) == 3 * limit  # locked: not a payload ceiling
+
+
+def test_invalid_bytes_over_the_limit_keep_exact_raw_byte_accounting():
+    limit = 1_000
+    data = bytes([0x80]) * 50_000
+    text = _render(data, limit)
+    head, elided, total, tail = _split(text)
+    assert len(text) <= limit
+    assert set(head) == {"\ufffd"} and set(tail) == {"\ufffd"}
+    # A lone continuation byte decodes to exactly one U+FFFD, so the kept
+    # raw bytes can be counted from the text.
+    assert len(head) + elided + len(tail) == total == len(data)
+    kept_chars = len(head) + len(tail)
+    assert len(text.encode()) == 3 * kept_chars + (len(text) - kept_chars)
+    assert len(text.encode()) > limit
+
+
+def test_gbk_output_on_both_paths():
+    gbk = ("编译失败：第 3 行缺少分号。" * 400).encode("gbk")
+    limit = 1_000
+    for data in (gbk[:limit], gbk[:limit - 1], gbk):
+        text = _render(data, limit)
+        assert len(text) <= limit
+        assert len(text.encode()) <= 3 * limit
+        if len(data) <= limit:
+            assert text == data.decode("utf-8", errors="replace")
+            continue
+        head, elided, total, tail = _split(text)
+        assert total == len(data)
+        assert _raw_prefix_len(data, head) + elided + _raw_suffix_len(data, tail) == total
+
+
+def test_literal_replacement_characters_in_valid_output_are_kept():
+    """U+FFFD that the command itself printed (valid UTF-8, EF BF BD) is
+    content, not seam residue: it survives on both sides of the cut."""
+    text = "ok \ufffd é 😀\n" * 3_000
+    data = text.encode()
+    for limit in range(400, 420):
+        out = _render(data, limit, step=5)
+        head, elided, total, tail = _split(out)
+        assert len(out.encode()) <= limit
+        assert text.startswith(head) and text.endswith(tail)
+        assert "\ufffd" in head and "\ufffd" in tail
+        assert len(head.encode()) + elided + len(tail.encode()) == total == len(data)
 
 
 @pytest.mark.asyncio
