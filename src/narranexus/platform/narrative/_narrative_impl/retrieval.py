@@ -325,7 +325,6 @@ class NarrativeRetrieval:
                 best_score=best_score,
                 scores=all_scores,
                 retrieval_method=retrieval_method,
-                # evermemos_memories removed — EverMemOS decoupled from narrative selection
             )
 
         if search_results:
@@ -388,7 +387,6 @@ class NarrativeRetrieval:
                 best_score=best_score,
                 scores=all_scores,
                 retrieval_method=retrieval_method,
-                # evermemos_memories removed — EverMemOS decoupled from narrative selection
             )
 
     async def _ensure_default_narratives(self, agent_id: str, user_id: str) -> None:
@@ -1042,7 +1040,6 @@ class NarrativeRetrieval:
                     best_score=best_score,
                     scores=all_scores,
                     retrieval_method=retrieval_method,
-                    # evermemos_memories removed — EverMemOS decoupled from narrative selection
                 )
 
             elif matched_type == "participant":
@@ -1058,7 +1055,6 @@ class NarrativeRetrieval:
                     best_score=best_score,
                     scores=all_scores,
                     retrieval_method=retrieval_method,
-                    # evermemos_memories removed — EverMemOS decoupled from narrative selection
                 )
 
             elif matched_type == "search":
@@ -1079,7 +1075,6 @@ class NarrativeRetrieval:
                     best_score=best_score,
                     scores=all_scores,
                     retrieval_method=retrieval_method,
-                    # evermemos_memories removed — EverMemOS decoupled from narrative selection
                 )
 
         # 4.5 (C-1) "No durable topic" — a verdict about the TURN, not a

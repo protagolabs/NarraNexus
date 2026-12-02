@@ -1,6 +1,6 @@
 ---
 code_file: src/narranexus/platform/narrative/models.py
-last_verified: 2026-11-26
+last_verified: 2026-12-02
 stub: false
 ---
 
@@ -255,8 +255,6 @@ Narrative、Event、ConversationSession 三个核心数据结构原本分散在�
 
 `Narrative.main_chat_instance_id` 字段标注为 Deprecated（2026-01-21），保留仅为数据库兼容性，不要在新代码里读写它。
 
-`NarrativeSelectionResult.evermemos_memories` 是 Phase 2 引入的 EverMemOS 缓存透传字段，格式自由度高（`Dict[str, Any]`）。如果 EverMemOS 未启用，这个字段是空 dict，不影响正常流程。
-
 ## Gotcha / 边界情况
 
 `Narrative.is_special` 字段默认是 `"other"`，只有系统预置的 8 个默认 Narrative 会被设为 `"default"`。`ContinuityDetector` 对 default Narrative 有更严格的判断逻辑（一旦用户提到具体话题就切换 Narrative）。如果通过 API 手动创建 Narrative 并设置 `is_special="default"`，会导致这条 Narrative 被连续性检测器异常对待。
@@ -266,8 +264,6 @@ Narrative、Event、ConversationSession 三个核心数据结构原本分散在�
 ## 新人易踩的坑
 
 `ConversationSession` 和 `Narrative` 的关联是单向的：Session 持有 `current_narrative_id`，但 Narrative 里没有"谁的 session"字段。查"某用户的当前 Narrative"要通过 SessionService，不要去查 Narrative 表。
-
-`NarrativeSearchResult` 的 `episode_summaries` 和 `episode_contents` 是 EverMemOS 的专有字段，在纯向量检索路径下始终为空列表，不代表 Narrative 没有事件。
 
 ## 2026-09-04 · `TriggerType` is open (batch 4e)
 

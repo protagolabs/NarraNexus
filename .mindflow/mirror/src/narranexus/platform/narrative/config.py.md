@@ -1,6 +1,6 @@
 ---
 code_file: src/narranexus/platform/narrative/config.py
-last_verified: 2026-11-26
+last_verified: 2026-12-02
 stub: false
 ---
 
@@ -207,7 +207,7 @@ Narrative 检索、连续性判断、embedding 更新是计算密集型操作，
 
 ## 上下游关系
 
-**被谁用**：`_narrative_impl/retrieval.py` 读 `NARRATIVE_MATCH_HIGH_THRESHOLD`、`NARRATIVE_SEARCH_TOP_K`、`EVERMEMOS_*` 系列参数；`_narrative_impl/updater.py` 读 `NARRATIVE_LLM_UPDATE_MODEL`、`EMBEDDING_UPDATE_INTERVAL`；`_narrative_impl/continuity.py` 读 `CONTINUITY_LLM_MODEL`；`_event_impl/processor.py` 读 `MAX_RECENT_EVENTS`、`MAX_RELEVANT_EVENTS`；`session_service.py` 读 `SESSION_TIMEOUT`。
+**被谁用**（2026-12-02 按 `config.<常量>` grep 核对）：`_narrative_impl/retrieval.py` 读 `NARRATIVE_SEARCH_TOP_K`、`NARRATIVE_POOL_LIMIT`、`NARRATIVE_MATCH_RAW_FLOOR`、`NARRATIVE_MATCH_MARGIN_RATIO`、`NARRATIVE_MATCH_USE_LLM`、`NARRATIVE_DEFAULT_BUCKETS_ENABLED`、`SUMMARY_MAX_LENGTH`、`DESCRIPTION_MAX_LENGTH`；`_narrative_impl/_retrieval_llm.py` 读 `NARRATIVE_JUDGE_LLM_*`；`_narrative_impl/continuity.py` 读 `CONTINUITY_LLM_MODEL`、`CONTINUITY_LLM_REASONING_EFFORT`；`_narrative_impl/updater.py` 读 `NARRATIVE_LLM_UPDATE_*`、`DESCRIPTION_MAX_LENGTH`；`_narrative_impl/crud.py` 读 `DESCRIPTION_MAX_LENGTH`；`_narrative_impl/anchor_rules.py` 读 `NARRATIVE_DEFAULT_BUCKETS_ENABLED`；`_narrative_impl/merged_router.py` 读 `NARRATIVE_DECISION_*`、`MERGED_PREV_RESPONSE_MAX_CHARS`、`MERGED_QUERY_MAX_CHARS`；`_narrative_impl/merged_select.py` 读 `MERGED_MENU_SIZE`、`MERGED_PARTICIPANT_MAX_CANDIDATES`；`narrative_service.py` 读 `NARRATIVE_MERGED_ROUTING_ENABLED`、`NARRATIVE_SHADOW_POOL_RECORD`、`NARRATIVE_MATCH_RAW_FLOOR`、`FAST_ANCHOR_OVERRIDE_FLOOR`、`MAX_NARRATIVES_IN_CONTEXT`；`_event_impl/processor.py` 与 `context_runtime/context_runtime.py` 读 `MAX_RECENT_EVENTS`、`MAX_EVENTS_IN_CONTEXT`。
 
 **依赖谁**：无外部依赖，纯 Python 类。文件末尾导出单例 `config = NarrativeConfig()`，调用方通过 `from .config import config` 获取。
 
@@ -216,8 +216,6 @@ Narrative 检索、连续性判断、embedding 更新是计算密集型操作，
 所有参数都有行内注释解释推荐值、调参建议和适用场景，这是刻意的——这个文件就是系统的"调参手册"，不依赖外部文档。
 
 `NARRATIVE_LLM_UPDATE_INTERVAL` 2026-07-24 起就在这里（NarrativeConfig 类属性）——包根那个只剩单常量的全局 config.py 已删除，narrative 是它唯一的消费者，「全局/局部」的历史分工不复存在。
-
-`EVERMEMOS_ENABLED = False` 现在是默认值——云端部署目前没有运行 EverMemOS 服务，开着会让 backend 在每次 hook 写入时打 ConnectError。打开前先确保 EverMemOS 服务已经跑起来；retrieval.py 在禁用时直接走纯向量检索路径，不会触碰 HTTP 客户端。配套的 belt-and-suspenders 在 `utils/evermemos/client.py:get_evermemos_client` 里——禁用时返回 no-op stub，覆盖那些没显式 gate 的调用方。
 
 `ENABLE_HIERARCHICAL_STRUCTURE = False` 和 `ENABLE_AUTO_SPLIT = False` 是 Phase 2 预留的功能开关，目前代码里没有对应实现，改成 True 没有效果。
 

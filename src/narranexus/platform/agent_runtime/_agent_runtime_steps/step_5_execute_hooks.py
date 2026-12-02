@@ -126,7 +126,7 @@ def build_after_execution_params(ctx: "RunContext") -> HookAfterExecutionParams:
         ),
         ctx_data=execution_result.ctx_data,
         instance=current_instance,
-        # Narrative-related (for MemoryModule writes)
+        # Live Event / main Narrative objects for hooks
         event=ctx.event,
         narrative=current_narrative,
     )

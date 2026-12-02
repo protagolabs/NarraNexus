@@ -1,8 +1,15 @@
 ---
 code_file: scripts/release/build-desktop.sh
-last_verified: 2026-09-11
+last_verified: 2026-12-02
 stub: false
 ---
+
+## 2026-12-02 — one stale rsync exclude dropped
+
+Step 4's project-source rsync no longer carries an `--exclude` for the state
+directory of a retired external memory service (nothing in the repo creates
+that directory any more; its `.gitignore` entry went in the same commit). The
+category comment above the rsync was updated to match.
 
 # scripts/release/build-desktop.sh — macOS DMG 构建
 

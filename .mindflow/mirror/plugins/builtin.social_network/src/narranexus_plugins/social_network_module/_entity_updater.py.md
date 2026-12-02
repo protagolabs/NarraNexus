@@ -1,6 +1,6 @@
 ---
 code_file: plugins/builtin.social_network/src/narranexus_plugins/social_network_module/_entity_updater.py
-last_verified: 2026-08-25
+last_verified: 2026-12-02
 ---
 
 ## 2026-08-24 — 八处静默吞异常改为「可分辨 + 可上报」
@@ -161,4 +161,4 @@ agent_framework 的 embedding 工具（该子系统现已整体移除）。
 
 ## 新人易踩的坑
 
-- 这里所有 LLM 调用都是 `await` 的异步调用，但 `after_turn` 本身是异步的且是 fire-and-forget 风格（见 `MemoryModule` 的类似模式）。如果 LLM API 超时，这里的错误会被上层的 try/except 静默捕获，实体更新失败但不影响主流程。
+- 这里所有 LLM 调用都是 `await` 的异步调用，但 `after_turn` 本身是异步的且是 fire-and-forget 风格。如果 LLM API 超时，这里的错误会被上层 `HookManager.after_turn` 的 try/except 捕获成 `HookExecutionError` 并记日志，实体更新失败但不影响主流程。

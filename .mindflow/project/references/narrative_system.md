@@ -38,16 +38,15 @@ Narrative 是一个**有状态的对话容器**，代表用户在某个 Agent �
 - **关键洞察**：对话连续性 != 同一 Narrative。用户可能连续对话但切换了话题。
 - Default Narrative 的边界非常严格——任何涉及具体对象或任务的提及都会触发切换。
 
-### Phase 2 — Top-K 向量检索（Retrieval）
+### Phase 2 — Top-K 关键词检索（Retrieval）
 
 当 Phase 1 判定"不连续"或不存在会话上下文时触发：
 
-- `NarrativeRetrieval.retrieve_top_k()` 执行语义搜索（1536 维 embedding）
-- 同时使用 EverMemOS 的 episode summary 作为兜底补充
+- `NarrativeRetrieval.retrieve_top_k()` 对该 agent 的 Narrative 做 BM25 关键词检索（name + summary + topic_keywords），零向量；分数不够确定时由 LLM unified-match 判定
 - 返回按相关性排序的 Narrative 列表
 - 若无匹配结果 -> 自动创建新 Narrative
 
-最终结果封装为 `NarrativeSelectionResult`，包含 narratives 列表（主 Narrative 在位置 0）、`query_embedding`、选择方法标识。
+最终结果封装为 `NarrativeSelectionResult`，包含 narratives 列表（主 Narrative 在位置 0）、选择方法与检索方式标识（`selection_method` / `retrieval_method`）、`no_durable_topic` 判定。
 
 ## 3. Instance 与 Narrative 的绑定关系
 

@@ -1,6 +1,6 @@
 ---
 code_file: src/narranexus/platform/narrative/narrative_service.py
-last_verified: 2026-11-26
+last_verified: 2026-12-02
 stub: false
 ---
 
@@ -362,7 +362,7 @@ AgentRuntime 在编排流水线时不应该知道"向量检索是怎么做的"�
 
 ## 设计决策
 
-`select()` 的逻辑分两条路：如果 `ContinuityDetector` 判断当前 query 属于 session 里记录的那条 Narrative（连续性为真），就**直接返回那条活跃主 Narrative**（2026-06-04 起：embedding 退役后不再做「补充 Top-K 候选」的向量检索）；如果连续性为假或没有 session，则走 `NarrativeRetrieval.retrieve_top_k()`——**纯 BM25 关键词检索**（name+summary+topic_keywords），低置信度时再由 LLM unified-match 仲裁。整条路径零向量、零 EverMemOS。主 Narrative 强制排在第一位这个设计是有意的，确保 AgentRuntime 的 step_2 在 contextruntime 组装时总能优先渲染主线 events。
+`select()` 的逻辑分两条路：如果 `ContinuityDetector` 判断当前 query 属于 session 里记录的那条 Narrative（连续性为真），就**直接返回那条活跃主 Narrative**（2026-06-04 起：embedding 退役后不再做「补充 Top-K 候选」的向量检索）；如果连续性为假或没有 session，则走 `NarrativeRetrieval.retrieve_top_k()`——**纯 BM25 关键词检索**（name+summary+topic_keywords），低置信度时再由 LLM unified-match 仲裁。整条路径零向量。主 Narrative 强制排在第一位这个设计是有意的：下游一律把 `narrative_list[0]` 当主线（`RunContext.main_narrative`）。
 
 `update_with_event()` 有两个重要 flag：`is_main_narrative` 控制是否做完整的 LLM 动态更新（更新 name、current_summary、topic_keywords），`is_default_narrative` 控制是否只加 event_id 而跳过一切其他更新（default Narrative 是全局共享的兜底分类，不允许被某一次对话"污染"摘要）。
 
