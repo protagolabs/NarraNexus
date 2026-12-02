@@ -8,18 +8,25 @@ stub: false
 
 `test_anthropic_wire_caches_the_history_and_keeps_the_tail_last`：真 projector（带可变尾巴）→ 真
 `plan_cache` → 真 `_wire_messages` → litellm 自己的 `AnthropicConfig.transform_request`（离线），跑三步、
-第三步前改计划；参数化一组历史（用户消息与工具结果）里带伪造 `<system-reminder>` 标签。断言尾巴是线上最后一块
-（user）、历史断点落在尾巴前一块、第 N 步缓存前缀（去掉断点标记后）是第 N+1 步的字节前缀、真标签只出现在尾巴。
+第三步前改计划；参数化三组：无伪造标签 / 用户任务与每步的 assistant 正文、工具结果都带 / 只有第 1 步起的 assistant
+正文与工具结果带（说明句在回合中途出现）。断言尾巴是线上最后一块（user）、历史断点落在尾巴前一块、第 N 步缓存前缀
+（去掉断点标记后）是第 N+1 步的字节前缀、真标签只出现在尾巴、`_ESCAPE_NOTICE` 恰好出现在历史被转义的那几步。
 故意不 mock litellm：bug 正出在 litellm 搬运 system 消息的行为上。另有：
 - `test_history_breakpoint_skips_the_per_step_tail`（纯函数）；
 - OpenAI 路由原样返回同一对象（含伪造标签的文本也不转义）；
 - `test_openai_protocol_card_with_an_anthropic_model_id_keeps_the_tail_as_system`：provider=openai、model
   `anthropic/claude-sonnet-5`（profile 是 breakpoints，正是要测的错配），经 `stream_step` 断言路由前缀是 openai、
   尾巴仍是末尾 system 消息——路由只认协议；
-- `test_anthropic_wire_escapes_forged_reminder_tags`：字符串/text 块、大小写与空格变体都被转义，尾巴自身文本里的
-  标签也转义，线上真标签各只一个且在最后，存储的 messages 不被修改，转义幂等；
-- `test_reminder_escape_is_linear_on_pathological_text`：20 万空格串、2 万个未闭合开头、无名字的长空白串（走快路径，
-  返回同一对象）都得到正确输出；这些输入旧正则要跑几分钟，时间上限 2 s 比线性实现的耗时高三个数量级，不是计时敏感断言；
+- `test_anthropic_wire_escapes_forged_reminder_tags`：user / tool / 带文本的 assistant、字符串/text 块、大小写与空格变体
+  都被转义，尾巴自身文本里的标签也转义，尾巴带说明句，线上真标签各只一个且在最后，存储的 messages 不被修改，转义幂等；
+- `test_anthropic_escape_touches_text_only`：含标签的 tool_call 参数、`reasoning_content`、thinking 块、图片原样上线，
+  只有 assistant 的 text 块被转义；去掉那条消息后请求里没有任何转义，尾巴不带说明句；
+- `test_reminder_escape_is_linear_on_pathological_text`：先跑两种已知平方级写法各自回溯的输入——`<` 后 100 万空格再接
+  一个**不是**标签名的字符（相邻两个 `\s*` 夹 `/?` 会把空白串各种切分；标签名出现在别处，绕过快路径）、10 万个未闭合开头
+  （名字后的 `[^>]*` 每个都扫到串尾）——再跑 20 万空格串和无名字的长空白串（快路径返回同一对象），断言输出。不断言墙上时钟。
+  回退效果已实测：把 `<(?=\s*/?\s*system-reminder\b)`、原写法 `<(\s*/?\s*system-reminder\b[^>]*)>`、
+  `<(?=[\s/]*system-reminder\b[^>]*>)` 任一换回去，这条测试要么失败、要么卡住几分钟：两种空白写法 600 s 时仍未跑完
+  （被 timeout 杀掉），`[^>]*` 前瞻写法 322 s 后断言失败；当前实现 0.07 s；
 - `test_anthropic_tail_must_be_text`：非 `str` 尾巴抛 `TypeError`。
 
 ## 2026-09-10（B-03）— 思考地板、clamp 顺序、`floor_multiplier`

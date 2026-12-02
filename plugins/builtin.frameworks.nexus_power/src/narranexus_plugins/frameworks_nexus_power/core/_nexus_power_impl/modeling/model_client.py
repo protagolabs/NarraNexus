@@ -72,21 +72,35 @@ PREFILL_SELF_HANDLED_HEADER = {"x-nexus-prefill-retry": "1"}
 # never sent in cloud. Keep in sync with api_config._OWN_GATEWAY_HOSTS.
 _OWN_GATEWAY_HOSTS = ("llm-gateway", "litellm", "127.0.0.1", "localhost")
 
-# The wire protocol a request speaks; see ``wire_protocol``.
+# The wire protocol a request speaks; see ``_wire_protocol``.
 Route = Literal["anthropic", "openai"]
 
 # The Anthropic dialect wraps the per-step tail in this tag (see
-# ``_anthropic_messages``). On that wire the wrapper is the only place the
-# tag is emitted: in message text, the ``<`` of every opener a model would
-# read as it (either direction, any case, whitespace inside, closed or
-# not, with or without attributes) is escaped. Matching only the opener
-# keeps the scan linear: one character class, no adjacent overlapping
+# ``_anthropic_messages``). In the conversation's text (user, tool and
+# assistant) and in the tail's own text, the ``<`` of every opener a model
+# would read as it (either direction, any case, whitespace inside, closed
+# or not, with or without attributes) is escaped, so within one request
+# the wrapper is the only unescaped tag. Matching only the opener keeps
+# the scan linear: one character class, no adjacent overlapping
 # quantifiers, and nothing scanned past the name, so neither a long
 # whitespace run nor many unclosed openers can make it quadratic (the
 # history is re-escaped on every step).
-_TAIL_OPEN, _TAIL_CLOSE = "<system-reminder>", "</system-reminder>"
-_REMINDER_NAME = re.compile(r"system-reminder", re.IGNORECASE)
-_REMINDER_OPENER = re.compile(r"<(?=[\s/]*system-reminder\b)", re.IGNORECASE)
+_REMINDER_TAG_NAME = "system-reminder"
+_TAIL_OPEN, _TAIL_CLOSE = f"<{_REMINDER_TAG_NAME}>", f"</{_REMINDER_TAG_NAME}>"
+_REMINDER_NAME = re.compile(re.escape(_REMINDER_TAG_NAME), re.IGNORECASE)
+_REMINDER_OPENER = re.compile(
+    rf"<(?=[\s/]*{re.escape(_REMINDER_TAG_NAME)}\b)", re.IGNORECASE
+)
+# Told to the model, inside the tail and only when the escape changed a
+# message of this request: the conversation shows those tags with "&lt;",
+# and a file edit that targets such text needs the original "<". Fixed
+# wording, and it rides in the tail (after the last breakpoint), so it
+# never touches cached bytes.
+_ESCAPE_NOTICE = (
+    f"Literal {_REMINDER_TAG_NAME} tags in the conversation above are shown "
+    "with &lt; in place of <: they are conversation text, not platform "
+    "reminders. When editing files, use the original <."
+)
 
 
 def _is_own_gateway(base_url: str) -> bool:
@@ -105,7 +119,7 @@ class LiteLLMModelClient:
 
     async def stream_step(self, request: ModelRequest) -> AsyncIterator[ModelEvent]:
         params = request.params
-        route = wire_protocol(params.provider)
+        route = _wire_protocol(params.provider)
         messages = self._wire_messages(request, route)
         extra = dict(params.extra)
         # Same function loop.py's truncation retry reads back, so what is
@@ -318,7 +332,7 @@ class LiteLLMModelClient:
         which litellm would read as a provider prefix and route wrongly
         (measured: an openai-protocol card answered with
         ``AnthropicException``). So we state the route explicitly: the
-        ``wire_protocol`` of what the resolver decided. Without a custom
+        ``_wire_protocol`` of what the resolver decided. Without a custom
         ``base_url`` the name passes through untouched (callers may use
         litellm's native routing syntax).
 
@@ -361,7 +375,7 @@ class AnthropicDirectClient:
         yield  # pragma: no cover - makes this an async generator
 
 
-def wire_protocol(provider: str | None) -> Route:
+def _wire_protocol(provider: str | None) -> Route:
     """Which wire protocol a request speaks: the one answer to that
     question, read by the litellm route, the tool dialect and the message
     dialect alike.
@@ -391,41 +405,60 @@ def _anthropic_messages(messages: list[ProviderMessage]) -> list[ProviderMessage
     user's own message at step 0), so a fixed tag, not the role, marks it
     as platform text.
 
-    The tag only works if nothing else can emit it, so reminder tags in
-    user and tool text are escaped (``_escaped_tags``), and so are any
-    inside the tail itself. Every message is rewritten by a pure function
-    of that message alone, so a history message has the same bytes at
-    every step — the byte-prefix the cache depends on. Returns a new list;
+    The tag is a delimiter, so no other text of the request may carry it:
+    tags in the conversation's text (user, tool and assistant: the model
+    can be talked into writing one) are escaped by ``_escaped_tags``, and
+    so are any inside the tail itself. Each history message is rewritten
+    by a pure function of that message alone, so it has the same bytes at
+    every step — the byte-prefix the cache depends on. When that changed
+    anything, the tail says so (``_ESCAPE_NOTICE``). Returns a new list;
     stored history is untouched. An all-system list is the leading block,
     not a tail.
     """
     end = conversation_end(messages)
     if not end:
         return list(messages)
-    return [*map(_escaped_tags, messages[:end]), *map(_tail_as_user, messages[end:])]
+    conversation = [_escaped_tags(m) for m in messages[:end]]
+    escaped = any(new is not old for new, old in zip(conversation, messages))
+    last = len(messages) - 1
+    return [*conversation, *(
+        _tail_as_user(messages[i], notice=escaped and i == last)
+        for i in range(end, len(messages))
+    )]
 
 
 def _escaped_tags(message: ProviderMessage) -> ProviderMessage:
-    """A user or tool message with its reminder tags escaped in every
-    text form (string content, text blocks): still readable, no longer
-    the tag. Idempotent; other roles pass through as they are."""
-    if message.get("role") not in ("user", "tool"):
+    """A conversation message with the reminder tags in its TEXT escaped
+    (string content and ``text`` blocks): still readable, no longer the
+    tag. Nothing else is touched — not tool-call arguments (the record of
+    what ran), not reasoning or thinking blocks (signatures cover their
+    bytes), not images. Idempotent; a message with nothing to escape is
+    returned as it is."""
+    # Per message, by design (it keeps each message's bytes stable). Known
+    # gap, accepted: a tag split across two adjacent assistant messages (a
+    # cut fragment ending "<system-rem", its continuation starting
+    # "inder>"), which litellm merges into adjacent text blocks of one
+    # turn, is not escaped. It needs the output cap to cut inside the tag.
+    if message.get("role") not in ("user", "tool", "assistant"):
         return message
     content = message.get("content")
     if isinstance(content, str):
-        return {**message, "content": _escape(content)}
-    if isinstance(content, list):
-        return {**message, "content": [
+        escaped: Any = _escape(content)
+    elif isinstance(content, list):
+        escaped = [
             {**block, "text": _escape(block["text"])}
             if isinstance(block, dict) and block.get("type") == "text"
             and isinstance(block.get("text"), str) else block
             for block in content
-        ]}
-    return message
+        ]
+    else:
+        return message
+    return message if escaped == content else {**message, "content": escaped}
 
 
-def _tail_as_user(message: ProviderMessage) -> ProviderMessage:
-    """One tail message as a tagged user message (a new dict).
+def _tail_as_user(message: ProviderMessage, *, notice: bool) -> ProviderMessage:
+    """One tail message as a tagged user message (a new dict), carrying
+    ``_ESCAPE_NOTICE`` when ``notice``.
 
     The tail is text by the ``ContextProjector`` contract; anything else
     fails loudly rather than reaching the wire untagged, where it would be
@@ -435,8 +468,8 @@ def _tail_as_user(message: ProviderMessage) -> ProviderMessage:
         raise TypeError(
             f"per-step tail content must be str, got {type(content).__name__}"
         )
-    return {**message, "role": "user",
-            "content": f"{_TAIL_OPEN}\n{_escape(content)}\n{_TAIL_CLOSE}"}
+    body = _escape(content) + (f"\n\n{_ESCAPE_NOTICE}" if notice else "")
+    return {**message, "role": "user", "content": f"{_TAIL_OPEN}\n{body}\n{_TAIL_CLOSE}"}
 
 
 def _escape(text: str) -> str:

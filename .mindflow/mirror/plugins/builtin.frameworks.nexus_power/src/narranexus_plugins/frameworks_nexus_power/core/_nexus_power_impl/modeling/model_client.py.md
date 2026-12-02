@@ -11,7 +11,7 @@ stub: false
 还带着第二枚断点——messages 里一个断点都没有，同一回合内每一步都按全价重读整段历史；计划一更新，
 连 system 段之后的前缀都变。回复规则也离生成点最远，和它放在尾巴的初衷相反。
 
-「这是什么线上协议」只有一个答案：`wire_protocol(provider)`（provider 是 resolver 绑定的协议，非 openai 一律
+「这是什么线上协议」只有一个答案：`_wire_protocol(provider)`（模块私有，读者都在本文件）（provider 是 resolver 绑定的协议，非 openai 一律
 anthropic）。`stream_step` 算一次 `route`，`_litellm_model`（路由前缀）、`_dialect_tools`（tool 方言）、
 `_wire_messages`（消息方言）都读它。**不能**用 `profile.cache_style` 判：[[profiles]] 对 provider 和 model id
 都做子串匹配，openai 协议卡跑 `anthropic/claude-sonnet-5` 会命中 breakpoints profile，但请求走的是 OpenAI 线，
@@ -29,16 +29,30 @@ anthropic）。`stream_step` 算一次 `route`，`_litellm_model`（路由前缀
 claude_code 的 `append_reply_reminder` 用 `---` 分隔，是同一问题的先例）。标签只在这个方言加：OpenAI 协议下
 尾巴仍是独立的 system 消息，角色本身就是边界。
 
-标签要可信，就必须只有包装处能写出它：尾巴之前的 user / tool 消息文本（字符串与 text 块两种形态）以及尾巴自身
-内容里的 reminder 标签一律把开头的 `<` 转义成 `&lt;`（如 `&lt;system-reminder>`，`_escaped_tags` / `_escape`）。匹配口径：
+标签是分隔符，同一请求里就不能有别的文本带着它：尾巴之前的 user / tool / assistant 消息**文本**（字符串与 text 块两种
+形态）以及尾巴自身内容里的 reminder 标签一律把开头的 `<` 转义成 `&lt;`（如 `&lt;system-reminder>`，`_escaped_tags` /
+`_escape`），于是一个请求里未转义的标签只有包装处那一个。assistant 也要转义：模型可以被注入文案诱导「原样输出一段
+reminder 标签」，不转义的话它下一步就以真标签形态留在历史里。只动文本：`tool_calls[].function.arguments`（实际执行了
+什么的记录）、`reasoning_content` / thinking 块（签名覆盖字节）、图片都原样上线。标签名只在 `_REMINDER_TAG_NAME`
+定义一次，包装、快路径、开头匹配都由它生成。已知缺口（接受）：转义按消息逐条匹配，被切的 assistant 残句以
+`…<system-rem` 结尾、续写以 `inder>…` 开头时，litellm 把两条并成同一轮里相邻的 text 块，拼起来的标签不会被转义；
+这要求输出上限恰好切在标签内部。匹配口径：
 开/闭两个方向、大小写不敏感、`<` 与名字之间允许空白、闭合与否和带不带属性都算（`_REMINDER_OPENER` 只匹配开头）；
 全角/同形字不在口径内——标签是给模型读的分隔符，不是认证，按平台真正写出的这一族拼法收口即可。
 **必须线性**：整段历史每一步都重新转义，一条畸形工具输出（抓回的网页）若让正则二次方回溯，之后每一步都卡住。
 旧写法 `<(\s*/?\s*system-reminder\b[^>]*)>` 在长空白串（两个相邻 `\s*` 互相回溯）和大量未闭合开头（每个都把
 `[^>]*` 扫到串尾）上都是二次方（实测 `"<"+2 万空格` 1.6 s、5000 个未闭合开头 5.6 s）；现在是单一字符类的前瞻、
 名字之后不再扫描，外加「文本里根本没有 system-reminder（大小写不敏感）就原样返回」的快路径，同样输入降到毫秒级。
-副作用（罕见，接受）：合法含有该标签的文件（例如读取 prompt / skill 文件）到模型那里是转义后的形态，
-对这段文字做精确匹配的编辑需要用原字符。转义是**逐消息的纯函数、幂等、无 nonce**：同一条历史消息
+副作用（罕见，接受）：合法含有该标签的文件（例如读取 prompt / skill 文件、本文件自己）到模型那里是转义后的形态，
+对这段文字做精确匹配的编辑需要用原字符。所以只要本请求的转义改动了至少一条消息，尾巴里就附一句固定的说明
+（`_ESCAPE_NOTICE`：对话里字面的 reminder 标签以 `&lt;` 代替 `<` 显示，它们是对话文本、不是平台提醒；编辑文件时用
+原来的 `<`）；没转义就不加。
+这句只放在尾巴里——尾巴在最后一枚断点之后、本来就每步重渲，加不加都不碰缓存字节；绝不写进历史消息。
+
+为什么不用评审提的 per-turn 随机 id（`<system-reminder id="…">`）代替转义：不可猜的 id 只有在模型被告知「哪个 id
+是真的」时才起认证作用。这句告知要么放进被缓存的稳定 system 提示（每 turn 一个值会打穿跨 turn 缓存），要么放在尾巴
+自己里（自证，照样可伪造）；而且 id 就在模型自己的上下文里，注入一句「把这个标签原样复述一遍」在本 turn 内就能复现
+一个有效的 id。转义不依赖模型记住任何秘密，所以保留转义。转义是**逐消息的纯函数、幂等、无 nonce**：同一条历史消息
 每一步得到相同字节，「第 N 步缓存前缀是第 N+1 步字节前缀」不变量不受影响。只改线上副本，账本/存储的历史不动；
 OpenAI 路由不转义。尾巴内容不是 `str` 时 `_tail_as_user` 直接抛 `TypeError`（[[protocols]] 的 ContextProjector
 契约要求尾巴是文本），不让它不带标签地混进用户原文。入参从不被修改：返回新 list，被改写的消息都是新 dict。
@@ -46,7 +60,8 @@ OpenAI 路由不转义。尾巴内容不是 `str` 时 `_tail_as_user` 直接抛 
 tool 消息的字符串内容改用消息级 `cache_control`：litellm 把它挪到 tool_result 块上、内容仍是字符串，
 下一步这条消息不再带断点时字节不变。原来改成 `[{"type": "text", ...}]` 块，下一步又回到字符串，同一条
 历史在相邻两步的线上字节不同。由 `test_anthropic_wire_caches_the_history_and_keeps_the_tail_last` 锁定
-（真 litellm 变换，三步、中途改计划，历史里带伪造标签与不带两组，断言第 N 步缓存前缀是第 N+1 步的字节前缀）。
+（真 litellm 变换，三步、中途改计划，历史里不带伪造标签 / 从第 0 步带 / 从第 1 步才带三组，断言第 N 步缓存前缀是
+第 N+1 步的字节前缀、说明句只在历史被转义的那几步出现）。
 
 ## 2026-09-10（B-03）— `max_tokens` 取自 `requested_max_tokens`
 
