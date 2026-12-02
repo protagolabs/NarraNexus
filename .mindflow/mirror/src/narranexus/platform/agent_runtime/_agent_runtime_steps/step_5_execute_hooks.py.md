@@ -1,8 +1,15 @@
 ---
 code_file: src/narranexus/platform/agent_runtime/_agent_runtime_steps/step_5_execute_hooks.py
-last_verified: 2026-09-04
+last_verified: 2026-12-02
 stub: false
 ---
+
+## 2026-12-02 — comment on `event=` / `narrative=` corrected
+
+The comment above the `event=` / `narrative=` arguments of
+`HookAfterExecutionParams(...)` named a module that no longer exists. It now
+just says these are the live Event / main Narrative objects handed to hooks.
+No behavior change.
 
 ## 2026-07-30 — 透传 interrupted
 

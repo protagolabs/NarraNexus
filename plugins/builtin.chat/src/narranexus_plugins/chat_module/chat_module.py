@@ -603,8 +603,6 @@ class ChatModule(XYZBaseModule):
             return ctx_data
 
         # ========== 1. Load long-term memory (always from ChatModule DB) ==========
-        # After EverMemOS decoupling: always load from DB. EverMemOS episodes are
-        # provided separately as "Relevant Memory" in the system prompt.
         long_term_messages = []
 
         if self.event_memory_module:

@@ -1,6 +1,6 @@
 ---
 code_dir: src/narranexus/platform/narrative/_narrative_impl/
-last_verified: 2026-11-25
+last_verified: 2026-12-02
 stub: false
 ---
 
@@ -77,9 +77,9 @@ landings 的 `Landing` 是 flag-off 路径也用的返回类型,住这里正是�
 **向上暴露**：通过 `_narrative_impl/__init__.py` 导出 `NarrativeCRUD`、`NarrativeRetrieval`、`NarrativeUpdater`、`InstanceHandler`、`PromptBuilder`、`ContinuityDetector`，供 `NarrativeService` 消费。
 
 **外部依赖**（2026-08-12 核对）：
-- `retrieval.py` 依赖 `memory/_memory_impl/retrieval.py` 的 `bm25_explain` / `bm25_snippet`
+- `retrieval.py` 依赖 `memory/bm25.py` 的 `bm25_explain` / `bm25_snippet`
   （**路由与记忆召回共用同一份 BM25**），`_retrieval_llm.py` 的判官函数，
-  `routing_gate.py` 的闸门。EverMemOS 已解耦，只剩几处 `# evermemos_memories removed` 注释
+  `routing_gate.py` 的闸门
 - `updater.py` 依赖 `narrative/config.py` 的 `config.NARRATIVE_LLM_UPDATE_INTERVAL`；
   embedding 相关依赖已随 2026-06-09 重构移除
 - `continuity.py` 依赖 `agent_framework/adapters/openai_agents.OpenAIAgentsSDK` 做结构化 LLM 调用，并与 `channel/channel_context_builder_base.py` 的 Matrix 模板格式有隐式耦合（`_extract_core_content()` 函数）

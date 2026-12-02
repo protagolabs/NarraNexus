@@ -1,8 +1,15 @@
 ---
 code_file: src/narranexus/platform/narrative/_narrative_impl/retrieval.py
-last_verified: 2026-08-27
+last_verified: 2026-12-02
 stub: false
 ---
+
+## 2026-12-02 — leftover placeholder comments removed
+
+Five `# … removed` placeholder comments inside the
+`NarrativeSelectionResult(...)` constructions (two in `_retrieve_top_k`, three
+in `_llm_unified_match`) were deleted. They marked a result field that was
+removed long ago. No behavior change.
 
 ## 2026-08-26 — `prepare_merged_routing`:合并路由的检索侧入口(复用 `_score_pool`)
 
