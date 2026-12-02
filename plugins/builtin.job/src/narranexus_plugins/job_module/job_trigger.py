@@ -82,6 +82,7 @@ from narranexus.platform.schema.runtime_message import (
 )
 from narranexus.platform.schema.entity_schema import NON_TRANSACTING_USER_STATUSES
 from narranexus.platform.agent_runtime.client import get_agent_runtime_client
+from narranexus.platform.agent_runtime.run_collector import RunCollection
 
 # Utils
 from narranexus.platform.utils import DatabaseClient, get_db_client, utc_now, format_for_llm
@@ -241,6 +242,70 @@ def _is_auth_failure(result: Dict[str, Any]) -> bool:
         return True
     msg = (result.get("error") or "").lower()
     return any(m in msg for m in _AUTH_FAILURE_MARKERS)
+
+
+async def _run_failed(job: JobModel, collection: RunCollection, failure: Dict[str, Any]) -> bool:
+    """Whether a run that reported an error is a FAILED job run.
+
+    ``is_error`` alone over-reports: a non-fatal error after the agent already
+    delivered (``recovered_after_reply``, a recoverable hiccup) used to make
+    the job fail, back off into COOLING, end FAILED after eight, and post
+    "Scheduled task failed" to a room that already had its report. Such a run
+    succeeded — but only when it provably delivered (``_run_delivered``).
+    Severity alone is not trusted: an adapter-caught crash, or claude_code's
+    inline rate-limit / server errors, arrive without a ``fatal`` flag and are
+    labelled recoverable whatever was delivered. Auth / no-quota failures stay
+    failures whatever the severity: they recur every run and must pause.
+    """
+    if collection.is_fatal or _is_no_quota_failure(failure) or _is_auth_failure(failure):
+        return True
+    return not await _run_delivered(job, collection)
+
+
+async def _run_delivered(job: JobModel, collection: RunCollection) -> bool:
+    """Did this run deliver to anyone? Plain text never counts: it reaches
+    nobody (the platform-wide rule), and claude_code's interim narration
+    streams into ``output_text``.
+
+    Two proofs, both exact:
+    - a call to the job source's reply tool, counted when ISSUED even if the
+      tool later failed — the same rule and the same ``MessageSourceRegistry``
+      authority as step_3's ``_has_organic_reply``;
+    - for a room-origin job, a post in the origin room from THIS turn (event
+      id identity, the check ``_deliver_to_origin`` makes) — a ``message_team``
+      report is not a job-source reply tool. Any post the agent made to the
+      origin room in this turn counts (the same assumption
+      ``_deliver_to_origin`` makes); this runs before the platform's own
+      fallback copy or failure notice, so neither can satisfy it.
+    A failed lookup cannot prove delivery, so the run stays failed.
+    """
+    # Imported here like the bus below: the registry is populated at plugin
+    # boot, and the trigger module is imported long before that.
+    from narranexus.platform.channel.message_source_handler import MessageSourceRegistry
+
+    handler = MessageSourceRegistry.get(WorkingSource.JOB.value)
+    if any(handler.is_user_reply_tool(name) for name in collection.tool_calls):
+        return True
+    channel_id = (job.origin_channel_id or "").strip()
+    if (job.origin_source or "").strip() not in JobOrigin.DELIVERABLE or not channel_id:
+        return False
+    try:
+        bus = await _origin_bus()
+        return await bus.has_message_from_turn(channel_id, job.agent_id, collection.event_id or "")
+    except Exception as e:  # noqa: BLE001 - no proof of delivery, so not delivered
+        logger.warning(f"[JobTrigger] room delivery check failed for {job.job_id}: {e}")
+        return False
+
+
+async def _origin_bus() -> Any:
+    """The message bus on the job process's DB. Imported lazily: the job
+    process builds its bus service lazily, and a module-level import would
+    tie job startup to the bus package."""
+    from narranexus.platform.message_bus.local_bus import LocalMessageBus
+    from narranexus.platform.utils.db.db_factory import get_db_client
+
+    db = await get_db_client()
+    return LocalMessageBus(backend=db._backend)
 
 
 # Transient-failure backoff (batch ②, 2026-06-01). A non-quota run failure
@@ -1273,35 +1338,42 @@ class JobTrigger:
             # success=False + the structured error so the Job status
             # downstream (_finalize_job_execution / job.last_error) can
             # record it.
+            recovered_error = None
             if collection.is_error:
-                logger.warning(
-                    f"[JobTrigger] Job {job.job_id} failed: "
-                    f"{collection.error.error_type}: {collection.error.error_message}"
-                )
-                failure_note = (
-                    f"⚠️ Scheduled task failed: {collection.error.error_message}"
-                )
-                # A room-origin job that fails must not leave the room silent.
-                #
-                # The owner-chat path has somewhere to surface this (the job
-                # row, the Jobs panel, `job.last_error`); a room has nothing —
-                # four people watched someone ask for a reminder and would
-                # simply never hear about it again. That is the same broken
-                # hand-off this whole change is about, one surface over, and
-                # the team room already answers it for a fatal turn (see
-                # `message_bus_trigger`'s `turn.fatal` notice: a teammate
-                # cannot tell "not interested" from "broken").
-                await self._deliver_to_origin(
-                    job, failure_note, run_event_id=collection.event_id
-                )
-                return {
+                failure = {
                     "event_id": event_id,
-                    "content": failure_note,
                     "success": False,
                     "error": collection.error.error_message,
                     "error_type": collection.error.error_type,
                     "tool_calls": collection.tool_calls,
                 }
+                if not await _run_failed(job, collection, failure):
+                    recovered_error = (
+                        f"Recovered after delivery: {failure['error_type']}: {failure['error']}"
+                    )
+                    logger.warning(f"[JobTrigger] Job {job.job_id}: {recovered_error}")
+                else:
+                    logger.warning(
+                        f"[JobTrigger] Job {job.job_id} failed: "
+                        f"{failure['error_type']}: {failure['error']}"
+                    )
+                    failure_note = (
+                        f"⚠️ Scheduled task failed: {collection.error.error_message}"
+                    )
+                    # A room-origin job that fails must not leave the room silent.
+                    #
+                    # The owner-chat path has somewhere to surface this (the job
+                    # row, the Jobs panel, `job.last_error`); a room has nothing —
+                    # four people watched someone ask for a reminder and would
+                    # simply never hear about it again. That is the same broken
+                    # hand-off this whole change is about, one surface over, and
+                    # the team room already answers it for a fatal turn (see
+                    # `message_bus_trigger`'s `turn.fatal` notice: a teammate
+                    # cannot tell "not interested" from "broken").
+                    await self._deliver_to_origin(
+                        job, failure_note, run_event_id=collection.event_id
+                    )
+                    return {**failure, "content": failure_note}
 
             content = collection.output_text
             tool_calls = collection.tool_calls
@@ -1350,6 +1422,8 @@ The task was executed but produced no text output.
                 "content": content,
                 "success": True,
                 "tool_calls": tool_calls,
+                # Kept visible on the job row without counting as a failure.
+                "recovered_error": recovered_error,
             }
 
         except Exception as e:
@@ -1405,17 +1479,12 @@ The task was executed but produced no text output.
         if source not in JobOrigin.DELIVERABLE or not channel_id or not content.strip():
             return
         try:
-            # Imported here: the job process builds its bus service lazily, and
-            # a module-level import would tie job startup to the bus package.
-            from narranexus.platform.message_bus.local_bus import LocalMessageBus
             from narranexus.platform.message_bus.multipart import (
                 MAX_MULTIPART_TOTAL_BYTES,
                 split_for_bus,
             )
-            from narranexus.platform.utils.db.db_factory import get_db_client
 
-            db = await get_db_client()
-            bus = LocalMessageBus(backend=db._backend)
+            bus = await _origin_bus()
             # The run's own post, if it made one, carries this same event id —
             # so this is an identity check, not a "was something posted around
             # then" guess. No event id means we cannot tell, and the safe
@@ -1717,9 +1786,12 @@ The task was executed but produced no text output.
             # WITHOUT touching the failure counter. Otherwise a job that recovered
             # and has been succeeding every interval keeps surfacing a long-
             # resolved error in the UI (incident 2026-07-30).
+            # A run that delivered and then hit a non-fatal error keeps that
+            # error on the row (prefixed "Recovered after delivery") instead.
             has_backoff = (job.consecutive_failure_count or 0) > 0 or job.cooldown_until is not None
-            if job.last_error or has_backoff:
-                reset: dict = {"last_error": None}
+            recovered_error = result.get("recovered_error")
+            if job.last_error or has_backoff or recovered_error:
+                reset: dict = {"last_error": recovered_error}
                 if has_backoff:
                     reset["consecutive_failure_count"] = 0
                     reset["cooldown_until"] = None
