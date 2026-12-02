@@ -24,6 +24,8 @@ import uuid
 from typing import Any, AsyncIterator, Literal
 from urllib.parse import urlparse
 
+from loguru import logger
+
 from narranexus_plugins.frameworks_nexus_power.core.contracts.events import Usage
 from narranexus_plugins.frameworks_nexus_power.core._nexus_power_impl.modeling.arg_stream import (
     SurrogateJoiner,
@@ -645,19 +647,23 @@ def _extract_usage(raw: Any) -> Usage | None:
     if not cache_read and isinstance(details, dict):
         cache_read = int(details.get("cached_tokens") or 0)
     cache_creation = int(raw.get("cache_creation_input_tokens") or 0)
+    uncached = prompt - cache_read - cache_creation
+    if uncached < 0:
+        # A provider (or a litellm upgrade) reporting prompt_tokens WITHOUT
+        # its cache buckets would otherwise vanish into the clamp below.
+        logger.warning(
+            f"usage: prompt_tokens={prompt} is below cache_read={cache_read} + "
+            f"cache_creation={cache_creation}; prompt_tokens may exclude cache"
+        )
     return Usage(
-        # Anthropic reports input EXCLUSIVE of cache reads; OpenAI-style
-        # cached_tokens are INCLUSIVE. Normalize to exclusive.
-        input_tokens=max(0, prompt - cache_read) if _inclusive(raw) else prompt,
+        # prompt_tokens is INCLUSIVE of both cache buckets on every route:
+        # OpenAI-style providers count cached_tokens inside it, and litellm
+        # adds Anthropic's (exclusive) cache reads and writes into it. Usage
+        # keeps the buckets disjoint, so the uncached share is the rest.
+        input_tokens=max(0, uncached),
         output_tokens=completion,
         cache_read_tokens=cache_read,
         cache_creation_tokens=cache_creation,
-    )
-
-
-def _inclusive(raw: dict[str, Any]) -> bool:
-    return "cache_read_input_tokens" not in raw and isinstance(
-        raw.get("prompt_tokens_details"), dict
     )
 
 

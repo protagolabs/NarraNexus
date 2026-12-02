@@ -4,6 +4,23 @@ last_verified: 2026-12-02
 stub: false
 ---
 
+## 2026-12-02 — 未缓存部分算出负数时告警
+
+`input_tokens` 仍按 0 截断，但 `prompt - cache_read - cache_creation < 0` 时打 warning：那说明某个 provider（或一次
+litellm 升级）的 prompt_tokens 不含缓存，静默截断会把它藏起来、成本又会算错。
+
+## 2026-12-02 — `_extract_usage`：litellm 的 prompt_tokens 两条路由都含缓存
+
+离线实测 litellm 1.94（真流式解析器 + 假 SSE）：Anthropic 上报 input=50、cache_read=9000、cache_creation=400，
+litellm 的 `calculate_usage` 把两个缓存桶**加进** prompt_tokens（9450），dump 里同时带 `cache_read_input_tokens`。
+旧的 `_inclusive` 一见该键就把 prompt_tokens 当「不含缓存」，于是 Anthropic 路由的 `input_tokens` 实为整段
+prompt：`price_usage` 把每个缓存 token 再按全价计一次（成本虚高），`cache_hit_metrics` 分母也重复计。
+OpenAI 路由（cached_tokens 本来就含在 prompt_tokens 里）一直是对的。
+
+现在无条件 `input_tokens = prompt - cache_read - cache_creation`（`_inclusive` 删除）：`Usage` 四个桶互斥，
+与平台遗留词汇（Anthropic 拼法，input 不含缓存）一致。整段 prompt 用 `Usage.context_tokens`（[[events]]）。
+注意这会让 Anthropic 路由上报给平台的 input_tokens 与 total_cost_usd 变小——回到契约本来的含义。
+
 ## 2026-12-02 — Anthropic 方言：尾巴留在历史之后，断点字节稳定
 
 离线实测（litellm 1.94 `AnthropicConfig.transform_request`）：litellm 把**所有** `role: system` 消息搬进顶层

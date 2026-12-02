@@ -233,7 +233,11 @@ class LedgerView(Protocol):
 
     def total_usage(self) -> Usage: ...
 
-    def last_input_tokens(self) -> int: ...
+    def last_context_tokens(self) -> int:
+        """The last step's whole prompt (``Usage.context_tokens``: cached
+        share included) — what compaction and the output clamp size
+        against the window."""
+        ...
 
 
 @runtime_checkable

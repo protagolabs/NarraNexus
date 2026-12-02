@@ -939,8 +939,9 @@ async def test_stream_translation_text_tool_usage():
     assert tool_use.payload["args"] == {"command": "ls"}
     assert tool_use.payload["call_id"] == "c1"
     done = events[-1]
+    # litellm's prompt_tokens (90) already includes the 40 cache reads.
     assert done.payload["usage"] == Usage(
-        input_tokens=90, output_tokens=12, cache_read_tokens=40
+        input_tokens=50, output_tokens=12, cache_read_tokens=40
     )
     # Anthropic-protocol routing for custom endpoints.
     fake = client._client
@@ -1010,16 +1011,132 @@ async def test_cache_control_injected_at_breakpoints():
 
 
 def test_usage_vocabulary_normalization():
+    """litellm's prompt_tokens includes both cache buckets on every route
+    (it folds Anthropic's reads and writes in); Usage keeps them disjoint."""
     anthropic_style = _extract_usage(
         {"prompt_tokens": 100, "completion_tokens": 5,
          "cache_read_input_tokens": 60, "cache_creation_input_tokens": 10}
     )
-    assert anthropic_style == Usage(100, 5, 60, 10)
+    assert anthropic_style == Usage(30, 5, 60, 10)
     openai_style = _extract_usage(
         {"prompt_tokens": 100, "completion_tokens": 5,
          "prompt_tokens_details": {"cached_tokens": 60}}
     )
     assert openai_style == Usage(40, 5, 60, 0)  # inclusive → exclusive
+    assert anthropic_style.context_tokens == openai_style.context_tokens == 100
+
+
+def test_usage_extraction_warns_when_prompt_tokens_excludes_cache():
+    """The uncached share is clamped at zero; a negative raw difference means
+    a provider whose prompt_tokens leaves the cache out, and must be loud."""
+    from loguru import logger
+
+    seen: list[str] = []
+    sink = logger.add(lambda message: seen.append(str(message)), level="WARNING")
+    try:
+        clean = _extract_usage({"prompt_tokens": 100, "cache_read_input_tokens": 60})
+        assert seen == []
+        broken = _extract_usage({"prompt_tokens": 40, "cache_read_input_tokens": 60})
+    finally:
+        logger.remove(sink)
+    assert clean.input_tokens == 40 and broken.input_tokens == 0
+    assert len(seen) == 1 and "prompt_tokens=40" in seen[0]
+
+
+def test_cache_hit_rate_divides_by_the_whole_prompt():
+    """Cache writes are part of the prompt too: 60 read of a 100-token
+    prompt is a 60% hit rate, not 60 / (10 + 60)."""
+    from narranexus_plugins.frameworks_nexus_power.core._nexus_power_impl.modeling.prompt_cache import (
+        cache_hit_metrics,
+    )
+
+    metrics = cache_hit_metrics(Usage(input_tokens=10, cache_read_tokens=60, cache_creation_tokens=30))
+    assert metrics["cache_hit_rate"] == 0.6
+
+
+def _sse_transport(body: str):
+    import httpx
+
+    return httpx.MockTransport(lambda request: httpx.Response(
+        200, headers={"content-type": "text/event-stream"}, content=body.encode()
+    ))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["anthropic", "openai"])
+async def test_real_litellm_usage_lands_in_disjoint_buckets(provider):
+    """Through the pinned litellm's own streaming parsers (offline, canned
+    SSE): a step that read 9_000 cached tokens, wrote 400 and sent 50
+    fresh ones (Anthropic), or 450 fresh (OpenAI), must come out with the
+    uncached share in ``input_tokens`` and the whole prompt in
+    ``context_tokens``. litellm adds Anthropic's cache buckets INTO
+    prompt_tokens, so taking it as the uncached share double-counted
+    every cached token at the full input price."""
+    import httpx
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+    from openai import AsyncOpenAI
+
+    from narranexus.platform.agent_framework.llm.litellm_client import LitellmClient
+
+    if provider == "anthropic":
+        events = [
+            {"type": "message_start", "message": {
+                "id": "m", "type": "message", "role": "assistant", "model": "claude-x",
+                "content": [], "stop_reason": None,
+                "usage": {"input_tokens": 50, "output_tokens": 1,
+                          "cache_read_input_tokens": 9_000,
+                          "cache_creation_input_tokens": 400}}},
+            {"type": "content_block_start", "index": 0,
+             "content_block": {"type": "text", "text": ""}},
+            {"type": "content_block_delta", "index": 0,
+             "delta": {"type": "text_delta", "text": "hi"}},
+            {"type": "content_block_stop", "index": 0},
+            {"type": "message_delta", "delta": {"stop_reason": "end_turn"},
+             "usage": {"output_tokens": 7}},
+            {"type": "message_stop"},
+        ]
+        handler = AsyncHTTPHandler()
+        handler.client = httpx.AsyncClient(transport=_sse_transport("".join(
+            f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events
+        )))
+        expected = Usage(50, 7, 9_000, 400)
+    else:
+        chunk = {"id": "x", "object": "chat.completion.chunk", "created": 1, "model": "gpt-x"}
+        events = [
+            {**chunk, "choices": [{"index": 0, "delta": {"content": "hi"}, "finish_reason": None}]},
+            {**chunk, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+            {**chunk, "choices": [], "usage": {
+                "prompt_tokens": 9_450, "completion_tokens": 7, "total_tokens": 9_457,
+                "prompt_tokens_details": {"cached_tokens": 9_000}}},
+        ]
+        handler = AsyncOpenAI(api_key="k", base_url="http://upstream.invalid/v1", http_client=httpx.AsyncClient(
+            transport=_sse_transport("".join(f"data: {json.dumps(e)}\n\n" for e in events) + "data: [DONE]\n\n")
+        ))
+        expected = Usage(450, 7, 9_000, 0)
+
+    client = LiteLLMModelClient(resolve_profile("x", provider), LitellmClient())
+    request = ModelRequest(
+        messages=[{"role": "user", "content": "hi"}], tools=[],
+        params=ModelParams(model="x", provider=provider, base_url="http://upstream.invalid",
+                           api_key="k", extra={"client": handler}),
+    )
+    done = [e async for e in client.stream_step(request)][-1]
+    assert done.payload["usage"] == expected
+    assert done.payload["usage"].context_tokens == 9_450
+
+
+def test_proactive_compaction_reads_the_whole_prompt_not_its_uncached_share():
+    """A well-cached step sends few fresh tokens; the window it fills is
+    the whole prompt. Keying the trigger on the uncached share meant the
+    better the cache hit rate, the later compaction fired."""
+    ledger = TurnLedger("t1")
+    ledger.record_model_event(ModelEvent(kind="done", payload={
+        "stop_reason": "tool_use",
+        "usage": Usage(input_tokens=2_000, cache_read_tokens=150_000, cache_creation_tokens=3_000),
+    }))
+    assert ledger.last_context_tokens() == 155_000
+    profile = resolve_profile("claude", "anthropic")  # 200_000 window
+    assert ToolResultPruner().should_compact(ledger, profile) is True
 
 
 @pytest.mark.asyncio
