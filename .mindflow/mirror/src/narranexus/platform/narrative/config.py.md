@@ -221,7 +221,7 @@ Narrative 检索、连续性判断、LLM 动态更新是计算密集型操作，
 
 ## Gotcha / 边界情况
 
-这里没有任何向量 / embedding 参数：`VECTOR_SEARCH_MIN_SCORE`、`EMBEDDING_MODEL` 和 `EmbeddingMigrationService` 都已随 2026-06-09 unified-memory 重构删除，路由是纯 BM25。决定「直接命中还是交给 LLM 判官」的只有 `NARRATIVE_MATCH_RAW_FLOOR` / `NARRATIVE_MATCH_MARGIN_RATIO` 这对短路门（见上文条目，别调高 floor），候选池深度由 `NARRATIVE_POOL_LIMIT` 控制。
+这里没有任何向量 / embedding 参数：`VECTOR_SEARCH_MIN_SCORE`、`EMBEDDING_MODEL` 和 `EmbeddingMigrationService` 都已随 2026-06-09 unified-memory 重构删除，检索打分是 BM25。默认路径（`NARRATIVE_MERGED_ROUTING_ENABLED` 关）下，BM25 分数门由 `NARRATIVE_MATCH_RAW_FLOOR` / `NARRATIVE_MATCH_MARGIN_RATIO` 设定（见上文条目，别调高 floor），低分时是否调用 LLM 判官由 `NARRATIVE_MATCH_USE_LLM` 决定；开启合并路由后仲裁走另一条路径。`NARRATIVE_POOL_LIMIT` 是每轮载入候选池的上限。
 
 ## 新人易踩的坑
 

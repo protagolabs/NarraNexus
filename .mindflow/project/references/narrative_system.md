@@ -20,7 +20,7 @@ Narrative 是一个**有状态的对话容器**，代表用户在某个 Agent �
 - **身份标识**：`id`、`agent_id`、类型（`CHAT`、`TASK`、`OTHER`）
 - **内容**：`narrative_info`（名称、描述、参与者）、`event_ids`（按时间排序的 Event 引用列表）
 - **Instance 绑定**：`active_instances`、`instance_history_ids`
-- **路由索引**（BM25，零向量）：`Narrative.searchable_text()` = `narrative_info.name` + `current_summary` + `description`（仅在尚无 summary 时）+ `topic_keywords`。`topic_hint` 只是创建时写入一次的首条查询（溯源用，不参与路由）。`routing_embedding` 已于 2026-06-09 unified-memory 重构从 `schema_registry` 注销：新库不再建这一列，老库里的物理列因 `auto_migrate()` 只增不删（铁律 #6）仍在，属惰性墓碑，无人读写
+- **路由索引**（BM25，零向量）：`Narrative.searchable_text()` = `narrative_info.name` + `current_summary` + `description`（仅在尚无真实 summary 时；创建占位 summary 不算，见 `description_if_unsummarised()`）+ `topic_keywords`。`topic_hint` 是创建时写入一次的首条查询，不参与路由。`routing_embedding` 已于 2026-06-09 unified-memory 重构从 `schema_registry` 注销，代码不再读写，新库不再建这一列；`auto_migrate()` 只增不删（铁律 #6）、仓库里也没有删列迁移，所以老库里可能仍留着这一物理列，属惰性墓碑
 
 特殊标记：`is_special="default"` 用于标识内置的兜底 Narrative（如 "greeting"、"general_inquiry"），这些 Narrative 拥有更严格的话题边界。
 
@@ -44,7 +44,7 @@ Narrative 是一个**有状态的对话容器**，代表用户在某个 Agent �
 
 当 Phase 1 判定"不连续"或不存在会话上下文时触发：
 
-- `NarrativeRetrieval.retrieve_top_k()` 对该 agent 的 Narrative 做 BM25 关键词检索（对 `searchable_text()`，组成见 §1），零向量；分数不够确定时由 LLM unified-match 判定
+- `NarrativeRetrieval.retrieve_top_k()` 对该 agent / user 的 Narrative 候选池做 BM25 关键词检索（对 `searchable_text()`，组成见 §1），零向量；分数不够确定时由 LLM unified-match 判定（默认路径；开启 `NARRATIVE_MERGED_ROUTING_ENABLED` 时仲裁走合并路由）
 - 返回按相关性排序的 Narrative 列表
 - 若无匹配结果 -> 自动创建新 Narrative
 
@@ -106,7 +106,7 @@ ContextData 是连接 Narrative 选择 -> Module Hook -> LLM 调用的**核心�
 - `module_instances`：使用的模块实例
 - `event_log`：所有推理步骤
 - `final_output`：最终输出
-- `event_embedding` / `embedding_text`：已退役（2026-06-09 从 `schema_registry` 注销）。老库里的物理列仍在，属惰性墓碑，无人读写；Event 模型上已无这两个字段
+- `event_embedding` / `embedding_text`：已退役（2026-06-09 从 `schema_registry` 注销），Event 模型上已无这两个字段，代码不再读写；老库里可能仍留着物理列（同上，惰性墓碑）
 - 关联的 `narrative_id`
 
 ### 跨轮记忆恢复流程
@@ -150,4 +150,4 @@ Agent 级别的 Instance（Awareness、SocialNetwork、BasicInfo、RAG）在**�
 - `ModuleInstance.narrative_id` 数据库字段同样已废弃。规范数据源是 links 表。
 - Default Narrative（`is_special="default"`）的话题边界非常严格。如果你的模块创建的 Instance 需要跨话题持续存在，请使用 Agent 级别（`is_public=True`）Instance，而非 Narrative 级别。
 - 连续性检测会在 LLM 处理前剥离通道模板包装（如 Matrix 头部等）。
-- Event 选择只取最近 N 条（见 §5），没有相关性召回：更早的 Event 不会因为"话题相关"被拉回上下文，跨 Narrative 的召回走 unified MemoryEngine（BM25）。
+- `select_events_for_context()` 只取最近 N 条（见 §5），没有相关性召回：它不会因为"话题相关"把更早的 Event 拉回来。
