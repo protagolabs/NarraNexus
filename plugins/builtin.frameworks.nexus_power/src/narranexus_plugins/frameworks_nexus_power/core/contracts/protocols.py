@@ -257,6 +257,15 @@ class CompactionPolicy(Protocol):
 class ContextProjector(Protocol):
     """Ledger → this step's messages. v1 passes the materialized input
     through and honours compaction entries; the full projector (per-
-    provider dialects, pruning pipeline) is a later implementation swap."""
+    provider dialects, pruning pipeline) is a later implementation swap.
+
+    Tail contract: the trailing run of ``role: system`` messages of a
+    projection is the per-step tail (re-rendered state such as the plan
+    and the reply rule), and nothing else. Cache planning keeps its
+    breakpoint off it, and the model client's dialect layer relocates it
+    (on the Anthropic wire it becomes a tagged user message after the
+    history, so its content must be a ``str``). Content that is not the
+    tail must therefore not be left at the end as a system message.
+    """
 
     def project(self, ledger: LedgerView, profile: ProviderProfile) -> list[ProviderMessage]: ...

@@ -74,10 +74,12 @@ class PassthroughProjector:
 def conversation_end(messages: list[ProviderMessage]) -> int:
     """Index just past the last non-system message (0 if there is none).
 
-    The per-step tail this projector appends is the trailing run of system
-    messages; it rides AFTER the conversation, not in it. Every reader of
-    that convention (cache planning, the Anthropic dialect, the loop's
-    continuation repair) goes through here.
+    The trailing run of system messages is the per-step tail, by the
+    ``ContextProjector`` contract (contracts/protocols.py); it rides AFTER
+    the conversation, not in it. Its two readers, cache planning
+    (``plan_cache``) and the Anthropic message dialect (model_client), go
+    through here; the loop's continuation check moves onto it in the
+    follow-up that also relocates its continuation turn.
     """
     end = len(messages)
     while end and messages[end - 1].get("role") == "system":

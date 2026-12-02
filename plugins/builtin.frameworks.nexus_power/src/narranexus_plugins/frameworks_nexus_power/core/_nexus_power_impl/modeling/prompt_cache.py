@@ -17,6 +17,9 @@ from __future__ import annotations
 
 from typing import Any
 
+from narranexus_plugins.frameworks_nexus_power.core._nexus_power_impl.modeling.projector import (
+    conversation_end,
+)
 from narranexus_plugins.frameworks_nexus_power.core.contracts.events import Usage
 from narranexus_plugins.frameworks_nexus_power.core.contracts.model import (
     CachePlan,
@@ -24,9 +27,6 @@ from narranexus_plugins.frameworks_nexus_power.core.contracts.model import (
     ProviderProfile,
 )
 from narranexus_plugins.frameworks_nexus_power.core.contracts.tooling import ToolSpec
-from narranexus_plugins.frameworks_nexus_power.core._nexus_power_impl.modeling.projector import (
-    conversation_end,
-)
 
 
 def order_tools(tools: list[ToolSpec]) -> list[ToolSpec]:

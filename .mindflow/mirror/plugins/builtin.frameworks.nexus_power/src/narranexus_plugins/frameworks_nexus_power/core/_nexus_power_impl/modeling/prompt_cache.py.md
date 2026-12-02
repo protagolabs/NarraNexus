@@ -12,5 +12,5 @@ loop 侧的 C2 半边:工具确定性排序(展开只尾部追加)、断点计�
 projector 每步重渲染的尾巴（计划 + 来源声明 + 回复规则）是末尾那段 system 消息。第二枚断点原来落在
 `len(messages) - 1`，也就是尾巴本身：缓存的是每步都可能变的字节，历史反而没被任何断点覆盖。现在落在
 尾巴之前的最后一条消息上（`conversation_end(messages) - 1`，边界定义在 [[projector]]；只有前导 system 段时不放第二枚）。尾巴在 Anthropic
-线上的位置由 [[model_client]] 的 `_tail_as_user` 保证。
+线上的位置由 [[model_client]] 的 `_anthropic_messages` 保证。
 

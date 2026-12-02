@@ -19,8 +19,9 @@ passthrough measurably fails — same protocol, assembly swap.
 from __future__ import annotations
 
 import json
+import re
 import uuid
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Literal
 from urllib.parse import urlparse
 
 from narranexus_plugins.frameworks_nexus_power.core.contracts.events import Usage
@@ -71,6 +72,22 @@ PREFILL_SELF_HANDLED_HEADER = {"x-nexus-prefill-retry": "1"}
 # never sent in cloud. Keep in sync with api_config._OWN_GATEWAY_HOSTS.
 _OWN_GATEWAY_HOSTS = ("llm-gateway", "litellm", "127.0.0.1", "localhost")
 
+# The wire protocol a request speaks; see ``wire_protocol``.
+Route = Literal["anthropic", "openai"]
+
+# The Anthropic dialect wraps the per-step tail in this tag (see
+# ``_anthropic_messages``). On that wire the wrapper is the only place the
+# tag is emitted: in message text, the ``<`` of every opener a model would
+# read as it (either direction, any case, whitespace inside, closed or
+# not, with or without attributes) is escaped. Matching only the opener
+# keeps the scan linear: one character class, no adjacent overlapping
+# quantifiers, and nothing scanned past the name, so neither a long
+# whitespace run nor many unclosed openers can make it quadratic (the
+# history is re-escaped on every step).
+_TAIL_OPEN, _TAIL_CLOSE = "<system-reminder>", "</system-reminder>"
+_REMINDER_NAME = re.compile(r"system-reminder", re.IGNORECASE)
+_REMINDER_OPENER = re.compile(r"<(?=[\s/]*system-reminder\b)", re.IGNORECASE)
+
 
 def _is_own_gateway(base_url: str) -> bool:
     if not base_url:
@@ -88,7 +105,8 @@ class LiteLLMModelClient:
 
     async def stream_step(self, request: ModelRequest) -> AsyncIterator[ModelEvent]:
         params = request.params
-        messages = self._apply_cache_plan(request)
+        route = wire_protocol(params.provider)
+        messages = self._wire_messages(request, route)
         extra = dict(params.extra)
         # Same function loop.py's truncation retry reads back, so what is
         # sent here and what the loop believes was sent are one value.
@@ -103,14 +121,14 @@ class LiteLLMModelClient:
                 **(extra.get("extra_headers") or {}),
                 **PREFILL_SELF_HANDLED_HEADER,
             }
-        tools = self._dialect_tools(request.tools, params.base_url, params.provider)
+        tools = self._dialect_tools(request.tools, params.base_url, route)
 
         calls: dict[int, dict[str, Any]] = {}
         usage = Usage()
         stop_reason = ""
 
         stream = self._client.stream_chat(
-            model=self._litellm_model(params.model, params.base_url, params.provider),
+            model=self._litellm_model(params.model, params.base_url, route),
             messages=messages,
             tools=tools or None,
             api_key=params.api_key or None,
@@ -212,12 +230,17 @@ class LiteLLMModelClient:
 
     # -- dialect application ------------------------------------------
 
-    def _apply_cache_plan(self, request: ModelRequest) -> list[ProviderMessage]:
-        """Anthropic dialect: keep the per-step tail in place, then inject
-        cache_control at planned breakpoints."""
+    def _wire_messages(self, request: ModelRequest, route: Route) -> list[ProviderMessage]:
+        """The messages as ``route`` takes them: the Anthropic message
+        dialect on that route, then cache_control at the planned
+        breakpoints for a breakpoint-caching profile. ``request.messages``
+        itself is never modified."""
+        messages = request.messages
+        if route == "anthropic":
+            messages = _anthropic_messages(messages)
         if self.profile.cache_style != "breakpoints":
-            return request.messages
-        marked = _tail_as_user([dict(m) for m in request.messages])
+            return messages
+        marked = [dict(m) for m in messages]
         for index in request.cache_plan.breakpoint_indices:
             if not 0 <= index < len(marked):
                 continue
@@ -251,7 +274,7 @@ class LiteLLMModelClient:
 
     @staticmethod
     def _dialect_tools(
-        tools: list[dict[str, Any]], base_url: str, provider: str | None = None
+        tools: list[dict[str, Any]], base_url: str, route: Route
     ) -> list[dict[str, Any]]:
         """Anthropic-native tool defs for custom anthropic-protocol
         endpoints.
@@ -267,7 +290,7 @@ class LiteLLMModelClient:
         """
         # OpenAI-protocol endpoints take the OpenAI tool shape as-is;
         # only the anthropic route needs the native rewrite below.
-        if not base_url or not tools or (provider or "").lower() == "openai":
+        if not base_url or not tools or route == "openai":
             return tools
         native: list[dict[str, Any]] = []
         for tool in tools:
@@ -286,7 +309,7 @@ class LiteLLMModelClient:
         return native
 
     @staticmethod
-    def _litellm_model(model: str, base_url: str, provider: str | None) -> str:
+    def _litellm_model(model: str, base_url: str, route: Route) -> str:
         """Force the route that matches the bound provider's PROTOCOL.
 
         A custom ``base_url`` means litellm cannot infer the dialect from
@@ -294,8 +317,8 @@ class LiteLLMModelClient:
         slashes (``minimax/minimax-m2.5``, ``deepseek-ai/DeepSeek-V3``)
         which litellm would read as a provider prefix and route wrongly
         (measured: an openai-protocol card answered with
-        ``AnthropicException``). So we state the route explicitly, from
-        the protocol the resolver already decided. Without a custom
+        ``AnthropicException``). So we state the route explicitly: the
+        ``wire_protocol`` of what the resolver decided. Without a custom
         ``base_url`` the name passes through untouched (callers may use
         litellm's native routing syntax).
 
@@ -306,7 +329,6 @@ class LiteLLMModelClient:
         ids sent the bare tail upstream, which NetMind rejects with
         404 "unknown model" — it has no bare aliases.
         """
-        route = "openai" if (provider or "").lower() == "openai" else "anthropic"
         if not base_url:
             return model
         return f"{route}/{model}"
@@ -339,8 +361,24 @@ class AnthropicDirectClient:
         yield  # pragma: no cover - makes this an async generator
 
 
-def _tail_as_user(messages: list[ProviderMessage]) -> list[ProviderMessage]:
-    """Re-role the projector's per-step tail as a tagged user message.
+def wire_protocol(provider: str | None) -> Route:
+    """Which wire protocol a request speaks: the one answer to that
+    question, read by the litellm route, the tool dialect and the message
+    dialect alike.
+
+    ``provider`` is the protocol the resolver bound ("anthropic" or
+    "openai"); anything that is not openai takes the anthropic route.
+    Deliberately not ``profile.cache_style``: profiles match provider AND
+    model id by substring, so an openai-protocol card serving
+    ``anthropic/claude-sonnet-5`` resolves to the breakpoint profile while
+    its request goes out over the OpenAI wire.
+    """
+    return "openai" if (provider or "").lower() == "openai" else "anthropic"
+
+
+def _anthropic_messages(messages: list[ProviderMessage]) -> list[ProviderMessage]:
+    """The Anthropic wire copy of a projection: the conversation, then the
+    per-step tail as a tagged user message.
 
     The Anthropic Messages API has no in-conversation system role, so
     litellm hoists EVERY system message into the top-level ``system``
@@ -351,19 +389,60 @@ def _tail_as_user(messages: list[ProviderMessage]) -> list[ProviderMessage]:
     far from the generation point as it can be. As a user message it stays
     after the history; litellm merges it into a preceding user turn (the
     user's own message at step 0), so a fixed tag, not the role, marks it
-    as platform text. An all-system list is the leading block, not a tail.
+    as platform text.
+
+    The tag only works if nothing else can emit it, so reminder tags in
+    user and tool text are escaped (``_escaped_tags``), and so are any
+    inside the tail itself. Every message is rewritten by a pure function
+    of that message alone, so a history message has the same bytes at
+    every step — the byte-prefix the cache depends on. Returns a new list;
+    stored history is untouched. An all-system list is the leading block,
+    not a tail.
     """
     end = conversation_end(messages)
-    if end:
-        for message in messages[end:]:
-            content = message.get("content")
-            message["role"] = "user"
-            if isinstance(content, str):
-                message["content"] = f"{_TAIL_OPEN}\n{content}\n{_TAIL_CLOSE}"
-    return messages
+    if not end:
+        return list(messages)
+    return [*map(_escaped_tags, messages[:end]), *map(_tail_as_user, messages[end:])]
 
 
-_TAIL_OPEN, _TAIL_CLOSE = "<system-reminder>", "</system-reminder>"
+def _escaped_tags(message: ProviderMessage) -> ProviderMessage:
+    """A user or tool message with its reminder tags escaped in every
+    text form (string content, text blocks): still readable, no longer
+    the tag. Idempotent; other roles pass through as they are."""
+    if message.get("role") not in ("user", "tool"):
+        return message
+    content = message.get("content")
+    if isinstance(content, str):
+        return {**message, "content": _escape(content)}
+    if isinstance(content, list):
+        return {**message, "content": [
+            {**block, "text": _escape(block["text"])}
+            if isinstance(block, dict) and block.get("type") == "text"
+            and isinstance(block.get("text"), str) else block
+            for block in content
+        ]}
+    return message
+
+
+def _tail_as_user(message: ProviderMessage) -> ProviderMessage:
+    """One tail message as a tagged user message (a new dict).
+
+    The tail is text by the ``ContextProjector`` contract; anything else
+    fails loudly rather than reaching the wire untagged, where it would be
+    indistinguishable from the user's own words."""
+    content = message.get("content")
+    if not isinstance(content, str):
+        raise TypeError(
+            f"per-step tail content must be str, got {type(content).__name__}"
+        )
+    return {**message, "role": "user",
+            "content": f"{_TAIL_OPEN}\n{_escape(content)}\n{_TAIL_CLOSE}"}
+
+
+def _escape(text: str) -> str:
+    if not _REMINDER_NAME.search(text):
+        return text
+    return _REMINDER_OPENER.sub("&lt;", text)
 
 
 def _arguments_joiner(joiners: dict[int, SurrogateJoiner], index: int) -> SurrogateJoiner:

@@ -11,10 +11,17 @@ stub: false
 还带着第二枚断点——messages 里一个断点都没有，同一回合内每一步都按全价重读整段历史；计划一更新，
 连 system 段之后的前缀都变。回复规则也离生成点最远，和它放在尾巴的初衷相反。
 
-`_apply_cache_plan`（只在 `cache_style == "breakpoints"` 下生效）先经 `_tail_as_user` 把尾巴改成 user，再打断点。
-`cache_style` 由 [[profiles]] 按**协议**（provider 先匹配）决定，所以这对**所有 anthropic 协议端点**生效，不只是 Claude：
-NetMind 免费档卡片用 anthropic 协议跑 DeepSeek/Qwen/MiMo，同样走 litellm 的 anthropic 路由、同样被搬运。
-OpenAI 协议不改：尾巴本来就在最后，自动前缀缓存不受影响。
+「这是什么线上协议」只有一个答案：`wire_protocol(provider)`（provider 是 resolver 绑定的协议，非 openai 一律
+anthropic）。`stream_step` 算一次 `route`，`_litellm_model`（路由前缀）、`_dialect_tools`（tool 方言）、
+`_wire_messages`（消息方言）都读它。**不能**用 `profile.cache_style` 判：[[profiles]] 对 provider 和 model id
+都做子串匹配，openai 协议卡跑 `anthropic/claude-sonnet-5` 会命中 breakpoints profile，但请求走的是 OpenAI 线，
+那里尾巴本来就在最后、角色就是边界，改角色只会把计划和回复规则悄悄挪出 system。
+
+`_wire_messages`：route 为 anthropic 时先经 `_anthropic_messages` 得到线上副本（尾巴改成带标签的 user），
+再在 `cache_style == "breakpoints"` 时打断点。这对**所有 anthropic 协议端点**生效，不只是 Claude：NetMind 免费档
+卡片用 anthropic 协议跑 DeepSeek/Qwen/MiMo，同样走 litellm 的 anthropic 路由、同样被搬运。OpenAI 路由原样返回
+`request.messages`（同一对象，字节不变）。openai 路由 + breakpoints profile 这一错配组合仍会注入 `cache_control`：
+这是本 PR 之前就有的行为，OpenAI 兼容网关前置 Claude 时可能正吃这个标记，改它是另一项行为决策，此处不动。
 
 尾巴的边界由 [[projector]] 的 `conversation_end` 定义（末尾连续 system 段），`plan_cache` 与这里共用，
 不各自手写。改成 user 后 litellm 会把它并进前一个 user 轮——第 0 步就是用户自己的消息，角色不再区分平台规则与
@@ -22,10 +29,24 @@ OpenAI 协议不改：尾巴本来就在最后，自动前缀缓存不受影响�
 claude_code 的 `append_reply_reminder` 用 `---` 分隔，是同一问题的先例）。标签只在这个方言加：OpenAI 协议下
 尾巴仍是独立的 system 消息，角色本身就是边界。
 
+标签要可信，就必须只有包装处能写出它：尾巴之前的 user / tool 消息文本（字符串与 text 块两种形态）以及尾巴自身
+内容里的 reminder 标签一律把开头的 `<` 转义成 `&lt;`（如 `&lt;system-reminder>`，`_escaped_tags` / `_escape`）。匹配口径：
+开/闭两个方向、大小写不敏感、`<` 与名字之间允许空白、闭合与否和带不带属性都算（`_REMINDER_OPENER` 只匹配开头）；
+全角/同形字不在口径内——标签是给模型读的分隔符，不是认证，按平台真正写出的这一族拼法收口即可。
+**必须线性**：整段历史每一步都重新转义，一条畸形工具输出（抓回的网页）若让正则二次方回溯，之后每一步都卡住。
+旧写法 `<(\s*/?\s*system-reminder\b[^>]*)>` 在长空白串（两个相邻 `\s*` 互相回溯）和大量未闭合开头（每个都把
+`[^>]*` 扫到串尾）上都是二次方（实测 `"<"+2 万空格` 1.6 s、5000 个未闭合开头 5.6 s）；现在是单一字符类的前瞻、
+名字之后不再扫描，外加「文本里根本没有 system-reminder（大小写不敏感）就原样返回」的快路径，同样输入降到毫秒级。
+副作用（罕见，接受）：合法含有该标签的文件（例如读取 prompt / skill 文件）到模型那里是转义后的形态，
+对这段文字做精确匹配的编辑需要用原字符。转义是**逐消息的纯函数、幂等、无 nonce**：同一条历史消息
+每一步得到相同字节，「第 N 步缓存前缀是第 N+1 步字节前缀」不变量不受影响。只改线上副本，账本/存储的历史不动；
+OpenAI 路由不转义。尾巴内容不是 `str` 时 `_tail_as_user` 直接抛 `TypeError`（[[protocols]] 的 ContextProjector
+契约要求尾巴是文本），不让它不带标签地混进用户原文。入参从不被修改：返回新 list，被改写的消息都是新 dict。
+
 tool 消息的字符串内容改用消息级 `cache_control`：litellm 把它挪到 tool_result 块上、内容仍是字符串，
 下一步这条消息不再带断点时字节不变。原来改成 `[{"type": "text", ...}]` 块，下一步又回到字符串，同一条
 历史在相邻两步的线上字节不同。由 `test_anthropic_wire_caches_the_history_and_keeps_the_tail_last` 锁定
-（真 litellm 变换，三步、中途改计划，断言第 N 步缓存前缀是第 N+1 步的字节前缀）。
+（真 litellm 变换，三步、中途改计划，历史里带伪造标签与不带两组，断言第 N 步缓存前缀是第 N+1 步的字节前缀）。
 
 ## 2026-09-10（B-03）— `max_tokens` 取自 `requested_max_tokens`
 
