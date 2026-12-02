@@ -9,6 +9,8 @@ related_playbooks:
   - ../playbooks/debug_runtime.md
 ---
 
+> ⚠️ 复核状态：§1「路由索引」、§2 Phase 2 检索、§5 Event 的 embedding 列与跨轮 Event 选择、§7 最后一条陷阱已于 2026-12-02 对照代码复核；其余内容自 2026-04-10 起**未复核**，可能与代码不符（例如 §4 / §6 仍列着已在 2026-06-09 删除的 GeminiRAG / RAG 模块）。
+
 # Narrative 系统参考文档
 
 ## 1. Narrative 是什么
@@ -18,7 +20,7 @@ Narrative 是一个**有状态的对话容器**，代表用户在某个 Agent �
 - **身份标识**：`id`、`agent_id`、类型（`CHAT`、`TASK`、`OTHER`）
 - **内容**：`narrative_info`（名称、描述、参与者）、`event_ids`（按时间排序的 Event 引用列表）
 - **Instance 绑定**：`active_instances`、`instance_history_ids`
-- **路由索引**：`routing_embedding`（1536 维向量）、`topic_keywords`、`topic_hint`
+- **路由索引**（BM25，零向量）：`Narrative.searchable_text()` = `narrative_info.name` + `current_summary` + `description`（仅在尚无 summary 时）+ `topic_keywords`。`topic_hint` 只是创建时写入一次的首条查询（溯源用，不参与路由）。`routing_embedding` 已于 2026-06-09 unified-memory 重构从 `schema_registry` 注销：新库不再建这一列，老库里的物理列因 `auto_migrate()` 只增不删（铁律 #6）仍在，属惰性墓碑，无人读写
 
 特殊标记：`is_special="default"` 用于标识内置的兜底 Narrative（如 "greeting"、"general_inquiry"），这些 Narrative 拥有更严格的话题边界。
 
@@ -42,7 +44,7 @@ Narrative 是一个**有状态的对话容器**，代表用户在某个 Agent �
 
 当 Phase 1 判定"不连续"或不存在会话上下文时触发：
 
-- `NarrativeRetrieval.retrieve_top_k()` 对该 agent 的 Narrative 做 BM25 关键词检索（name + summary + topic_keywords），零向量；分数不够确定时由 LLM unified-match 判定
+- `NarrativeRetrieval.retrieve_top_k()` 对该 agent 的 Narrative 做 BM25 关键词检索（对 `searchable_text()`，组成见 §1），零向量；分数不够确定时由 LLM unified-match 判定
 - 返回按相关性排序的 Narrative 列表
 - 若无匹配结果 -> 自动创建新 Narrative
 
@@ -104,15 +106,13 @@ ContextData 是连接 Narrative 选择 -> Module Hook -> LLM 调用的**核心�
 - `module_instances`：使用的模块实例
 - `event_log`：所有推理步骤
 - `final_output`：最终输出
-- `event_embedding`：用于向量搜索的 embedding
+- `event_embedding` / `embedding_text`：已退役（2026-06-09 从 `schema_registry` 注销）。老库里的物理列仍在，属惰性墓碑，无人读写；Event 模型上已无这两个字段
 - 关联的 `narrative_id`
 
 ### 跨轮记忆恢复流程
 
 1. 用户发送新查询 -> 选择 Narrative -> 获取 `event_ids`
-2. `EventService.select_events_for_context()` 选择 Top-K Event：
-   - 最近 N 条 Event（保持对话连续性）
-   - 按语义相关性排序的 Top-K（embedding 相似度）
+2. `EventService.select_events_for_context()` 选择 Event：取主 Narrative `event_ids` 的最近 `MAX_RECENT_EVENTS`（3）条，去重、截断到 `MAX_EVENTS_IN_CONTEXT`（6），按原顺序返回。纯按时间，没有相关性排序（embedding 相关性选择已退役；跨 Narrative 的召回在 unified MemoryEngine，BM25）
 3. Event + Instance 状态加载到 ContextData
 4. LLM 获得当前轮次的完整上下文
 5. 新 Event 持久化 -> 追加到 Narrative 供下一轮使用
@@ -150,4 +150,4 @@ Agent 级别的 Instance（Awareness、SocialNetwork、BasicInfo、RAG）在**�
 - `ModuleInstance.narrative_id` 数据库字段同样已废弃。规范数据源是 links 表。
 - Default Narrative（`is_special="default"`）的话题边界非常严格。如果你的模块创建的 Instance 需要跨话题持续存在，请使用 Agent 级别（`is_public=True`）Instance，而非 Narrative 级别。
 - 连续性检测会在 LLM 处理前剥离通道模板包装（如 Matrix 头部等）。
-- Event 选择是混合策略（最近 + 相关），并非纯时间顺序。不要假设 Event 总是按序排列。
+- Event 选择只取最近 N 条（见 §5），没有相关性召回：更早的 Event 不会因为"话题相关"被拉回上下文，跨 Narrative 的召回走 unified MemoryEngine（BM25）。

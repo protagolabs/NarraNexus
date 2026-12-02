@@ -1,6 +1,12 @@
+---
+code_dir: src/narranexus/platform/utils/
+last_verified: 2026-12-02
+stub: false
+---
+
 # utils/
 
-Infrastructure utilities shared by every other layer of `xyz_agent_context` — database access, configuration, retry, timezone handling, and more.
+Infrastructure utilities shared by every other layer of `narranexus.platform` — database access, configuration, retry, timezone handling, and more.
 
 ## Directory role
 
@@ -8,11 +14,13 @@ Infrastructure utilities shared by every other layer of `xyz_agent_context` — 
 
 ## Key file index
 
+Selective, not exhaustive — every file in this directory has its own mirror md beside this one (2026-12-02: each row below checked against the directory).
+
 | File | Role |
 |---|---|
-| `db/` | The whole database stack (see the db/ mirrors): client, dialect backends ×3, factory, schema registry, dataloader, sqlite proxy server |
+| `db/` | The whole database stack (see the db/ mirrors): client, dialect backends ×3, factory, schema registry, dataloader, sqlite proxy server, dialect error/time helpers, plugin settings store |
 | `settings.py` | (in parent dir) `Settings` singleton via `pydantic-settings` |
-| `service_logger.py` | One-call rotating file logger setup for background services |
+| `logging/` | Process logging package; `setup_logging()` is the one-call setup every service entrypoint uses (replaced the old `service_logger.py`) |
 | `mcp_executor.py` | Transport-agnostic MCP tool invocation utility |
 | `cost_tracker.py` | Ambient `ContextVar` for recording LLM API costs per agent turn |
 | `retry.py` | `@with_retry` decorator with exponential backoff |
@@ -24,7 +32,7 @@ Infrastructure utilities shared by every other layer of `xyz_agent_context` — 
 ## Collaboration with external directories
 
 - **`repository/`** — all Repository classes receive an `AsyncDatabaseClient` obtained from `get_db_client()` and call its CRUD methods.
-- **`agent_runtime/`** — calls `set_cost_context` / `clear_cost_context` at the start and end of each turn; uses `get_db_client()` to persist events and narrative updates.
-- **`module/`** — module implementations call `get_db_client()` inside MCP tool handlers; `service_logger.py` is used by `module_runner.py`.
+- **`agent_runtime/`** — enters `cost_context_scope(agent_id, db)` for the turn (set, then restore the previous pair on exit); uses `get_db_client()` to persist events and narrative updates.
+- **`module_system/` and plugin modules** — module implementations call `get_db_client()` inside MCP tool handlers; `module_runner.py` / `run_channel_triggers.py` / `run_worker_supervisor.py` call `logging.setup_logging()`.
 - **`backend/routes/`** — FastAPI routes import `get_db_client()`, `AsyncDatabaseClient`, timezone formatters, and `file_safety` validators.
-- **`narrative/`** — narrative and event repositories use `AsyncDatabaseClient`; `timezone.py` formats event timestamps for LLM prompts.
+- **`narrative/`** — narrative and event repositories use `AsyncDatabaseClient`; `timezone.utc_now()` stamps default-narrative timestamps.

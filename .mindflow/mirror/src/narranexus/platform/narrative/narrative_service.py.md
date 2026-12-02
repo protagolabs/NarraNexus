@@ -352,7 +352,7 @@ anchor, so it's the narrative the user is actually looking at.
 
 ## 为什么存在
 
-AgentRuntime 在编排流水线时不应该知道"向量检索是怎么做的"或"embedding 是什么时候更新的"。`NarrativeService` 就是这层隔离：它把七八个私有实现类（`NarrativeCRUD`、`NarrativeRetrieval`、`NarrativeUpdater`、`InstanceHandler`、`PromptBuilder`、`ContinuityDetector`）统一包装成四类公开操作——select、update、CRUD、instance management。
+AgentRuntime 在编排流水线时不应该知道"检索是怎么做的"（今天是 BM25 + LLM 仲裁）或"Narrative 摘要是什么时候更新的"。`NarrativeService` 就是这层隔离：它把七八个私有实现类（`NarrativeCRUD`、`NarrativeRetrieval`、`NarrativeUpdater`、`InstanceHandler`、`PromptBuilder`、`ContinuityDetector`）统一包装成四类公开操作——select、update、CRUD、instance management。
 
 ## 上下游关系
 
@@ -370,7 +370,7 @@ AgentRuntime 在编排流水线时不应该知道"向量检索是怎么做的"�
 
 ## Gotcha / 边界情况
 
-`_updater.set_vector_store(self._retrieval.vector_store)` 曾经是为了让 `_retrieval` 和 `_updater` 共享同一个 `VectorStore`，保证 embedding 更新后检索侧立刻可见。**2026-06-04 起这层耦合已失效**：随统一记忆改造，narrative 路由改为 BM25（name+summary+keywords 词法匹配），`_updater` 不再维护任何 embedding/VectorStore，`check_and_update_embedding` / `force_update_embedding` / `_async_embedding_update` 全部删除。这行 `set_vector_store` 目前是无害的遗留物，待读路径向量代码一并清理时移除——不再有"别删掉"的理由。
+`_retrieval` 和 `_updater` 之间曾经靠 `set_vector_store` 共享同一个 `VectorStore`，保证 embedding 更新后检索侧立刻可见。随 2026-06 统一记忆改造，narrative 路由改为 BM25，`VectorStore`、`set_vector_store` 和全部 embedding 更新方法都已删除——两者之间不再有任何共享状态需要接线。
 
 连续性检测失败（LLM 报错）会静默 fallback 到"不连续"，不会抛出异常。这意味着偶发的 LLM 调用超时不会影响主流程，但会导致该轮对话建出一个新 Narrative，引起记忆碎片化。高并发下值得监控 `"Continuity detection failed"` 日志。
 

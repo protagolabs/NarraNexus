@@ -203,7 +203,7 @@ description 是人工撰写的、会进 judge 的候选清单,而 `GreetingAndCo
 
 ## 为什么存在
 
-Narrative 检索、连续性判断、embedding 更新是计算密集型操作，各阶段的阈值直接影响系统的记忆质量和 API 成本。把所有参数集中在一个单例对象里，有几个好处：实验调参时只需改一处；文档注释就在代码旁边，解释每个参数的含义和推荐范围；生产与开发环境可以通过替换此对象的字段来切换行为，不需要散落在各处的 if/else。
+Narrative 检索、连续性判断、LLM 动态更新是计算密集型操作，各阶段的阈值直接影响系统的记忆质量和 API 成本。把所有参数集中在一个单例对象里，有几个好处：实验调参时只需改一处；文档注释就在代码旁边，解释每个参数的含义和推荐范围；生产与开发环境可以通过替换此对象的字段来切换行为，不需要散落在各处的 if/else。
 
 ## 上下游关系
 
@@ -221,9 +221,7 @@ Narrative 检索、连续性判断、embedding 更新是计算密集型操作，
 
 ## Gotcha / 边界情况
 
-`VECTOR_SEARCH_MIN_SCORE = 0.0` 意味着向量搜索没有最低分过滤，所有 Narrative 都会进入候选集再由 LLM judge 裁决。这是有意设计的，用宽松召回 + 精准 LLM 判断替代严格阈值过滤，但候选集如果很大（几百条 Narrative），LLM judge 的 prompt 会很长。如果发现 LLM judge 超出 token 限制，可以调高这个值做初步过滤。
-
-`EMBEDDING_MODEL = "text-embedding-3-small"` 修改后需要重新生成所有历史 embedding，因为新旧模型的向量空间不兼容，直接混用会导致语义检索结果完全错乱。有专门的 `EmbeddingMigrationService` 处理这种迁移，但需要手动触发。
+这里没有任何向量 / embedding 参数：`VECTOR_SEARCH_MIN_SCORE`、`EMBEDDING_MODEL` 和 `EmbeddingMigrationService` 都已随 2026-06-09 unified-memory 重构删除，路由是纯 BM25。决定「直接命中还是交给 LLM 判官」的只有 `NARRATIVE_MATCH_RAW_FLOOR` / `NARRATIVE_MATCH_MARGIN_RATIO` 这对短路门（见上文条目，别调高 floor），候选池深度由 `NARRATIVE_POOL_LIMIT` 控制。
 
 ## 新人易踩的坑
 
