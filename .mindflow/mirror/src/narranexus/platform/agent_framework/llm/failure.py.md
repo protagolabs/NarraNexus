@@ -1,8 +1,14 @@
 ---
 code_file: src/narranexus/platform/agent_framework/llm/failure.py
-last_verified: 2026-10-29
+last_verified: 2026-12-02
 stub: false
 ---
+
+## 2026-12-02 — `is_out_of_credit_message`：out-of-credit 措辞的唯一出口
+
+把 `_FREE_TIER_BUDGET_MARKERS` + `_INSUFFICIENT_BALANCE_MARKERS` 作为一个谓词公开（不带 error type，只看文本）。nexus_power 的
+step 分类器用它判断「这个 429 是钱花完了，不是限流」，从而不重试——之前它自己抄了一份 8 条的副本并已漂移（网关 `ExceededBudget`
+429 被重试）。标记集合与判定口径不变，只是多一个入口；任何要决定「重不重试」的层都该问这里，而不是再抄一份。
 
 ### 2026-10-29（管线审查 I-3）
 

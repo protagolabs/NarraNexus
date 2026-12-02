@@ -152,6 +152,13 @@ class NexusPowerLoop:
                 step_meta: dict[str, str] = {}
                 attempt = 0
                 while True:
+                    # Every replay below re-enters here; a cancel that
+                    # arrived meanwhile (e.g. during a retry wait) must end
+                    # the turn before another paid request goes out.
+                    if a.cancel.requested():
+                        async for ev in self._interrupt("cancelled by user"):
+                            yield ev
+                        return
                     step_calls, error = [], None
                     step_meta.clear()
                     try:

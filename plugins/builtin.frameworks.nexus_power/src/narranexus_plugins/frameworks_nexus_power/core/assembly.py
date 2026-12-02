@@ -131,8 +131,9 @@ class LoopAssembly:
             # Retrying a failed STEP (rate limit, transient 5xx) is cheap:
             # the ledger already holds the history, so a retry costs one
             # step, not a turn. Distinct from turn ceilings, which the
-            # framework never has (iron rule #14).
-            object.__setattr__(self, "retry", StepRetry())
+            # framework never has (iron rule #14). It watches this turn's
+            # cancel signal so a Stop during a retry wait lands at once.
+            object.__setattr__(self, "retry", StepRetry(cancel=self.cancel))
         if self.hooks is None:
             object.__setattr__(self, "hooks", HookRegistry.empty())
         if self.wait is None:

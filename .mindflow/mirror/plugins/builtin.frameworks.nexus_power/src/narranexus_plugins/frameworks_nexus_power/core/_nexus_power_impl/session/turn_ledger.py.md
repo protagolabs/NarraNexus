@@ -4,6 +4,10 @@ last_verified: 2026-12-02
 stub: false
 ---
 
+## 2026-12-02 — discard_step docstring 去掉「v1 NoRetry 默认」
+
+生产 retry 座位早就是 `StepRetry`，重放 step 是常态；docstring 改成按现状描述，行为不变。
+
 ## 2026-12-02 — 续写折进被续写的消息；`turn_done` 带续写次数
 
 `_fold_step_message`：上一条本 turn 消息是**不带 tool_calls** 的 assistant 时，这一步接着它写（loop 要求续写被切的文本；

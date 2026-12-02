@@ -320,6 +320,22 @@ def _marker_hit(marker: Marker, hay: str) -> bool:
     return marker in hay
 
 
+def is_out_of_credit_message(text: Optional[str]) -> bool:
+    """True when ``text`` names a spent balance or budget: the marker sets
+    behind ``OUT_OF_CREDIT_REASONS``, read without an error type.
+
+    This is the one list of out-of-credit wordings. Layers that decide
+    whether to RETRY a provider error (nexus_power's step classifier) ask
+    here, so a 429 whose body says the wallet or budget is spent is never
+    retried as a rate limit while this module files it as out-of-credit.
+    """
+    hay = (text or "").lower()
+    return any(
+        _marker_hit(m, hay)
+        for m in (*_FREE_TIER_BUDGET_MARKERS, *_INSUFFICIENT_BALANCE_MARKERS)
+    )
+
+
 def classify_self_serviceable(
     error_type: Optional[str], error_message: Optional[str]
 ) -> Optional[str]:

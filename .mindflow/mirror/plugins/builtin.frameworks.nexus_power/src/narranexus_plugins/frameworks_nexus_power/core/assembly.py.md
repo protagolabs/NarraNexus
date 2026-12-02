@@ -4,6 +4,10 @@ last_verified: 2026-12-02
 stub: false
 ---
 
+## 2026-12-02 — 默认 StepRetry 拿到本 turn 的 cancel
+
+`__post_init__` 用 `StepRetry(cancel=self.cancel)` 填 retry 座位，重试等待随 Stop 立刻结束（配合 loop 重试循环顶部的取消检查）。
+
 ## 2026-12-02 — `context_status` 键名 `input_tokens_last_step` → `context_tokens_last_step`
 
 值来自 `ledger.last_context_tokens()`：上一步整段 prompt（含缓存部分），与同一输出里的 `context_window` 可直接比较。
