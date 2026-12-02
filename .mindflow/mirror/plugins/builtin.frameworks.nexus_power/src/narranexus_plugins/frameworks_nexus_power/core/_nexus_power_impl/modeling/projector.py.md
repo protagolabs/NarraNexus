@@ -1,8 +1,16 @@
 ---
 code_file: plugins/builtin.frameworks.nexus_power/src/narranexus_plugins/frameworks_nexus_power/core/_nexus_power_impl/modeling/projector.py
-last_verified: 2026-09-24
+last_verified: 2026-12-02
 stub: false
 ---
+
+## 2026-12-02 — `conversation_end`：尾巴边界的唯一定义
+
+「末尾连续 system 段 = 每步尾巴」是 [[protocols]] 里 `ContextProjector` 的契约，本类按它追加尾巴。
+「对话在哪结束、尾巴从哪开始」由 `conversation_end` 给出；现有读者恰好两个：[[prompt_cache]]（历史断点）、
+[[model_client]]（Anthropic 方言改角色），都调它，不各自手写。loop 的续写判定（`_ends_with_assistant`）目前仍手写
+`messages[-1]`，由后续分支 `fix/nexus-truncated-text-continuation` 连同续写 turn 的摆放位置一起迁到本函数。
+尾巴可能为空（静默 turn 没有计划/来源/回复工具时），此时返回值就是 `len(messages)`。
 
 ## 2026-09-24 浏览器视觉输入
 

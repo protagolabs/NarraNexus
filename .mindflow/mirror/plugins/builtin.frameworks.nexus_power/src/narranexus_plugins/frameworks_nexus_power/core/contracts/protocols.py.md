@@ -1,8 +1,15 @@
 ---
 code_file: plugins/builtin.frameworks.nexus_power/src/narranexus_plugins/frameworks_nexus_power/core/contracts/protocols.py
-last_verified: 2026-09-03
+last_verified: 2026-12-02
 stub: false
 ---
+
+## 2026-12-02 — ContextProjector 的尾巴契约写进协议
+
+投影末尾连续的 `role: system` 段就是本步尾巴（计划、回复规则等每步重渲的状态），且只能是尾巴：缓存规划不在它上面
+放断点，model client 的方言层会搬动它（Anthropic 线上变成历史之后带标签的 user 消息，所以内容必须是 `str`）。
+不属于尾巴的内容不得以 system 消息留在末尾。projector 是可替换扩展点（`ep.PROJECTOR` / `NX_BIND__`），这条规则
+此前只写在实现类里，替换实现的人读不到。`conversation_end`（[[projector]]）的 docstring 指回这里。签名不变。
 
 ## 2026-09-03（批 2a.5）— `ToolExecutor.model_tools()`
 
