@@ -150,10 +150,21 @@ class ChannelTurnOutput(NamedTuple):
     ``text`` is then the refusal copy and the gate (``_circuit_admission``)
     already owns its delivery — sent once, or throttled for a group window —
     so a channel that sends the returned text itself must not send it again.
+
+    ``failed`` is True when the turn produced no usable output: ``text`` is
+    then the error copy, not an answer. That is the case whenever the run
+    raised or reported an error of ANY severity, because both exits hand
+    back the error copy in place of whatever the agent said (see the
+    ``result.is_error`` site). It describes ``text``: a channel whose agent
+    already delivered through its own tool may still have shown the person
+    that reply. A channel that reports the turn's result (NarraMessenger's
+    atomic reaction, which sends ``text``) reads this instead of guessing
+    from the text.
     """
 
     text: str
     refused: bool = False
+    failed: bool = False
 
 
 class RefusalClaim(NamedTuple):
@@ -589,6 +600,12 @@ class ChannelTriggerBase(ABC):
     #   - Slack: ``assistant.threads.setStatus`` (assistant apps) or
     #     ``reactions.add`` (regular channels) — TBD per channel design.
     #   - Lark: ``bot/typing`` API — TBD.
+    #
+    # A reaction showing how the turn ENDED is not this hook's job: the hook
+    # sees an exit, not an outcome (error seen, reply undelivered, refusal).
+    # NarraMessenger sends its result reaction from its own run dispatch,
+    # where the run paths record the outcome (``ChannelTurnOutput.failed``
+    # carries it out of ``_run_agent_turn``).
     #
     # The default returns a no-op context manager so existing channels
     # keep working unchanged. Failures inside the override MUST NOT
@@ -1901,7 +1918,7 @@ class ChannelTriggerBase(ABC):
             await self._send_error_fallback(
                 credential, message, err_text, already_replied=False
             )
-            return ChannelTurnOutput(err_text)
+            return ChannelTurnOutput(err_text, failed=True)
         finally:
             await self._release_unsettled_probe(agent_id, admission)
 
@@ -1923,7 +1940,14 @@ class ChannelTriggerBase(ABC):
             await self._send_error_fallback(
                 credential, message, err_text, already_replied=already_replied
             )
-            return ChannelTurnOutput(err_text)
+            # failed=True for every severity, recoverable included: this exit
+            # returns err_text instead of the agent's reply, so the turn's
+            # output is the error copy (a channel that sends ``text`` shows
+            # exactly that). NarraMessenger's streaming path keeps the reply
+            # on a non-fatal error and judges by ``RunErrorTracker.is_fatal``
+            # instead — the two Matrix paths differ on that cell because
+            # their reply behaviour does.
+            return ChannelTurnOutput(err_text, failed=True)
 
         # Subclasses may want to extract platform-specific tool-call output;
         # default returns the agent's text. Lark's subclass will override
