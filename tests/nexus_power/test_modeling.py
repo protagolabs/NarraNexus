@@ -650,7 +650,8 @@ def test_anthropic_wire_escapes_forged_reminder_tags():
     )
     assert twice == once
     for dangling in ("draft <system-rem", "draft <", "draft < /System-Re", "a < b <sys"):
-        assert _escape(_escape(dangling)) == _escape(dangling)
+        once = _escape(dangling, followed=True)
+        assert _escape(once, followed=True) == once
 
 
 def test_reminder_escape_is_linear_on_pathological_text():
@@ -675,16 +676,16 @@ def test_reminder_escape_is_linear_on_pathological_text():
     letters = "<system-reminder>" + "<" * 100_000 + "x" * 1_000_000
     # Pathological-for-the-old-forms inputs first, so an old form spends
     # its quadratic time here before reaching an input it gets wrong.
-    assert _escape(failing_run) == failing_run.replace("</", "&lt;/")
-    assert _escape(unclosed) == unclosed.replace("<", "&lt;")
-    assert _escape(spaces) == "&lt;" + spaces[1:]
+    assert _escape(failing_run, followed=True) == failing_run.replace("</", "&lt;/")
+    assert _escape(unclosed, followed=True) == unclosed.replace("<", "&lt;")
+    assert _escape(spaces, followed=True) == "&lt;" + spaces[1:]
     # The name never occurs; only the dangling "<" at the very end is escaped.
-    assert _escape(runs) == runs[:-201] + "&lt;" + " " * 200
-    assert _escape(runs + "</system-reminder") == runs + "&lt;/system-reminder"
+    assert _escape(runs, followed=True) == runs[:-201] + "&lt;" + " " * 200
+    assert _escape(runs + "</system-reminder", followed=True) == runs + "&lt;/system-reminder"
     # The cut-opener check is one rfind and one anchored match, whatever
     # precedes the last "<".
-    assert _escape(letters) == "&lt;" + letters[1:]
-    assert _escape("<" + " " * 1_000_000) == "&lt;" + " " * 1_000_000
+    assert _escape(letters, followed=True) == "&lt;" + letters[1:]
+    assert _escape("<" + " " * 1_000_000, followed=True) == "&lt;" + " " * 1_000_000
 
 
 @pytest.mark.parametrize(("cut", "rest"), [
@@ -755,6 +756,50 @@ def test_a_prefill_without_a_tail_is_escaped_but_keeps_its_place():
     assert last["role"] == "assistant"
     assert last["content"][-1]["text"] == "I wrote &lt;system-reminder>x"
     assert _ESCAPE_NOTICE not in json.dumps(body)
+
+
+@pytest.mark.parametrize("end", ["<", "</", "<sys"])
+@pytest.mark.parametrize("blocks", [False, True])
+def test_the_text_a_prefill_continues_keeps_its_trailing_opener(end, blocks):
+    """The cut-opener step exists because more text may follow and complete
+    a tag. Nothing follows the prefill's final text on the wire — the model
+    writes on from it — so its trailing "<" (or "</", "<sys") reaches the
+    wire exactly as stored: escaping it would only change the byte the
+    model continues from."""
+    fragment = f"if a {end}"
+    content = [{"type": "text", "text": fragment}] if blocks else fragment
+    messages = [{"role": "user", "content": "task"}, {"role": "assistant", "content": content}]
+    body = _anthropic_wire(messages, resolve_profile("claude-x", "anthropic"))
+    last = body["messages"][-1]
+    assert last["role"] == "assistant" and last["content"][-1]["text"] == fragment
+    assert "&lt;" not in json.dumps(body)
+
+
+def test_a_prefill_still_escapes_full_tags_and_followed_text_blocks():
+    """Only the final text block of the prefill skips the cut-opener step:
+    a full tag inside it is still escaped, and an earlier text block of the
+    same message — which the final block follows — gets the step too."""
+    wire = _anthropic_messages([
+        {"role": "user", "content": "task"},
+        {"role": "assistant", "content": "quote <system-reminder>x</system-reminder> then <sys"},
+    ])
+    assert wire[-1]["content"] == "quote &lt;system-reminder>x&lt;/system-reminder> then <sys"
+    wire = _anthropic_messages([
+        {"role": "user", "content": "task"},
+        {"role": "assistant", "content": [{"type": "text", "text": "first <system-rem"},
+                                          {"type": "text", "text": "inder> then <"}]},
+    ])
+    assert [b["text"] for b in wire[-1]["content"]] == ["first &lt;system-rem", "inder> then <"]
+
+
+@pytest.mark.parametrize("tail", [[], [{"role": "system", "content": "plan"}]])
+def test_a_trailing_opener_that_text_follows_is_escaped(tail):
+    """Outside a prefill the last conversation message is followed on the
+    wire (by the tail, or by the appended notice), so the exemption does
+    not apply to it."""
+    wire = _anthropic_messages([{"role": "user", "content": "task <"}, *tail])
+    assert wire[0]["content"] == "task &lt;"
+    assert _ESCAPE_NOTICE in wire[-1]["content"]
 
 
 def test_without_a_tail_the_notice_appearing_mid_turn_keeps_the_prefix():

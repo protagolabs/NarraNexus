@@ -27,6 +27,11 @@ stub: false
   长度不变、逐条同一对象；`test_a_prefill_without_a_tail_is_escaped_but_keeps_its_place`：以 assistant 结尾（prefill）→ 照样转义，
   不追加说明，assistant 仍是最后一条；`test_without_a_tail_the_notice_appearing_mid_turn_keeps_the_prefix`：无尾巴时说明句
   在回合中途出现，前一步缓存前缀仍是后一步的字节前缀；
+- `test_the_text_a_prefill_continues_keeps_its_trailing_opener`（残句以 `<` / `</` / `<sys` 结尾，字符串与块两种形态）：经真
+  litellm，线上最后一条 assistant 文本与存储逐字节相同、整份线上没有 `&lt;`；`test_a_prefill_still_escapes_full_tags_and_followed_text_blocks`：
+  残句中间的完整标签仍转义、结尾残缺开头不动；块形态里非最后一个 text 块结尾的残缺开头照样转义；
+  `test_a_trailing_opener_that_text_follows_is_escaped`：非 prefill 的最后一条对话消息后面跟着尾巴或说明消息，结尾 `<` 照样转义
+  （豁免写宽了即红）；
 - `test_the_tool_marker_is_message_level_only_on_the_anthropic_route`：openai 路由 + breakpoints profile 的 tool 消息仍用块形态标记；
 - `test_anthropic_escape_touches_text_only`：含标签的 tool_call 参数、`reasoning_content`、thinking 块、图片原样上线，
   只有 assistant 的 text 块被转义；去掉那条消息后请求里没有任何转义，尾巴不带说明句；

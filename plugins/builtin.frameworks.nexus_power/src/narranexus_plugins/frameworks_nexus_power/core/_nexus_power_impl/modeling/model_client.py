@@ -410,8 +410,8 @@ def _anthropic_messages(messages: list[ProviderMessage]) -> list[ProviderMessage
     as platform text.
 
     The tag is a delimiter, so no other text of the request may carry it:
-    tags in the conversation's text (user, tool and assistant: the model
-    can be talked into writing one) are escaped by ``_escaped_tags``, and
+    tags in the text of every non-system message (assistant included: the
+    model can be talked into writing one) are escaped by ``_escaped_tags``, and
     so are any inside the tail itself. Each history message is rewritten
     by a pure function of that message alone, so it has the same bytes at
     every step — the byte-prefix the cache depends on.
@@ -424,7 +424,22 @@ def _anthropic_messages(messages: list[ProviderMessage]) -> list[ProviderMessage
     breakpoint indices are unaffected. The one exception is a request
     that ends with an assistant message and has no tail: that is a
     prefill (the model continues that text), and a user turn after it
-    would end the prefill, so the notice waits for the next request.
+    would end the prefill, so the notice is held back until the next
+    request that has a tail (or is otherwise not a prefill) — across
+    consecutive prefills that can be several requests.
+
+    The same prefill fact decides one more thing. The cut-opener step of
+    ``_escape`` exists because more text may follow and complete a tag;
+    the prefill's final text block is the last text of the request, the
+    point the model writes on from, so nothing on the wire follows it and
+    escaping its trailing ``<`` would only change the byte the model
+    continues from (and the stored reply gets the unescaped original).
+    It alone skips that step; full openers in it are still escaped. This
+    does not break per-message byte stability: the exempt fragment is
+    never history in the same form — on the next step it is followed by
+    its continuation (another message, cut-opener step applied again) —
+    and history that must keep its bytes across steps is never the last
+    text.
 
     Returns a new list; stored history is untouched. An all-system list is
     the leading block, not a tail.
@@ -432,12 +447,15 @@ def _anthropic_messages(messages: list[ProviderMessage]) -> list[ProviderMessage
     end = conversation_end(messages)
     if not end:
         return list(messages)
-    conversation = [_escaped_tags(m) for m in messages[:end]]
+    prefill = end == len(messages) and messages[-1].get("role") == "assistant"
+    conversation = [
+        _escaped_tags(m, continued=prefill and i == end - 1)
+        for i, m in enumerate(messages[:end])
+    ]
     tail = [_tail_text(m) for m in messages[end:]]
     escaped = any(
         new is not old for new, old in zip(conversation, messages[:end])
     ) or any(text != m["content"] for text, m in zip(tail, messages[end:]))
-    prefill = not tail and conversation[-1].get("role") == "assistant"
     if escaped and not prefill:
         tail = [*tail[:-1], "\n\n".join([*tail[-1:], _ESCAPE_NOTICE])]
     return [*conversation, *(
@@ -446,7 +464,7 @@ def _anthropic_messages(messages: list[ProviderMessage]) -> list[ProviderMessage
     )]
 
 
-def _escaped_tags(message: ProviderMessage) -> ProviderMessage:
+def _escaped_tags(message: ProviderMessage, *, continued: bool) -> ProviderMessage:
     """A conversation message with the reminder tags in its TEXT escaped
     (string content and ``text`` blocks): still readable, no longer the
     tag. Every role litellm keeps in ``messages`` is covered (user, tool,
@@ -454,19 +472,26 @@ def _escaped_tags(message: ProviderMessage) -> ProviderMessage:
     the top-level ``system`` field away from the tail, passes. Nothing else
     is touched — not tool-call arguments (the record of what ran), not
     reasoning or thinking blocks (signatures cover their bytes), not
-    images. Idempotent; a message with nothing to escape is returned as it
-    is."""
+    images. ``continued``: the model writes on from this message's final
+    text block (a prefill), so nothing follows that text on the wire (see
+    ``_anthropic_messages``). Idempotent; a message with nothing to escape
+    is returned as it is."""
     if message.get("role") == "system":
         return message
     content = message.get("content")
     if isinstance(content, str):
-        escaped: Any = _escape(content)
+        escaped: Any = _escape(content, followed=not continued)
     elif isinstance(content, list):
-        escaped = [
-            {**block, "text": _escape(block["text"])}
+        texts = [
+            i for i, block in enumerate(content)
             if isinstance(block, dict) and block.get("type") == "text"
-            and isinstance(block.get("text"), str) else block
-            for block in content
+            and isinstance(block.get("text"), str)
+        ]
+        final = texts[-1] if continued and texts else -1
+        escaped = [
+            {**block, "text": _escape(block["text"], followed=i != final)}
+            if i in texts else block
+            for i, block in enumerate(content)
         ]
     else:
         return message
@@ -484,10 +509,10 @@ def _tail_text(message: ProviderMessage) -> str:
         raise TypeError(
             f"per-step tail content must be str, got {type(content).__name__}"
         )
-    return _escape(content)
+    return _escape(content, followed=True)  # the wrapper's close follows
 
 
-def _escape(text: str) -> str:
+def _escape(text: str, *, followed: bool) -> str:
     """``text`` with the ``<`` of every reminder-tag opener escaped, and of
     an opener cut off at the end of the text.
 
@@ -498,15 +523,20 @@ def _escape(text: str) -> str:
     first text, followed only by the gap and a proper prefix of the name
     (possibly empty) up to that text's end; escaping that ``<`` too closes
     every split, however many texts it spans. A dangling ``<`` in ordinary
-    text is escaped as well — wire only, and the notice says so. One
-    ``rfind`` and one anchored match: linear."""
+    text is escaped as well — wire only, and the notice says so. That step
+    is for a text that more text FOLLOWS on the wire (``followed``, decided
+    by the caller, which knows the position); the text the model writes on
+    from is not followed and skips it. One ``rfind`` and one anchored
+    match: linear."""
     if _REMINDER_NAME.search(text):
         text = _REMINDER_OPENER.sub("&lt;", text)
+    if not followed:
+        return text
     cut = text.rfind("<")
     if cut < 0:
         return text
     stem = _OPENER_GAP.match(text, cut + 1).end()
-    partial = text[stem:]
+    partial = text[stem : stem + len(_REMINDER_TAG_NAME)]
     # A proper prefix: completing it with the rest of the name gives a
     # name the opener's own (case-insensitive) matcher accepts.
     if len(partial) < len(_REMINDER_TAG_NAME) and _REMINDER_NAME.fullmatch(
