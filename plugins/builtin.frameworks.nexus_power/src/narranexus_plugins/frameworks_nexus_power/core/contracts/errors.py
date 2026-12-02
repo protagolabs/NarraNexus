@@ -21,9 +21,13 @@ that never learned it. ``OUTPUT_TRUNCATED`` is armed at most once per
 turn (see loop.py's ``_truncation_retried``): a model whose thinking
 still exhausts a doubled budget is not going to succeed on a third try,
 so the loop surfaces it as a real, terminal failure instead of retrying
-forever. ``IMAGE_INPUT_REJECTED`` is likewise one-shot and only when the
-rejected request actually carried an image: a text-only model is a
-deterministic 400, not a flaky backend.
+forever. A reply whose TEXT the cap severed is continued instead, as
+often as it is cut (modeling/output_cut.py); a continuation that writes
+nothing is the empty case above, reported where the turn would
+otherwise close.
+``IMAGE_INPUT_REJECTED`` is likewise one-shot and only when the rejected
+request actually carried an image: a text-only model is a deterministic
+400, not a flaky backend.
 """
 
 from __future__ import annotations
@@ -41,7 +45,7 @@ class ErrorType(Enum):
     SERVER_ERROR = "server_error"
     CONTEXT_OVERFLOW = "context_overflow"  # reactive-compaction trigger
     PREFILL_REJECTED = "prefill_rejected"  # continuation-turn retry trigger
-    OUTPUT_TRUNCATED = "output_truncated"  # budget-doubling retry trigger
+    OUTPUT_TRUNCATED = "output_truncated"  # output cap hit after the loop's one repair
     IMAGE_INPUT_REJECTED = "image_input_rejected"  # image-withholding retry trigger
     UNKNOWN = "unknown"
 

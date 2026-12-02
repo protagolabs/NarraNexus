@@ -1,8 +1,14 @@
 ---
 code_file: plugins/builtin.frameworks.nexus_power/src/narranexus_plugins/frameworks_nexus_power/core/contracts/model.py
-last_verified: 2026-09-10
+last_verified: 2026-12-02
 stub: false
 ---
+
+## 2026-12-02 — `ModelRequest.continued`
+
+`continued: int | None = None`：`messages` 里模型被要求接着写的那条 assistant 的下标。只由 loop 在插入续写消息
+（`CONTINUE_PREFILL`）时设置，其余构造点不传、行为不变。[[model_client]] 用它让那条消息最后一个 text 块跳过残缺开头
+转义；不参与断点规划。
 
 ## 2026-09-10（B-03）— `ProviderProfile.thinks_by_default` 与 `ModelRequest.floor_multiplier`
 

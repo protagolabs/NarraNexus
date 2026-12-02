@@ -10,7 +10,9 @@ illegal paths simply do not exist as methods):
   1. tool_use/tool_result pairing — an interruption can only close open
      calls through ``synthesize_interrupted_results``;
   2. role alternation in the projected provider messages — assistant
-     blocks fold at step boundaries, tool messages follow their calls;
+     blocks fold at step boundaries, a step that follows a text-only
+     assistant message (the loop's continuation of cut text) folds into
+     that message, tool messages follow their calls;
   3. seq monotonicity — this class is the only seq allocator.
 
 "Entry is schema": ``entries()`` rows persist verbatim as future
@@ -295,9 +297,12 @@ class TurnLedger:
         model: str,
         structured_output: Any = None,
         cost_usd: float | None = None,
+        continuations: int = 0,
     ) -> LoopEvent:
         """Turn closure — the billing chain's single data source; every
-        termination path must emit exactly one of these."""
+        termination path must emit exactly one of these. ``continuations``
+        (text cuts the loop asked the model to continue) is a diagnostic:
+        a long reply is continued as often as it is cut, never capped."""
         self._fold_step_message()
         return self._emit(
             "model",
@@ -308,6 +313,7 @@ class TurnLedger:
                 "num_steps": self._steps,
                 "structured_output": structured_output,
                 "cost_usd": cost_usd,
+                "continuations": continuations,
             },
             usage=self._usage,
         )
@@ -362,13 +368,36 @@ class TurnLedger:
     # ------------------------------------------------------------------
 
     def _fold_step_message(self) -> None:
-        """Fold the current step's text + calls into one assistant message."""
+        """Fold the current step's text + calls into one assistant message.
+
+        When the previous turn message is an assistant message without
+        tool calls, this step continues it (the loop asked for the rest of
+        cut text; nothing else puts two steps back to back without a user
+        or tool message between them), so the step folds INTO that message:
+        text appended, this step's calls attached, and reasoning joined in
+        order with a blank line between the steps' CoTs — every step that
+        wrote part of this message's text contributes its own reasoning,
+        unlike an empty step's abandoned CoT, which is discarded. This
+        turn's projection then holds the reply as one message and roles keep
+        alternating on every route; cross-turn history is rebuilt from the
+        event log by ``history_projection``, which folds consecutive
+        monologue the same way. A message that already carries tool calls is
+        never extended — its results follow it. The merged message replaces
+        the old one rather than mutating it, since earlier requests still
+        hold the old dict."""
         if not self._step_text and not self._step_calls:
             return
         message: ProviderMessage = {"role": "assistant"}
         text = "".join(self._step_text)
-        message["content"] = text if text else None
         thinking = "".join(self._step_thinking)
+        previous = self._turn_messages[-1] if self._turn_messages else {}
+        continues = previous.get("role") == "assistant" and not previous.get("tool_calls")
+        if continues:
+            text = (previous.get("content") or "") + text
+            thinking = "\n\n".join(
+                part for part in (previous.get("reasoning_content") or "", thinking) if part
+            )
+        message["content"] = text if text else None
         if thinking:
             message["reasoning_content"] = thinking
         if self._step_calls:
@@ -385,7 +414,10 @@ class TurnLedger:
                 }
                 for call in self._step_calls
             ]
-        self._turn_messages.append(message)
+        if continues:
+            self._turn_messages[-1] = message
+        else:
+            self._turn_messages.append(message)
         self._step_text = []
         self._step_calls = []
         self._step_thinking = []

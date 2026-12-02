@@ -4,6 +4,18 @@ last_verified: 2026-12-02
 stub: false
 ---
 
+## 2026-12-02 — 续写折进被续写的消息；`turn_done` 带续写次数
+
+`_fold_step_message`：上一条本 turn 消息是**不带 tool_calls** 的 assistant 时，这一步接着它写（loop 要求续写被切的文本；
+没有别的路径会让两步之间没有 user/tool 消息），于是折进那一条：文本追加、本步的调用挂上，`reasoning_content` 按顺序用空行隔开
+拼起来——写出这条消息各段文字的每一步都贡献自己的思考，这和空 step 被放弃的 CoT（丢弃，见 [[loop]]）不是一回事。
+不带调用的那条才会被延长——带 tool_calls 的消息后面跟着它的结果，永不延长。新 dict 替换旧 dict 而不是原地改（之前的请求还持有
+旧 dict）。这让文件头的不变式 2（角色交替）在续写路径上也是构造保证：OpenAI 路由不合并相邻同角色消息，严格的兼容端点会 400。
+本 turn 的投影（`_turn_messages`）里回复是一条消息；跨 turn 的历史由 `history_projection` 从事件日志重建，它本来就把连续的独白段折成
+一条 assistant，两边一致。
+事件日志（`entries()`）、UI 事件、每步 usage 都按 step 记，不受影响；`discard_step` 只作用于还没折叠的 step，丢弃一次续写尝试
+不会动到它要续写的那条。`close_turn(continuations=…)`：本 turn loop 要求续写的次数，作为诊断写进 `turn_done`，从不用作上限。
+
 ## 2026-12-02 — 记录整段 prompt 而非未缓存部分
 
 `done` 事件把 `usage.context_tokens` 记下，经 `last_context_tokens()` 读出（原名 `last_input_tokens`，名字随语义改掉，不留别名）。原来记 `usage.input_tokens`（只含未命中缓存

@@ -152,6 +152,10 @@ class ModelRequest:
     # wall on a near-full context; the loop accepts that for the single
     # replayed step and resets to 1 afterwards.
     floor_multiplier: int = 1
+    # Index in ``messages`` of the assistant message the model is asked to
+    # continue: set by the loop when it inserts its continuation turn
+    # after it, None otherwise. Only the loop knows that turn is its own.
+    continued: int | None = None
 
 
 # R3: a closed kind vocabulary. Providers may evolve freely — we always

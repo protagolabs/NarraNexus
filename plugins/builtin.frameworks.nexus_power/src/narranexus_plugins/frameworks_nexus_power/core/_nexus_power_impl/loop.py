@@ -61,8 +61,13 @@ from narranexus_plugins.frameworks_nexus_power.core._nexus_power_impl.modeling.a
 from narranexus_plugins.frameworks_nexus_power.core._nexus_power_impl.modeling.compaction import (
     estimate_message_tokens,
 )
-from narranexus_plugins.frameworks_nexus_power.core._nexus_power_impl.modeling.profiles import (
-    requested_max_tokens,
+from narranexus_plugins.frameworks_nexus_power.core._nexus_power_impl.modeling.output_cut import (
+    TRUNCATING_STOP_REASONS,
+    CutAction,
+    judge_output_cut,
+)
+from narranexus_plugins.frameworks_nexus_power.core._nexus_power_impl.modeling.projector import (
+    conversation_end,
 )
 from narranexus_plugins.frameworks_nexus_power.core._nexus_power_impl.modeling.prompt_cache import (
     plan_cache,
@@ -75,10 +80,10 @@ from narranexus_plugins.frameworks_nexus_power.core._nexus_power_impl.session.tu
 )
 
 
-# Sent only after a backend has actually refused a trailing assistant
-# message. Worded to buy back what the repair costs: the model is being
-# asked to resume its own sentence, so it must not restate the part the
-# user already has.
+# Sent after a backend has actually refused a trailing assistant message,
+# or to resume text the output cap cut. Worded to buy back what the repair
+# costs: the model is being asked to resume its own sentence, so it must
+# not restate the part the user already has.
 CONTINUE_PREFILL = (
     "Continue your previous message exactly where it stopped. "
     "Do not repeat any earlier content and do not add any preamble — "
@@ -110,7 +115,10 @@ class NexusPowerLoop:
         self._a = assembly
         self._ledger = ledger
         self._closed = False
-        self._continuation_turn = False  # prefill repair, armed at most once
+        self._continuation_turn = False  # prefill-rejection repair, armed at most once
+        self._continuing = False  # the next request asks for the rest of cut text
+        self._continuations = 0  # diagnostic only: reported on turn_done, never a cap
+        self._unreported_cut = ""  # OUTPUT_TRUNCATED owed if the turn ends now
         self._turn_expressed = False     # any expressive call seen this turn
         # Any COMMITTED text on a step that ran with no expression tool.
         self._turn_text_streamed = False
@@ -241,90 +249,39 @@ class NexusPowerLoop:
                         yield ev
                     return
 
-                # ---- OUTPUT-BUDGET TRUNCATION -------------------------------
-                # A step that came back with zero text and zero tool calls
-                # AND a stop_reason admitting the output cap severed the
-                # response is not "no more actions" — it is a thinking-
-                # by-default model that spent its entire ``max_tokens`` on
-                # hidden chain-of-thought before it could reach an answer
-                # (measured 2026-09-08 against NetMind's DeepSeek-V4-Pro).
-                # Left alone this falls through STOP_CHECK and closes as
-                # NO_MORE_ACTIONS with a real reply the model never got to
-                # write — a silent empty run. Double the floor and replay
-                # the step ONCE (armed via ``_truncation_retried``, same
-                # "repair the request, not a verdict on the error" idiom as
-                # PREFILL_REJECTED) — but ONLY if doubling can actually ask
-                # for more: a model whose ceiling already sits at (or a
-                # user override that already pins) the current budget would
-                # replay a byte-identical request and 100%-certainly fail
-                # again, burning a full extra round-trip for nothing.
-                # If the doubled budget still
-                # yields nothing, a third try would not either, so surface
-                # a real, terminal failure instead of retrying forever.
-                #
-                # This check sits before DRAIN_STEERING and the replay
-                # ``continue``s straight back to PROJECT, so a steering
-                # message that arrived during the truncated step is drained
-                # one model call later (after the replayed step). Accepted:
-                # the replay is at most one extra call per turn and the
-                # message is not lost, only deferred.
-                stop_reason = step_meta.get("stop_reason", "")
-                produced_output = bool(step_calls) or step_meta.get("had_text") == "1"
-                if not produced_output and stop_reason in _TRUNCATING_STOP_REASONS:
-                    # One source of truth for "what this request sent":
-                    # the same function the model client used, so a pinned
-                    # ``params.extra['max_tokens']`` (which always wins)
-                    # makes both values equal and rules the replay out.
-                    current_budget = requested_max_tokens(
-                        a.model.profile,
-                        request.params.extra,
-                        request.input_tokens_estimate,
-                        floor_multiplier=request.floor_multiplier,
-                    )
-                    next_multiplier = request.floor_multiplier * 2
-                    new_budget = requested_max_tokens(
-                        a.model.profile,
-                        request.params.extra,
-                        request.input_tokens_estimate,
-                        floor_multiplier=next_multiplier,
-                    )
-                    if not self._truncation_retried and new_budget > current_budget:
-                        self._truncation_retried = True
-                        self._truncation_floor_multiplier = next_multiplier
-                        # The empty step folded to nothing in
-                        # `_turn_messages` (`_fold_step_message` no-ops
-                        # when text+calls are both empty), but its CoT is
-                        # NOT nothing: `_step_thinking` accumulated the
-                        # whole thinking-exhausted budget and that early
-                        # return does not clear it. Left alone, the
-                        # replayed step's OWN thinking would be appended
-                        # onto this abandoned CoT and folded into one
-                        # `reasoning_content` — a concatenation, not the
-                        # CoT that actually produced the replay's tool
-                        # call. `discard_step()`
-                        # clears all three step buffers and is a no-op on
-                        # the already-empty text/calls, so it only ever
-                        # fixes the leaked thinking here.
-                        ledger.discard_step()
-                        continue  # the outer loop rebuilds the request
-                    async for ev in self._fail(
-                        LoopError(
-                            ErrorType.OUTPUT_TRUNCATED,
-                            "model output truncated: thinking exhausted the "
-                            f"output budget (max_tokens={current_budget})",
-                        )
-                    ):
-                        yield ev
-                    return
-                # The boosted floor served exactly the step it was armed
-                # for. Every later step gets the plain floor back: the
-                # floor deliberately wins over headroom (see
-                # ``output_budget``), so a multiplier left in place would
-                # keep pushing ``input + max_tokens`` past the wall on
-                # every later, larger-input step of this turn.
-                # ``_truncation_retried`` stays armed, so a later
-                # truncation fails instead of retrying again.
+                # ---- OUTPUT CUT (modeling/output_cut.py) ---------------------
+                # A replay defers a steering message by one model call; a
+                # continuation goes through DRAIN_STEERING like any step.
+                produced = bool(step_calls) or step_meta.get("had_text") == "1"
+                if not produced:
+                    # Its thinking is still buffered: the next step to fold would
+                    # carry it in its ``reasoning_content`` — a concatenation,
+                    # not the CoT that actually produced that step's output.
+                    ledger.discard_step()
+                cut = judge_output_cut(
+                    a.model.profile, request,
+                    text=step_meta.get("text", ""),
+                    had_calls=bool(step_calls),
+                    stop_reason=step_meta.get("stop_reason", ""),
+                    output_tokens=int(step_meta.get("output_tokens") or 0),
+                    budget_retried=self._truncation_retried,
+                )
+                # A boosted floor serves only the step it was armed for; left
+                # in place it pushes input + max_tokens past the wall.
                 self._truncation_floor_multiplier = 1
+                if not (cut and cut.action is CutAction.REPLAY):
+                    # A replay re-sends the same request, a continuation included.
+                    self._continuing = bool(cut and cut.action is CutAction.CONTINUE)
+                # A pending cut is settled only by a step that produced
+                # something; an empty step after it must not close cleanly.
+                if cut and cut.action is CutAction.EXHAUSTED:
+                    self._unreported_cut = cut.message
+                elif produced:
+                    self._unreported_cut = ""
+                if cut and cut.action is CutAction.REPLAY:
+                    self._truncation_retried = True
+                    self._truncation_floor_multiplier = cut.floor_multiplier
+                    continue
 
                 # ---- DISPATCH ---------------------------------------------
                 for call in step_calls:
@@ -444,6 +401,13 @@ class NexusPowerLoop:
                         )
                     continue
 
+                if self._continuing:
+                    # No steer arrived: ask for the rest of the cut text. A steer
+                    # that did arrive took the step above — the user redirects
+                    # mid-reply, as between tool steps, and the fragment stays.
+                    self._continuations += 1
+                    continue
+
                 # ---- WAIT_FOR_INPUT ---------------------------------------
                 # Opt-in: the agent called `wait_for_input` this step, asking to
                 # HOLD the turn open for new input instead of ending it. Reached
@@ -498,6 +462,12 @@ class NexusPowerLoop:
                             ),
                         }])
                         continue
+                    if self._unreported_cut:
+                        async for ev in self._fail(
+                            LoopError(ErrorType.OUTPUT_TRUNCATED, self._unreported_cut)
+                        ):
+                            yield ev
+                        return
                     await a.hooks.fire(HookEvent.STOP, {"steps": ledger.num_steps()})
                     yield await self._close(EndReason.NO_MORE_ACTIONS)
                     return
@@ -507,7 +477,10 @@ class NexusPowerLoop:
                 # (turn_done is the billing chain's sole source).
                 logger.warning("loop exited without closure; emitting turn_done")
                 await self._log(
-                    self._ledger.close_turn(EndReason.ERROR, model=self._a.params.model)
+                    self._ledger.close_turn(
+                        EndReason.ERROR, model=self._a.params.model,
+                        continuations=self._continuations,
+                    )
                 )
 
     # ------------------------------------------------------------------
@@ -519,24 +492,37 @@ class NexusPowerLoop:
         messages = a.projector.project(self._ledger, a.model.profile)
         if self._images_withheld:
             messages = _withhold_images(messages)
-        if self._continuation_turn and _ends_with_assistant(messages):
+        end = conversation_end(messages)
+        # Planned on the projection itself, so on a continuation step the
+        # history breakpoint stays on the last ledger message (the cut
+        # assistant text) rather than on the transient repair turn inserted
+        # below, whose cache write no later step could reuse. The insertion
+        # is at ``end``, past every planned index, so none of them shifts.
+        cache_plan = plan_cache(messages, a.model.profile)
+        resuming = self._continuation_turn or self._continuing
+        continued = None
+        if resuming and end and messages[end - 1].get("role") == "assistant":
             # Transport repair, not turn history: it exists to satisfy a
-            # backend that rejects a trailing assistant message, so it
-            # stays out of the ledger and never reaches the next turn.
+            # backend that rejects a trailing assistant message (or to resume
+            # text the output cap cut), so it stays out of the ledger and
+            # never reaches the next turn.
             #
             # Gated on the shape it repairs, not just on the flag. Once
             # the turn moves on, the projection ends in a tool result and
             # this instruction would be a lie that actively suppresses
             # the model's normal post-tool narration — and, in the
             # Anthropic dialect where tool results ride in user messages,
-            # would stack two user turns in a row.
-            messages = [*messages, {"role": "user", "content": CONTINUE_PREFILL}]
+            # would stack two user turns in a row. It goes before the
+            # per-step tail, which stays last.
+            continued = end - 1
+            messages = [*messages[:end], {"role": "user", "content": CONTINUE_PREFILL}, *messages[end:]]
         tools = [spec.as_openai_tool() for spec in a.tools.model_tools()]
         return ModelRequest(
             messages=messages,
             tools=tools,
             params=a.params,
-            cache_plan=plan_cache(messages, a.model.profile),
+            cache_plan=cache_plan,
+            continued=continued,
             # The measurement is better but is zero on the turn's first
             # step, which is exactly the step whose projection already
             # carries every earlier turn — so take whichever is larger.
@@ -555,6 +541,7 @@ class NexusPowerLoop:
         a, ledger = self._a, self._ledger
         extractors: dict[int, StreamingArgExtractor] = {}
         stream_meta: dict[int, tuple[str, str, bool]] = {}  # index -> (call_id, name, expressive)
+        step_text: list[str] = []  # this step's own text, for the OUTPUT CUT check
         stream = a.model.stream_step(request)
         async for model_event in stream:
             if a.cancel.requested():
@@ -600,17 +587,21 @@ class NexusPowerLoop:
                         )
                 continue
             if kind == "text_delta" and step_meta is not None:
-                # Recorded so the OUTPUT-BUDGET TRUNCATION check in
+                # Recorded so the OUTPUT CUT check in
                 # run_turn can tell "the model answered but stayed brief"
                 # apart from "the model never got past thinking" — both
                 # can carry the same stop_reason, and only the second is
                 # truncation.
                 if model_event.payload.get("text"):
                     step_meta["had_text"] = "1"
+                    step_text.append(str(model_event.payload["text"]))
             if kind == "done" and step_meta is not None:
                 step_meta["stop_reason"] = str(
                     model_event.payload.get("stop_reason", "")
                 )
+                usage = model_event.payload.get("usage")
+                step_meta["output_tokens"] = str(getattr(usage, "output_tokens", 0) or 0)
+                step_meta["text"] = "".join(step_text)
             events = ledger.record_model_event(model_event)
             if kind == "tool_use":
                 payload = model_event.payload
@@ -701,7 +692,9 @@ class NexusPowerLoop:
             logger.warning(f"cost estimation failed: {exc}")
             cost = None
         return await self._log(
-            self._ledger.close_turn(reason, model=model, cost_usd=cost)
+            self._ledger.close_turn(
+                reason, model=model, cost_usd=cost, continuations=self._continuations
+            )
         )
 
     def _turn_delivered(self) -> bool:
@@ -721,16 +714,6 @@ def call_denied_by_hook(call: ToolCall, notes: tuple[str, ...]):
         ok=False,
         error="denied by hook: " + ("; ".join(notes) or "vetoed"),
     )
-
-
-# Stop reasons that admit the output cap severed the response. Kept as a
-# corroborating signal only — see ``unparsed_call_result``.
-_TRUNCATING_STOP_REASONS = frozenset({"length", "max_tokens"})
-
-
-
-def _ends_with_assistant(messages: list[ProviderMessage]) -> bool:
-    return bool(messages) and messages[-1].get("role") == "assistant"
 
 
 def _is_image_part(part: Any) -> bool:
@@ -780,7 +763,7 @@ def unparsed_call_result(
     as corroboration because a truthful provider reports it before the
     JSON is even suspicious, but it can no longer veto the evidence.
     """
-    if call.truncated or stop_reason in _TRUNCATING_STOP_REASONS:
+    if call.truncated or stop_reason in TRUNCATING_STOP_REASONS:
         error = (
             f"arguments truncated ({call.parse_error}): the argument JSON "
             "stops mid-value, so the response ended before the arguments "

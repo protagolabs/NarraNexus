@@ -281,3 +281,51 @@ def test_thinking_folds_into_the_assistant_message_and_discard_drops_it():
     ledger.record_model_event(ModelEvent(kind="text_delta", payload={"text": "fresh"}))
     ledger.record_model_event(ModelEvent(kind="done", payload={"stop_reason": "stop"}))
     assert "reasoning_content" not in ledger.provider_messages()[-1]
+
+
+def test_a_step_after_a_text_only_message_folds_into_it():
+    """Back-to-back steps (the loop's continuation of cut text) fold into
+    one assistant message: text appended, reasoning joined in order with a
+    blank line between the steps, the continuing step's calls attached.
+    Roles keep alternating."""
+    ledger = TurnLedger("t1")
+    ledger.record_model_event(ModelEvent(kind="thinking_delta", payload={"text": "think one. "}))
+    ledger.record_model_event(_text("the first half"))
+    ledger.record_model_event(_done())
+    ledger.record_model_event(ModelEvent(kind="thinking_delta", payload={"text": "think two."}))
+    ledger.record_model_event(_text(" and the rest"))
+    ledger.record_model_event(_tool_use("c1", "bash"))
+    ledger.record_model_event(_done())
+
+    (message,) = ledger.provider_messages()
+    assert message["content"] == "the first half and the rest"
+    assert message["reasoning_content"] == "think one. \n\nthink two."
+    assert [c["id"] for c in message["tool_calls"]] == ["c1"]
+
+
+def test_discarding_a_continuation_step_keeps_the_fragment():
+    """A continuation attempt that broke mid-stream is discarded before it
+    folds; the fragment it was continuing stays as it was."""
+    ledger = TurnLedger("t1")
+    ledger.record_model_event(_text("the first half"))
+    ledger.record_model_event(_done())
+    ledger.record_model_event(_text(" broken attempt"))
+    ledger.discard_step()
+    ledger.record_model_event(_text(" and the rest"))
+    ledger.record_model_event(_done())
+
+    assert [m["content"] for m in ledger.provider_messages()] == ["the first half and the rest"]
+
+
+def test_a_message_with_tool_calls_is_never_extended():
+    """Its results belong right after it; a later step never folds into it
+    (even with the results still outstanding)."""
+    ledger = TurnLedger("t1")
+    ledger.record_model_event(_tool_use("c1", "bash"))
+    ledger.record_model_event(_done())
+    ledger.record_model_event(_text("done"))
+    ledger.record_model_event(_done())
+
+    messages = ledger.provider_messages()
+    assert len(messages) == 2 and messages[1]["content"] == "done"
+    assert "tool_calls" not in messages[1]

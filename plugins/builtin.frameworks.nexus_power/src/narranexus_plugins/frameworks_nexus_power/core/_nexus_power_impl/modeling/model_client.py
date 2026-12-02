@@ -255,7 +255,7 @@ class LiteLLMModelClient:
         itself is never modified."""
         messages = request.messages
         if route == "anthropic":
-            messages = _anthropic_messages(messages)
+            messages = _anthropic_messages(messages, continued=request.continued)
         if self.profile.cache_style != "breakpoints":
             return messages
         marked = [dict(m) for m in messages]
@@ -396,7 +396,9 @@ def _wire_protocol(provider: str | None) -> Route:
     return "openai" if (provider or "").lower() == "openai" else "anthropic"
 
 
-def _anthropic_messages(messages: list[ProviderMessage]) -> list[ProviderMessage]:
+def _anthropic_messages(
+    messages: list[ProviderMessage], *, continued: int | None
+) -> list[ProviderMessage]:
     """The Anthropic wire copy of a projection: the conversation, then the
     per-step tail as a tagged user message.
 
@@ -430,27 +432,25 @@ def _anthropic_messages(messages: list[ProviderMessage]) -> list[ProviderMessage
     request that has a tail (or is otherwise not a prefill) — across
     consecutive prefills that can be several requests.
 
-    The same prefill fact decides one more thing. The cut-opener step of
-    ``_escape`` exists because more text may follow and complete a tag;
-    the prefill's final text block is the last text of the request, the
-    point the model writes on from, so nothing on the wire follows it and
-    escaping its trailing ``<`` would only change the byte the model
+    The cut-opener step of ``_escape`` exists because more text may
+    follow and complete a tag. The text the model writes on from skips
+    it: escaping its trailing ``<`` would only change the byte the model
     continues from (and the stored reply gets the unescaped original).
-    It alone skips that step; full openers in it are still escaped. The
-    cost, only on a request where the exemption actually changes the
-    outcome (the fragment ends in a cut-opener candidate): the history
-    breakpoint planned on that message is written once in vain, because
-    on the next step the fragment is followed by its continuation, gets
-    the step again and has different bytes, so the history is re-read
-    once. In exchange the bytes the model continues from are untouched;
-    history that keeps its bytes across steps is never the last text.
-
-    Not covered yet: the loop's prefill-rejection repair, where the
-    fragment is followed by the loop's own continuation turn. The model
-    client cannot tell that turn from any user message, and a shape test
-    would also exempt real history; the loop has to pass the fact. Until
-    then that fragment gets the step (that request has no tail, so when
-    the step changes it the notice is delivered).
+    That text is the final text block of one message: the prefill's last
+    message, or ``continued``, the message the loop asked the model to
+    continue (``ModelRequest.continued``; only the loop knows it inserted
+    that turn). In the second case the loop's own user turn follows the
+    fragment; litellm never merges it into the assistant turn, so no tag
+    can form across it. Full openers in that text are still escaped. On
+    the next step the ledger has folded the continuation into the message
+    it continues (TurnLedger), so a tag split across the two is a full tag
+    in one text, escaped by the regular opener rule. That message grows
+    with every continuation, so on a breakpoint-caching route each
+    continuation step re-writes the cache from the last unchanged
+    breakpoint through the whole reply so far (over N continuations the
+    writes grow with N squared, like the input resent); the exemption adds
+    nothing to that, since the message changes bytes anyway. History that
+    keeps its bytes across steps is never continued.
 
     Returns a new list; stored history is untouched. An all-system list is
     the leading block, not a tail.
@@ -464,9 +464,14 @@ def _anthropic_messages(messages: list[ProviderMessage]) -> list[ProviderMessage
     # and the loop records a result for every call of a step before it
     # builds the next request (``loop.py`` DISPATCH; on cancel the turn
     # ends instead).
+    if continued is not None and messages[continued].get("role") != "assistant":
+        # The loop names the message the model continues; anything but an
+        # assistant message there is a wiring error, not a request to exempt.
+        raise ValueError(f"continued={continued} does not index an assistant message")
     prefill = end == len(messages) and messages[-1].get("role") == "assistant"
+    continued_at = end - 1 if prefill else continued
     conversation = [
-        _escaped_tags(m, continued=prefill and i == end - 1)
+        _escaped_tags(m, continued=i == continued_at)
         for i, m in enumerate(messages[:end])
     ]
     tail = [_tail_text(m) for m in messages[end:]]
@@ -490,8 +495,7 @@ def _escaped_tags(message: ProviderMessage, *, continued: bool) -> ProviderMessa
     is touched — not tool-call arguments (the record of what ran), not
     reasoning or thinking blocks (signatures cover their bytes), not
     images. ``continued``: the model writes on from this message's final
-    text block (a prefill), so nothing follows that text on the wire (see
-    ``_anthropic_messages``). Idempotent; a message with nothing to escape
+    text block (see ``_anthropic_messages``). Idempotent; a message with nothing to escape
     is returned as it is."""
     if message.get("role") == "system":
         return message

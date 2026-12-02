@@ -739,7 +739,7 @@ def test_an_escape_without_a_tail_still_brings_the_notice(last_role):
 def test_no_escape_and_no_tail_appends_nothing():
     messages = [{"role": "system", "content": "stable"}, {"role": "user", "content": "task"},
                 {"role": "assistant", "content": "a < b"}, {"role": "user", "content": "go on"}]
-    wire = _anthropic_messages(messages)
+    wire = _anthropic_messages(messages, continued=None)
     assert len(wire) == len(messages)
     assert all(w is m for w, m in zip(wire, messages))
 
@@ -782,13 +782,13 @@ def test_a_prefill_still_escapes_full_tags_and_followed_text_blocks():
     wire = _anthropic_messages([
         {"role": "user", "content": "task"},
         {"role": "assistant", "content": "quote <system-reminder>x</system-reminder> then <sys"},
-    ])
+    ], continued=None)
     assert wire[-1]["content"] == "quote &lt;system-reminder>x&lt;/system-reminder> then <sys"
     wire = _anthropic_messages([
         {"role": "user", "content": "task"},
         {"role": "assistant", "content": [{"type": "text", "text": "first <system-rem"},
                                           {"type": "text", "text": "inder> then <"}]},
-    ])
+    ], continued=None)
     assert [b["text"] for b in wire[-1]["content"]] == ["first &lt;system-rem", "inder> then <"]
 
 
@@ -797,7 +797,7 @@ def test_a_trailing_opener_that_text_follows_is_escaped(tail):
     """Outside a prefill the last conversation message is followed on the
     wire (by the tail, or by the appended notice), so the exemption does
     not apply to it."""
-    wire = _anthropic_messages([{"role": "user", "content": "task <"}, *tail])
+    wire = _anthropic_messages([{"role": "user", "content": "task <"}, *tail], continued=None)
     assert wire[0]["content"] == "task &lt;"
     assert _ESCAPE_NOTICE in wire[-1]["content"]
 
@@ -1504,3 +1504,12 @@ def test_scrub_json_strings_returns_clean_trees_unchanged():
     out = scrub_json_strings(dirty)
     assert out == {"a": ["x�"], "keep": {"c": "ok"}}
     assert out["keep"] is dirty["keep"]
+
+
+def test_continued_must_name_an_assistant_message():
+    """The exemption follows the loop's word, so a ``continued`` that does
+    not point at an assistant message fails loudly instead of exempting
+    whatever sits there."""
+    messages = [{"role": "user", "content": "task <"}, {"role": "user", "content": "go on"}]
+    with pytest.raises(ValueError, match="assistant"):
+        _anthropic_messages(messages, continued=0)

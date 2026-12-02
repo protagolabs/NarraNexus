@@ -76,10 +76,11 @@ def conversation_end(messages: list[ProviderMessage]) -> int:
 
     The trailing run of system messages is the per-step tail, by the
     ``ContextProjector`` contract (contracts/protocols.py); it rides AFTER
-    the conversation, not in it. Its two readers, cache planning
-    (``plan_cache``) and the Anthropic message dialect (model_client), go
-    through here; the loop's continuation check moves onto it in the
-    follow-up that also relocates its continuation turn.
+    the conversation, not in it. Its three readers go through here:
+    cache planning (``plan_cache``), the Anthropic message dialect
+    (model_client) and the loop's continuation check (``_build_request``,
+    which also places its continuation turn at this index, before the
+    tail).
     """
     end = len(messages)
     while end and messages[end - 1].get("role") == "system":
