@@ -62,7 +62,7 @@ Usage:
 import asyncio
 import argparse
 import os
-from typing import List, Optional, Dict, Any, Set
+from typing import TYPE_CHECKING, List, Optional, Dict, Any, Set
 from uuid import uuid4
 
 from loguru import logger
@@ -115,6 +115,9 @@ from datetime import datetime, timedelta, timezone
 
 # Context builder (extracted: dependency outputs, social network, narrative, prompt assembly)
 from narranexus_plugins.job_module._job_context_builder import build_execution_prompt
+
+if TYPE_CHECKING:
+    from narranexus.platform.message_bus.local_bus import LocalMessageBus
 
 
 # error_type values (set by step_3_agent_loop's `error_type = type(e).__name__`)
@@ -244,6 +247,13 @@ def _is_auth_failure(result: Dict[str, Any]) -> bool:
     return any(m in msg for m in _AUTH_FAILURE_MARKERS)
 
 
+# Prefix of ``last_error`` on a run that delivered and then hit a non-fatal
+# error: the job is healthy and the note is informational. A constant so a
+# reader can tell it from a real failure without guessing (the Jobs panel
+# does not yet; it still renders every last_error as an error).
+RECOVERED_ERROR_PREFIX = "Recovered after delivery: "
+
+
 async def _run_failed(job: JobModel, collection: RunCollection, failure: Dict[str, Any]) -> bool:
     """Whether a run that reported an error is a FAILED job run.
 
@@ -263,41 +273,55 @@ async def _run_failed(job: JobModel, collection: RunCollection, failure: Dict[st
 
 
 async def _run_delivered(job: JobModel, collection: RunCollection) -> bool:
-    """Did this run deliver to anyone? Plain text never counts: it reaches
-    nobody (the platform-wide rule), and claude_code's interim narration
-    streams into ``output_text``.
+    """Did this run deliver to its ORIGIN? A report on the wrong surface
+    reached the wrong audience, not the one that asked. The proof and the
+    fallback (``_deliver_to_origin``) share one answer to "is this a room
+    job" (``_origin_room``); the prompt (``job_delivery_instructions``) keys
+    on ``origin_source`` alone, which agrees for every row the only writer
+    produces (it never records a source without its channel). Plain text
+    never counts: it reaches nobody (the platform-wide rule), and
+    claude_code's interim narration streams into ``output_text``.
 
-    Two proofs, both exact:
-    - a call to the job source's reply tool, counted when ISSUED even if the
-      tool later failed — the same rule and the same ``MessageSourceRegistry``
-      authority as step_3's ``_has_organic_reply``;
-    - for a room-origin job, a post in the origin room from THIS turn (event
-      id identity, the check ``_deliver_to_origin`` makes) — a ``message_team``
-      report is not a job-source reply tool. Any post the agent made to the
-      origin room in this turn counts (the same assumption
+    One proof per origin, both exact:
+    - room-origin job: a post in the origin room from THIS turn (event id
+      identity, the check ``_deliver_to_origin`` makes). A ``notify_owner``
+      call does not count — it went to the owner's private chat, and the
+      room would get neither the report nor the failure notice. Any post the
+      agent made to the origin room in this turn counts (the same assumption
       ``_deliver_to_origin`` makes); this runs before the platform's own
-      fallback copy or failure notice, so neither can satisfy it.
-    A failed lookup cannot prove delivery, so the run stays failed.
+      fallback copy or failure notice, so neither can satisfy it. A failed
+      lookup cannot prove delivery, so the run stays failed;
+    - any other job: a call to the job source's reply tool, counted when
+      ISSUED even if the tool later failed — the same rule and the same
+      ``MessageSourceRegistry`` authority as step_3's ``_has_organic_reply``.
     """
-    # Imported here like the bus below: the registry is populated at plugin
-    # boot, and the trigger module is imported long before that.
+    room = _origin_room(job)
+    if room is not None:
+        try:
+            bus = await _origin_bus()
+            return await bus.has_message_from_turn(room, job.agent_id, collection.event_id or "")
+        except Exception as e:  # noqa: BLE001 - no proof of delivery, so not delivered
+            logger.warning(f"[JobTrigger] room delivery check failed for {job.job_id}: {e}")
+            return False
+    # Imported here like the bus: the registry is populated at plugin boot,
+    # and the trigger module is imported long before that.
     from narranexus.platform.channel.message_source_handler import MessageSourceRegistry
 
     handler = MessageSourceRegistry.get(WorkingSource.JOB.value)
-    if any(handler.is_user_reply_tool(name) for name in collection.tool_calls):
-        return True
+    return any(handler.is_user_reply_tool(name) for name in collection.tool_calls)
+
+
+def _origin_room(job: JobModel) -> Optional[str]:
+    """The origin room's channel id for a room-origin job, else None — the
+    one answer to "does this job report to a room" for both the delivery
+    proof and the fallback post."""
     channel_id = (job.origin_channel_id or "").strip()
     if (job.origin_source or "").strip() not in JobOrigin.DELIVERABLE or not channel_id:
-        return False
-    try:
-        bus = await _origin_bus()
-        return await bus.has_message_from_turn(channel_id, job.agent_id, collection.event_id or "")
-    except Exception as e:  # noqa: BLE001 - no proof of delivery, so not delivered
-        logger.warning(f"[JobTrigger] room delivery check failed for {job.job_id}: {e}")
-        return False
+        return None
+    return channel_id
 
 
-async def _origin_bus() -> Any:
+async def _origin_bus() -> "LocalMessageBus":
     """The message bus on the job process's DB. Imported lazily: the job
     process builds its bus service lazily, and a module-level import would
     tie job startup to the bus package."""
@@ -1349,7 +1373,7 @@ class JobTrigger:
                 }
                 if not await _run_failed(job, collection, failure):
                     recovered_error = (
-                        f"Recovered after delivery: {failure['error_type']}: {failure['error']}"
+                        f"{RECOVERED_ERROR_PREFIX}{failure['error_type']}: {failure['error']}"
                     )
                     logger.warning(f"[JobTrigger] Job {job.job_id}: {recovered_error}")
                 else:
@@ -1413,9 +1437,14 @@ The task was executed but produced no text output.
 
             logger.info(f"[JobTrigger] AgentRuntime completed for job {job.job_id}, output length: {len(content)}")
 
-            await self._deliver_to_origin(
-                job, room_content, run_event_id=collection.event_id
-            )
+            # A recovered run proved delivery to its origin: for a room job
+            # that proof IS its own post from this turn, the very lookup the
+            # fallback would repeat; for any other job the fallback is a
+            # no-op. Either way there is nothing to fall back to.
+            if recovered_error is None:
+                await self._deliver_to_origin(
+                    job, room_content, run_event_id=collection.event_id
+                )
 
             return {
                 "event_id": event_id,
@@ -1474,9 +1503,8 @@ The task was executed but produced no text output.
         completed job into a failed one. It is logged loudly instead: an
         undeliverable report is a real problem, just not this job's failure.
         """
-        source = (job.origin_source or "").strip()
-        channel_id = (job.origin_channel_id or "").strip()
-        if source not in JobOrigin.DELIVERABLE or not channel_id or not content.strip():
+        channel_id = _origin_room(job)
+        if channel_id is None or not content.strip():
             return
         try:
             from narranexus.platform.message_bus.multipart import (
@@ -1558,7 +1586,7 @@ The task was executed but produced no text output.
                 )
             logger.info(
                 f"[JobTrigger] job {job.job_id} reported into {channel_id} "
-                f"(origin={source})"
+                f"(origin={job.origin_source})"
             )
         except Exception as e:  # noqa: BLE001 — see docstring
             logger.error(

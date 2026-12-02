@@ -11,14 +11,17 @@ completion in the DB).
 ``collection.is_error`` alone used to fail every such run: a non-fatal error
 after the agent had already delivered sent the job into COOLING, to FAILED
 after eight, and posted "Scheduled task failed" over a delivered report.
-Delivery is proven by a reply-tool call or the turn's own room post — never
-by plain text, which reaches nobody.
+Delivery is proven on the job's origin — the turn's own room post for a
+room job, a reply-tool call otherwise — never by plain text, which reaches
+nobody.
 """
 from datetime import datetime, timezone as dt_tz
 
 import pytest
 
 from narranexus.platform.agent_runtime.run_collector import RunCollection, RunError
+from narranexus.platform.channel.message_source_handler import MessageSourceRegistry
+from narranexus.platform.schema.hook_schema import WorkingSource
 from narranexus.platform.repository import JobRepository
 from narranexus.platform.schema.job_schema import JobStatus
 from narranexus_plugins.job_module.job_trigger import JobTrigger
@@ -130,6 +133,30 @@ async def test_a_reply_tool_call_then_a_non_fatal_error_is_a_successful_run(
         assert instance == "completed"
     else:
         assert row["status"] == JobStatus.ACTIVE.value
+
+
+def test_the_reply_tool_is_judged_by_the_job_sources_own_registration():
+    """The default handler also knows ``notify_owner``; pin the reply-tool
+    cases to builtin.job's ``MessageSourceSpec`` (loaded by the root conftest),
+    so dropping or renaming it cannot pass unnoticed."""
+    handler = MessageSourceRegistry.get(WorkingSource.JOB.value)
+    assert handler.name == "job"
+    assert handler.is_user_reply_tool(REPLY_TOOL)
+
+
+@pytest.mark.asyncio
+async def test_a_room_job_that_only_notified_the_owner_still_fails(db_client, monkeypatch):
+    """The proof follows the origin: a room job's report belongs in the room.
+    A ``notify_owner`` call went to the owner's private chat, so the room
+    must still hear that the run failed."""
+    result, row, _, posts = await _run(db_client, monkeypatch, RunCollection(
+        tool_calls=[REPLY_TOOL], event_id="evt_turn",
+        error=RunError("rate_limit", "429 too many requests", severity="recoverable"),
+    ), room=True)
+    assert result["success"] is False
+    assert row["status"] == JobStatus.COOLING.value
+    assert row["consecutive_failure_count"] == 3
+    assert any(NOTICE in p for p in posts)
 
 
 @pytest.mark.asyncio

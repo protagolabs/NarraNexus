@@ -15,17 +15,21 @@ last_verified: 2026-12-02
 - 其余错误只有 `_run_delivered` 能证明交付才算成功。不只看严重度：adapter 兜住的崩溃、claude_code 的内联限流 / 服务端错误
   都不带 `fatal` 键，会被标成 recoverable，与有没有交付无关。
 
-`_run_delivered` 的两种证明，都是精确的：
-1. 调用了 `job` 来源注册的回复工具（`MessageSourceRegistry`，与 step_3 `_has_organic_reply` 同一个权威、同一条规则：
+`_run_delivered` 的证明**跟着 origin 走**，二选一，都是精确的。「是不是房间 job」由 `_origin_room` 回答，证明与补发
+（`_deliver_to_origin`）共用它；提示词（`job_delivery_instructions`）只看 `origin_source`——对唯一写入方产出的数据两者等价
+（`_caller_job_origin` 解析不出房间就整对记成空，不会只记 source 不记 channel）：
+1. 房间来源的 job：来源房间里有**本 turn**（event id 相同）的帖子——与 `_deliver_to_origin` 判断要不要补发的是同一个
+   `has_message_from_turn`。只有这一条算：`notify_owner` 发到的是 owner 私聊，不是提需求的房间；若也算数，房间既收不到报告
+   （NexusPower 下 job 的 `output_text` 恒为空，补发无内容可发）也收不到失败提示，而 run 记成成功。查询失败无法证明交付，按失败处理。
+2. 其余 job：调用了 `job` 来源注册的回复工具（`MessageSourceRegistry`，与 step_3 `_has_organic_reply` 同一个权威、同一条规则：
    **发出调用即算**，工具之后失败也算）。
-2. 房间来源的 job：来源房间里有**本 turn**（event id 相同）的帖子——与 `_deliver_to_origin` 判断要不要补发的是同一个
-   `has_message_from_turn`。`message_team` 不是 job 来源的回复工具，NexusPower 下 job 的 `output_text` 恒为空（回复增量是
-   `AgentReplyDelta`，不进 `output_text`），所以房间 job 只能靠这一条证明。
 纯文本（`output_text`）**不算**交付：平台的总规则是纯文本谁也收不到，claude_code 的中途旁白也会流进 `output_text`。
-查询失败无法证明交付，按失败处理。
+房间 source 但没有 channel id 的 job（唯一写入方不会产出）在证明和补发里按非房间处理（没有可投的房间）；提示词那边仍会给房间版。
 
-判为成功时：计数器照常归零、one_off 照常 COMPLETED；错误不再被清掉，而是以「Recovered after delivery: …」写进 `last_error`
-（结果字典的 `recovered_error`，`_finalize_job_execution` 成功分支写入）。房间失败提示跟着同一判定走。
+判为成功时：计数器照常归零、one_off 照常 COMPLETED；错误不再被清掉，而是以 `RECOVERED_ERROR_PREFIX`（「Recovered after delivery: 」）
+开头写进 `last_error`（结果字典的 `recovered_error`，`_finalize_job_execution` 成功分支写入）；前缀是常量，读方可据此区分
+「已恢复的说明」与真失败——Jobs 面板目前还没这么做，仍按红色 Error 渲染，中性配色是后续前端改动。房间失败提示跟着同一判定走。这种 run 不再调 `_deliver_to_origin`：房间 job 能判成功，证明就是本 turn
+的帖子，补发要做的正是同一次查询、结论必然是「已发过」；非房间 job 补发本来就直接返回。没有报错的 run 照旧走补发。
 
 云端：workers 容器里的 JobTrigger 用进程内 AgentRuntime（`get_agent_runtime_client` → `InProcessAgentRuntimeClient`），
 `RunCollection` 与严重度都在 workers 进程内产生，跨执行器边界的只有原样透传的 `fatal` 标记，所以云端与本地走同一段代码。
