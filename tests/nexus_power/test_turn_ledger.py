@@ -19,12 +19,10 @@ from narranexus_plugins.frameworks_nexus_power.core.contracts.events import (
     TYPE_TURN_DONE,
     EndReason,
     LedgerEntry,
-    ToolResultPayload,
-    TurnDonePayload,
     Usage,
 )
 from narranexus_plugins.frameworks_nexus_power.core.contracts.model import ModelEvent
-from narranexus_plugins.frameworks_nexus_power.core.contracts.tooling import ToolImage, ToolResult
+from narranexus_plugins.frameworks_nexus_power.core.contracts.tooling import ToolResult
 from narranexus_plugins.frameworks_nexus_power.core._nexus_power_impl.session.turn_ledger import (
     TurnLedger,
 )
@@ -119,29 +117,6 @@ def test_usage_accumulates_across_steps():
     assert done.usage == total
     assert done.payload["end_reason"] == "NO_MORE_ACTIONS"
     assert done.payload["num_steps"] == 2
-
-
-def test_turn_done_payload_matches_its_declared_shape():
-    """Every turn_done carries exactly the keys TurnDonePayload declares."""
-    done = TurnLedger("t1").close_turn(EndReason.ERROR, model="m1")
-    assert set(done.payload) == TurnDonePayload.__required_keys__
-    assert TurnDonePayload.__optional_keys__ == frozenset()
-    assert done.payload["continuations"] == 0
-
-
-def test_tool_result_payload_matches_its_declared_shape():
-    """``images`` is the one optional key: present only with images."""
-    ledger = TurnLedger("t1")
-    ledger.record_model_event(_tool_use("c1", "bash"))
-    ledger.record_model_event(_tool_use("c2", "bash"))
-    ledger.record_model_event(_done())
-    (plain,) = ledger.record_tool_result("c1", ToolResult(call_id="c1", ok=True, content="x"))
-    (with_image,) = ledger.record_tool_result("c2", ToolResult(
-        call_id="c2", ok=True, content="x", images=(ToolImage(mime_type="image/png", data="AAAA"),),
-    ))
-    assert set(plain.payload) == ToolResultPayload.__required_keys__
-    assert ToolResultPayload.__optional_keys__ == {"images"}
-    assert set(with_image.payload) == ToolResultPayload.__required_keys__ | {"images"}
 
 
 def test_event_types_on_expected_tracks():

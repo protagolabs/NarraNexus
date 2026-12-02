@@ -4,6 +4,12 @@ last_verified: 2026-12-02
 stub: false
 ---
 
+## 2026-12-02 — payload 形状扫描
+
+`_emitted_events` 跑三次真实 loop（思考/文本/name-first/参数流/带图与不带图的工具结果/steering 消费/reactive 压缩；鉴权失败；
+外加账本 `record_plan`），拿到 `VALID_EVENT_TYPES` 加 `steer_consumed` 的每一种事件。参数化测试逐类型断言：必填键都在、
+没有未声明的键、可选键至少出现一次；`tool_result` 另查不带图的结果正好只有必填键（`images` 只在带图时出现）；另一条断言类型→TypedDict 映射正好覆盖这些类型。契约里漏声明或发出方多写/少写一个键都会变红。
+
 ## 2026-12-02 — 文本截断续写
 
 带每步尾巴的 projector（生产形状）。真被切（`_FULL` 输出 token）→ 第二个请求里 `CONTINUE_PREFILL` 插在尾巴之前、乘数仍为 1；

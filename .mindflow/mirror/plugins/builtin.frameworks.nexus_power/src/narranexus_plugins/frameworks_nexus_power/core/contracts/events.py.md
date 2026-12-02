@@ -4,13 +4,18 @@ last_verified: 2026-12-02
 stub: false
 ---
 
-## 2026-12-02 — `TurnDonePayload.continuations`、`ToolResultPayload.images`
+## 2026-12-02 — payload 声明补齐：`continuations`、`images`、`fatal`、`tool_use_start`、`steer_consumed`
 
-`turn_done` 多一个必填的 `continuations`：本 turn loop 要求模型续写被切文本的次数，纯诊断，永不作上限（铁律 #14，见 [[loop]] /
-[[output_cut]]）。`close_turn` 是 `turn_done` 唯一的写入点，每次都写它（默认 0），所以声明为必填。`tool_result` 的 `images`
-（每张图一条 `ToolImage.describe()` 描述，只在结果带图时出现）原来没声明，现在用 `total=False` 基类声明为可选键——不用
-`NotRequired`，因为本文件开着 `from __future__ import annotations`，运行时的 `__optional_keys__` 看不到它。
-`test_turn_ledger` 里两条形状测试拿账本实际写出的键对照这两个 TypedDict 的必填/可选键。
+- `turn_done` 多一个必填的 `continuations`：本 turn loop 要求模型续写被切文本的次数，纯诊断，永不作上限（铁律 #14，见 [[loop]] /
+  [[output_cut]]）。`close_turn` 是 `turn_done` 唯一的写入点，每次都写它（默认 0），所以是必填。
+- `tool_result` 的 `images`（每张图一条 `ToolImage.describe()` 描述，只在结果带图时出现）声明为可选键，用 `total=False` 基类——
+  不用 `NotRequired`，因为本文件开着 `from __future__ import annotations`，运行时的 `__optional_keys__` 看不到它。
+- `error` 的 `fatal`：`error` 唯一的发出点是 loop 的 `_fail`，每次都写，所以是必填。
+- 新增 `ToolUseStartPayload`（`call_id` / `tool_name`）与 `SteerConsumedPayload`（`ids`），原来这两种事件没有声明。
+  `steer_consumed` 仍不进 `VALID_EVENT_TYPES`（理由见下方 2026-08-24 条目）。
+
+现在 loop 与账本发出的每一种事件（`VALID_EVENT_TYPES` 加 `steer_consumed`）都有一个 TypedDict；`test_loop_e2e` 的形状扫描
+用真实发出的事件逐类型核对必填/可选键。
 
 ## 2026-12-02 — `Usage.context_tokens`
 

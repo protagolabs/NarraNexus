@@ -194,6 +194,14 @@ class ToolUsePayload(TypedDict):
     args: dict[str, Any]
 
 
+class ToolUseStartPayload(TypedDict):
+    """``tool_use_start``: a tool's name, before its arguments finish
+    streaming (ui track; the later ``tool_use`` replaces it by call_id)."""
+
+    call_id: str
+    tool_name: str
+
+
 class ToolArgDeltaPayload(TypedDict):
     """``tool_arg_delta``: a streamed argument-field fragment (ui track).
 
@@ -271,3 +279,11 @@ class ErrorPayload(TypedDict):
     error_type: str  # ErrorType.value
     message: str
     retryable: bool
+    fatal: bool  # the turn delivered nothing (see the loop's ``_fail``)
+
+
+class SteerConsumedPayload(TypedDict):
+    """``steer_consumed``: steer_inbox row ids the loop drained (transient
+    control signal, not a ledger row; see TYPE_STEER_CONSUMED)."""
+
+    ids: list[str]

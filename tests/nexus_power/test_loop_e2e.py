@@ -27,11 +27,30 @@ from narranexus.contracts.agent_events import (
     ITEM_TYPE_TOOL_CALL_OUTPUT,
 )
 from narranexus_plugins.frameworks_nexus_power.core.contracts.events import (
+    TYPE_COMPACTION,
     TYPE_ERROR,
+    TYPE_PLAN,
+    TYPE_STEER_CONSUMED,
+    TYPE_STEP_DONE,
+    TYPE_TEXT_DELTA,
+    TYPE_THINKING_DELTA,
     TYPE_TOOL_ARG_DELTA,
+    TYPE_TOOL_USE,
     TYPE_TOOL_USE_START,
     TYPE_TOOL_RESULT,
     TYPE_TURN_DONE,
+    VALID_EVENT_TYPES,
+    CompactionPayload,
+    ErrorPayload,
+    PlanPayload,
+    SteerConsumedPayload,
+    StepDonePayload,
+    TextDeltaPayload,
+    ToolArgDeltaPayload,
+    ToolResultPayload,
+    ToolUsePayload,
+    ToolUseStartPayload,
+    TurnDonePayload,
     Usage,
 )
 from narranexus_plugins.frameworks_nexus_power.core.contracts.model import (
@@ -1878,3 +1897,91 @@ async def test_a_pending_cut_is_settled_by_text_that_is_then_continued():
     assert len(model.requests) == 4
     assert TYPE_ERROR not in [e.type for e in events]
     assert events[-1].payload["end_reason"] == "NO_MORE_ACTIONS"
+
+
+# ---------------------------------------------------------------------------
+# Payload-shape sweep: every event type the loop and ledger emit, against
+# the TypedDict contracts/events.py declares for it.
+# ---------------------------------------------------------------------------
+
+_PAYLOAD_SHAPES = {
+    TYPE_TEXT_DELTA: TextDeltaPayload,
+    TYPE_THINKING_DELTA: TextDeltaPayload,
+    TYPE_TOOL_USE: ToolUsePayload,
+    TYPE_TOOL_USE_START: ToolUseStartPayload,
+    TYPE_TOOL_ARG_DELTA: ToolArgDeltaPayload,
+    TYPE_TOOL_RESULT: ToolResultPayload,
+    TYPE_COMPACTION: CompactionPayload,
+    TYPE_PLAN: PlanPayload,
+    TYPE_STEP_DONE: StepDonePayload,
+    TYPE_TURN_DONE: TurnDonePayload,
+    TYPE_ERROR: ErrorPayload,
+    TYPE_STEER_CONSUMED: SteerConsumedPayload,
+}
+
+
+async def _emitted_events():
+    """Real emissions covering every event type: three loop runs plus the
+    ledger's plan recorder (the scheduling channel's only effect)."""
+    big = "x" * 5000
+    image = ToolImage(mime_type="image/png", data="iVBORw0KGgo" + "A" * 64)
+    write_file = ToolSpec(name="write_file", description="", input_schema={},
+                          annotations=ToolAnnotations(streamable_fields=("content",)))
+    tools = FakeTools(
+        [write_file, ToolSpec(name="look", description="", input_schema={}),
+         ToolSpec(name="bash", description="", input_schema={})],
+        results={
+            "write_file": ToolResult(call_id="", ok=True, content=big),
+            "look": ToolResult(call_id="", ok=True, content="seen", images=(image,)),
+        },
+    )
+    queue: asyncio.Queue = asyncio.Queue()
+    await queue.put({"role": "user", "content": "also this", "_steer_id": "m1"})
+
+    class Overflow(Exception):
+        pass
+
+    model = FakeModel([
+        [_thinking("plan"), _text("working"), _use_start("c1", "write_file"),
+         ModelEvent(kind="arg_delta", content_index=0,
+                    payload={"call_index": 0, "text": '{"content":"body"}'}),
+         _use("c1", "write_file", {"content": "body"}),
+         _use("c2", "look", index=1), _done(inp=500)],
+        Overflow("prompt is too long: maximum context length exceeded"),
+        [_text("done"), _done(inp=100, stop="end_turn")],
+    ])
+    events, ledger = await _run(_assembly(
+        model, tools, steering=QueueSteeringInlet(queue),
+        compaction=ToolResultPruner(keep_recent_results=0, min_prunable_chars=10),
+    ))
+    failed, _ = await _run(_assembly(
+        FakeModel([Exception("Incorrect API key provided")]), FakeTools()))
+    plan = ledger.record_plan([{"step": "a", "status": "pending"}], "note")
+    return [*events, *failed, plan]
+
+
+def test_every_emitted_event_type_has_a_declared_payload_shape():
+    assert set(_PAYLOAD_SHAPES) == VALID_EVENT_TYPES | {TYPE_STEER_CONSUMED}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("event_type", sorted(_PAYLOAD_SHAPES))
+async def test_emitted_payloads_match_their_declared_shape(event_type):
+    """Each payload carries every required key and nothing undeclared."""
+    shape = _PAYLOAD_SHAPES[event_type]
+    payloads = [e.payload for e in await _emitted_events() if e.type == event_type]
+    assert payloads, f"the sweep emitted no {event_type} event"
+    for payload in payloads:
+        assert shape.__required_keys__ <= set(payload), (event_type, payload.keys())
+        assert set(payload) <= shape.__required_keys__ | shape.__optional_keys__, (
+            event_type, payload.keys())
+    if shape.__optional_keys__:
+        # Exercise the optional keys too, so an undeclared one cannot hide.
+        present = set().union(*(set(p) for p in payloads))
+        assert shape.__optional_keys__ <= present, event_type
+    if event_type == TYPE_TOOL_RESULT:
+        # ``images`` appears only when the result carries images: c1
+        # (write_file) has none, c2 (look) has one.
+        by_call = {p["call_id"]: p for p in payloads}
+        assert set(by_call["c1"]) == shape.__required_keys__
+        assert len(by_call["c2"]["images"]) == 1
