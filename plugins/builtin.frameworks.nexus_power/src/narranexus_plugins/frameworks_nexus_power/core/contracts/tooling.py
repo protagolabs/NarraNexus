@@ -119,11 +119,22 @@ class ToolResult:
     images: tuple[ToolImage, ...] = ()
 
     def as_text(self) -> str:
-        """The string fed back to the model as the tool message body."""
+        """The string fed back to the model as the tool message body.
+
+        A success is its content. A failure is its error line followed by
+        its content, when it has any: a command that exits non-zero says
+        WHY in its output, and dropping that left the model with a bare
+        exit code. The error line comes first so a failure is recognisable
+        from its first line (also where head-truncated previews look),
+        while the content's own end — where diagnostics usually sit —
+        stays last.
+        """
+        content = self.content
+        text = content if isinstance(content, str) else _compact_json(content)
         if self.ok:
-            content = self.content
-            return content if isinstance(content, str) else _compact_json(content)
-        return f"ERROR: {self.error or 'tool failed'}"
+            return text
+        error_line = f"ERROR: {self.error or 'tool failed'}"
+        return error_line if content is None or content == "" else f"{error_line}\n{text}"
 
 
 def _compact_json(value: Any) -> str:
