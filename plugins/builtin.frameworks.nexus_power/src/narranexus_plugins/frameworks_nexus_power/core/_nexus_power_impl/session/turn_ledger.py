@@ -236,8 +236,8 @@ class TurnLedger:
         stream left the first attempt's text and tool calls behind: the
         replay appended its text a second time and re-emitted the same
         ``call_id``, which the duplicate guard in ``record_model_event``
-        turns into a hard failure (latent under the v1 ``NoRetry``
-        default, immediate once ``StepRetry`` is bound).
+        turns into a hard failure whenever ``StepRetry`` (the production
+        retry seat) replays such a step.
 
         Only the UNCOMMITTED step is affected — ``_fold_step_message``
         has not run, so no message has been produced yet, and calls from

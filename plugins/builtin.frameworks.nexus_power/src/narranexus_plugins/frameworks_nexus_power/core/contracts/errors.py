@@ -69,8 +69,9 @@ class LoopError(Exception):
     Attributes:
         error_type: normalized classification.
         retryable: whether ``RetryPolicy`` may retry the current step.
-        provider_raw: the original exception (diagnostics only — never
-            shown to users verbatim).
+        provider_raw: the original exception. The retry policy reads the
+            provider's Retry-After from it, so a classifier SHOULD fill it;
+            never shown to users verbatim.
     """
 
     def __init__(

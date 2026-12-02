@@ -4,6 +4,13 @@ last_verified: 2026-12-02
 stub: false
 ---
 
+## 2026-12-02 — 重试循环顶部查取消
+
+MODEL_STREAM 的内层重试循环原来没有取消边界：重试等待（`StepRetry`，最长可到 provider 的 Retry-After 上限）里按了 Stop，
+等完还会再发一个付费请求，`_stream_step` 收到第一块才发现取消。现在每次进入（含所有重放：重试、压缩后重发、prefill 修复、
+撤图重放）先查 `a.cancel.requested()`，已取消就以 INTERRUPTED 收工。为什么必须在 loop：只有 loop 能结束 turn；`StepRetry`
+只能把等待提前结束，它若返回 False，loop 会把一次用户取消报成 `_fail`（错误事件）。
+
 ## 2026-12-02 — 截断判定搬出 loop；有文本被切且在推进→续写，报错推迟到收尾点
 
 两种「输出上限切断」形状的判定合并进 [[output_cut]] 的 `judge_output_cut`（返回 replay / continue / exhausted / None），

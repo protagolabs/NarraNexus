@@ -4,6 +4,12 @@ last_verified: 2026-12-02
 stub: false
 ---
 
+## 2026-12-02 — RetryPolicy docstring 改成现状
+
+生产装配绑的是 `StepRetry`（assembly 在没给 retry 座位时默认它），`NoRetry` 只是「第一错即收工」的备选；
+docstring 原来还写着「v1: NoRetry」，已改。契约签名不变。另写明：等待中被取消时 `should_retry` 仍返回 True，由 loop 以 interrupted 收工
+（返回 False 会让 loop 把一次 Stop 报成失败的 step）。
+
 ## 2026-12-02 — `LedgerView.last_input_tokens` → `last_context_tokens`
 
 返回上一步整段 prompt（`Usage.context_tokens`，含缓存部分），不是 `Usage.input_tokens`（未缓存部分）。旧名与新语义

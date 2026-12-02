@@ -193,8 +193,12 @@ class ErrorClassifier(Protocol):
 
 @runtime_checkable
 class RetryPolicy(Protocol):
-    """Step-level retry seam. v1: NoRetry (an error ends the turn; the
-    platform-side helper fallback still applies)."""
+    """Step-level retry seam: may the loop replay a step that failed with
+    a retryable error? Production binds ``StepRetry`` (bounded attempts
+    per step, waiting before each replay); ``NoRetry`` ends the turn on
+    the first error. A cancel during the wait still returns True: the loop,
+    which owns cancellation, then ends the turn as interrupted (False would
+    make it report the user's Stop as a failed step)."""
 
     async def should_retry(self, error: LoopError, attempt: int) -> bool: ...
 

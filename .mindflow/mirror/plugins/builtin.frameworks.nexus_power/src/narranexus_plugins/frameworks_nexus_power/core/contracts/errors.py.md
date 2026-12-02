@@ -4,6 +4,11 @@ last_verified: 2026-12-02
 stub: false
 ---
 
+## 2026-12-02 — `provider_raw` 不再只是诊断用
+
+`StepRetry` 从 `LoopError.provider_raw` 读 provider 的 Retry-After / retry-after-ms，所以 docstring 改成「分类器 SHOULD 填」：
+第三方 `ErrorClassifier` 不填时不会报错，但重试只剩退避。
+
 ## 2026-12-02 — OUTPUT_TRUNCATED 多一个来源
 
 文本被输出上限切断（无工具调用、usage 佐证、在推进）的 step 续写（[[output_cut]]）；续写那一步什么都没写出来时落进零产出分支
@@ -34,4 +39,4 @@ stub: false
 
 前六类镜像 loop/events.py 的 CLI_ERROR_TYPES;后四类是**先当信号处理,失败才落地**——循环先修请求再重放该 step:CONTEXT_OVERFLOW 触发被动压缩,PREFILL_REJECTED 触发追加续写 user 轮,OUTPUT_TRUNCATED 触发预算翻倍重放(仅一次),IMAGE_INPUT_REJECTED 触发撤图重放(仅一次)。四者都 legacy 不安全,由 legacy_error_type() 兜底映射 invalid_request,保证新词汇永不漏给旧消费链。
 
-PREFILL_REJECTED 的 retryable 特意为 False:重放的是**改写后**的请求,原样重试只会再撞一次同一个 400。
+PREFILL_REJECTED 是 retryable 的(2026-07-31 实测:同一对话重放多半成功,拒绝取决于网关后面哪个后端接的);循环先做一次续写修复,之后仍按 StepRetry 退避重试,见 [[error_classifier]]。
