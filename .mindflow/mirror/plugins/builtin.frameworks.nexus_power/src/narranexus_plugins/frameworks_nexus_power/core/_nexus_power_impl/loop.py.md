@@ -4,6 +4,52 @@ last_verified: 2026-12-02
 stub: false
 ---
 
+## 2026-12-02 — 吐过文本后断掉的流：续写，不重放
+
+流已经吐出文本、随后中途断开（litellm `MidStreamFallbackError`）或卡住读超时，被 `StepRetry` 重试时，原来是丢掉这次尝试、从头
+重放。已经发出的 delta 收不回来，消费方于是先收到断掉那次的半句、再收到重放的全文；NexusPower 的文本是独白，重复会随
+`record_thinking` 进入 `final_output`、event_log、下一轮历史和巡检帖。现在通用重试分支在 `should_retry` 批准之后，若断掉那次
+有非空白文本，就把它（连同产生它的那段 CoT）作为片段提交（`ledger.keep_fragment`），置 `_continuing`，用 `_build_request` 发
+续写请求——与输出上限续写同一条路：同一个 `CONTINUE_PREFILL` 插入、同一个 `ModelRequest.continued`、同一个账本折叠，没有第二份
+续写逻辑。只有这一个判定点；压缩、prefill 修复、撤图三条修复分支照旧丢弃后重放（它们是请求被拒，实际不会在流出内容之后发生）。
+
+状态表（step 结果 × 错误是否可重试 × 已发出什么 → 动作）：
+
+| 结果 | 可重试且 `should_retry` 批准 | 已发出 | 动作 |
+|---|---|---|---|
+| 中途失败 | 是 | 非空白文本（后面有没有半截调用都一样） | 提交片段（文本 + CoT，丢掉半截调用），续写请求（照常消耗本 step 的重试次数） |
+| 中途失败 | 是 | 什么都没有 / 只有 CoT / 只有空白 / 只有半截调用 | 丢弃，原请求重放（不变） |
+| 中途失败 | 否（不可重试、次数用完、限流 Retry-After 超上限） | 任意 | 丢弃本次尝试，`_fail`（不变；之前续写时提交的片段留着） |
+| 请求被拒：溢出 / prefill / 图片 | — | 实际为空 | 丢弃，各自修复后重放（不变）；若发生在续写请求上，`_continuing` 仍在，重建的仍是续写请求 |
+| 成功 | — | — | OUTPUT CUT 判定（不变）；续写那一步又被上限切了，照常再续 |
+| 续写那一步成功，什么都没写、也没调用，且不是被上限截停 | — | — | 正常收工，片段就是回复，不报错；计入 `empty_continuations` 并打一条带 thread / model 的 warning（被上限截停的空 step 照旧翻倍重放 / OUTPUT_TRUNCATED，不计） |
+
+- **续写就是一次重试**：和重放一样消耗本 step 已有的尝试次数（`StepRetry` 的 `max_attempts_per_step`，默认 3，#459 起；次数本身
+  待 Owner 定），退避照常递增，次数用完就像以前一样失败。所以一条回复在一个模型 step 内最多扛得住（次数 − 1）次断流；每个成功结束的
+  step 重新拿到一份。
+  这是既有的每 step 重试预算，不是新加的上限。
+- **steering 推迟一次调用**：续写在重试循环里直接 `continue`，不经过 DRAIN_STEERING——排队的 steering 和重放时一样要等一个模型调用；
+  上限切断的续写才和普通 step 一样经过 DRAIN。
+- **续写什么都没写就收工**：模型被要求接着写、却什么都没加并正常结束，turn 干净收工，片段就是回复，不报错。这是模型自己的判断：流可能
+  在最后一段文本之后、结束帧之前才断，此时片段本就完整；我们分不出「完整」和「放弃」，报 OUTPUT_TRUNCATED 会把这类完整回复误报成截断。
+  上限续写以非截断 stop 空着收尾时也是同样处理。用户看到的行为不变，但这一步留下诊断：`turn_done.empty_continuations` 加一，
+  并打一条带 thread / model 的 warning。判据三条同时成立：这一步什么都没产出；截断判定没有结论（`cut is None`——被上限截停、思考吃光
+  预算的空 step 照旧走翻倍重放 / OUTPUT_TRUNCATED，不计）；这一步的请求确实在要「剩下的部分」（`request.continued` 不为 None，两种
+  续写都算，prefill 修复的续写也算）。不看 `_continuing`：steering 截走续写那一步时 `_continuing` 仍为 True，但那个请求并没有要续写。
+  只是诊断，从不作为失败条件。
+- **等待、Retry-After、Stop 不变**：保留发生在 `should_retry` 返回 True 之后，所以等待与取消轮询照旧。等待中按了 Stop，
+  `should_retry` 提前返回 True，片段照样提交（与任何取消时已流出的 delta 留在账本上一致），循环顶部的取消检查以 INTERRUPTED 收工，
+  不再发请求、无错误事件。
+- **交付判定不另设特例**：片段提交就是一次文本提交，`_turn_text_streamed` 按原规则（提交时没有表达工具）置位。于是纯文本 turn 上，
+  续写之后若终局失败，`fatal` 为 False（平台记 `recovered_after_reply`）；有表达工具的 turn 上片段是独白，不算交付，`fatal` 只看
+  `_turn_expressed`。job 侧（#455）的判定不受影响：非致命错误只有在证明交付（回复工具调用 / 房间发帖）时才算成功，纯文本从不算。
+  不重试的失败不提交片段，所以「断掉那次的文本不算交付」在那条路径上照旧（`test_plain_text_discarded_by_a_broken_attempt_is_not_delivery`）。
+- `continuations` 计的是 loop 决定续写的次数（上限切断与断流续写都算；等待中被取消、没发出的那次也算，与上限续写同一口径），仍不是上限。
+- **最坏情况**：模型无视续写指令、从头再写，消费方收到的与原来的重放相同，另外本 turn 账本里也多了这段重复。
+- **仍会重复的（不在本次范围）**：只有 CoT 就断、以及输出预算 REPLAY，CoT 会再显示一遍（不进 `final_output` / 历史）；半截工具调用
+  没有作废信号——前端留着那次的 pending 行（非回复工具）或半截的流式回复气泡（回复工具），刷新后消失（两者都不持久化）；NarraMessenger 语音轮的
+  `VoiceDeliveryBridge` 会把半截 speak 文本连同重发的全文一起放进投递的消息；`.nexus_power/*.ndjson` 里留着断掉那次的 delta 行。
+
 ## 2026-12-02 — 重试循环顶部查取消
 
 MODEL_STREAM 的内层重试循环原来没有取消边界：重试等待（`StepRetry`，最长可到 provider 的 Retry-After 上限）里按了 Stop，
@@ -105,7 +151,7 @@ assistant 在投影里的下标放进 `ModelRequest.continued`；其余请求为
   **提交成功那一刻**（`if error is None:`，`step_meta` 每次 attempt 都 clear，所以必须就地读）置位，条件是
   该 step 有文本（`had_text`）**且此刻**没有任何表达工具（`expression.names()` 为空，team patrol 这类
   plain-text turn，平台直接投递正文，见 harness/expression.py 文件头）。
-  - 不在 delta 到达时置位：中途断掉的 attempt 的半句会被 `discard_step()` 丢弃，没交付就不能算。
+  - 不在 delta 到达时置位：中途断掉的 attempt 的文本只有在重试把它作为片段提交时才算提交（见上面断流续写一节）；不重试就被丢弃，不算交付。
   - `names()` 在提交时快照而不是在 `_fail` 时读：`expand()` 可在 turn 中途授予表达工具（DISPATCH 在提交
     之后），失败时刻再读会把之前已作为正文交付的文本事后判成 monologue。
 有表达工具时文本是 monologue、不投递给任何人，**不**算交付。`_turn_delivered()` 只是两个布尔的或。

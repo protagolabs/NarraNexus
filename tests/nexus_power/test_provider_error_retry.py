@@ -6,7 +6,8 @@
 
 A raw-socket fake provider answers each request according to a mode
 named in its URL path: an HTTP error with a provider-shaped body, a TCP
-reset before any response, or a reset after a few streamed deltas. The
+reset before any response, a reset after a few streamed deltas, or (the
+resume modes) a stream that breaks and then answers the continuation. The
 production model client (``LiteLLMModelClient`` over ``LitellmClient``,
 litellm ``num_retries=0``) runs against it on both wire routes, so every
 exception below is what litellm itself raised — subclassing, wrapping
@@ -39,6 +40,8 @@ from narranexus.platform.schema import ErrorCategory
 # below must exercise the job module's real no-quota pause decision.
 from narranexus_plugins.job_module.job_trigger import _is_no_quota_failure
 from narranexus.platform.agent_framework.llm.litellm_client import LitellmClient
+from narranexus.platform.agent_runtime.execution_state import ExecutionState
+from narranexus.platform.agent_runtime.response_processor import ResponseProcessor
 from narranexus_plugins.frameworks_nexus_power.core.assembly import LoopAssembly
 from narranexus_plugins.frameworks_nexus_power.core.contracts.errors import ErrorType
 from narranexus_plugins.frameworks_nexus_power.core.contracts.events import (
@@ -53,10 +56,14 @@ from narranexus_plugins.frameworks_nexus_power.core.contracts.model import (
     ModelRequest,
     ProviderProfile,
 )
+from narranexus_plugins.frameworks_nexus_power.core._nexus_power_impl.event_adapter import (
+    LegacyEventAdapter,
+)
 from narranexus_plugins.frameworks_nexus_power.core._nexus_power_impl.harness.expression import (
     ExpressionContract,
 )
 from narranexus_plugins.frameworks_nexus_power.core._nexus_power_impl.loop import (
+    CONTINUE_PREFILL,
     NexusPowerLoop,
 )
 from narranexus_plugins.frameworks_nexus_power.core._nexus_power_impl.modeling.compaction import (
@@ -206,12 +213,12 @@ _ANTHROPIC_DELTA = (
 )
 
 
-def _read_request(conn: socket.socket) -> str:
+def _read_request(conn: socket.socket) -> tuple[str, bytes]:
     data = b""
     while b"\r\n\r\n" not in data:
         chunk = conn.recv(65536)
         if not chunk:
-            return ""
+            return "", b""
         data += chunk
     head, _, body = data.partition(b"\r\n\r\n")
     lines = head.split(b"\r\n")
@@ -219,7 +226,7 @@ def _read_request(conn: socket.socket) -> str:
                    if line.lower().startswith(b"content-length")), 0)
     while len(body) < length:
         body += conn.recv(65536)
-    return lines[0].decode().split(" ")[1]  # request path
+    return lines[0].decode().split(" ")[1], body  # request path, body
 
 
 def _reset(conn: socket.socket) -> None:
@@ -246,12 +253,15 @@ def _answer(conn: socket.socket) -> None:
 
 
 def _serve_mode(conn: socket.socket) -> None:
-    path = _read_request(conn)
+    path, body = _read_request(conn)
     if not path:
         conn.close()
         return
     mode = path.strip("/").split("/")[0]
     anthropic = path.endswith("/messages")
+    if mode in _RESUME_MODES:
+        _serve_resume(conn, mode, anthropic, body)
+        return
     if mode == "reset":
         _reset(conn)
         return
@@ -284,6 +294,69 @@ def _serve_mode(conn: socket.socket) -> None:
             *(f"{k}: {v}" for k, v in headers.items())]
     conn.sendall(("\r\n".join(head) + "\r\n\r\n").encode() + body)
     conn.close()
+
+
+# Broken-stream resume. The first request streams "Hello ", "wor" and then
+# breaks: "resume-reset" with a TCP reset, "resume-stall" by going silent
+# past the client's timeout. The continuation request (recognised by
+# CONTINUE_PREFILL in its body) streams the rest and finishes properly —
+# "ld." for a model that resumes, the whole reply again for
+# "resume-restart" (a model that ignores the instruction). Every request
+# body is recorded per mode. Past ``_RESUME_REQUEST_CAP`` requests a mode
+# answers a named 500 instead, so a regression that keeps re-sending the
+# first request fails fast instead of streaming forever.
+_RESUME_MODES = frozenset({"resume-reset", "resume-stall", "resume-restart"})
+_RESUME_BODIES: dict[str, list[dict]] = {mode: [] for mode in _RESUME_MODES}
+_STALL_S = 3.0  # well past the 1 s client timeout the stall test uses
+_RESUME_REQUEST_CAP = 4
+
+
+def _openai_finish() -> list[bytes]:
+    return [
+        b'data: {"id":"x","object":"chat.completion.chunk","created":1,"model":"x",'
+        b'"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],'
+        b'"usage":{"prompt_tokens":5,"completion_tokens":3,"total_tokens":8}}\n\n',
+        b"data: [DONE]\n\n",
+    ]
+
+
+def _anthropic_finish() -> list[bytes]:
+    return [
+        b'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n',
+        b'event: message_delta\ndata: {"type":"message_delta","delta":'
+        b'{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}\n\n',
+        b'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+    ]
+
+
+def _serve_resume(conn: socket.socket, mode: str, anthropic: bool, body: bytes) -> None:
+    request = json.loads(body)
+    _RESUME_BODIES[mode].append(request)
+    if len(_RESUME_BODIES[mode]) > _RESUME_REQUEST_CAP:
+        raise RuntimeError(f"{mode}: more than {_RESUME_REQUEST_CAP} requests")
+    resumed = CONTINUE_PREFILL in json.dumps(request, ensure_ascii=False)
+    if resumed:
+        texts = [b"Hello world."] if mode == "resume-restart" else [b"ld."]
+    else:
+        texts = [b"Hello ", b"wor"]
+    frames = ([*_ANTHROPIC_PREFIX, *(_ANTHROPIC_DELTA % t for t in texts)] if anthropic
+              else [_OPENAI_DELTA % t for t in texts])
+    if resumed:
+        frames += _anthropic_finish() if anthropic else _openai_finish()
+    conn.sendall(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n"
+                 b"transfer-encoding: chunked\r\n\r\n")
+    for frame in frames:
+        conn.sendall(b"%x\r\n%s\r\n" % (len(frame), frame))
+    if resumed:
+        conn.sendall(b"0\r\n\r\n")
+        conn.close()
+        return
+    if mode == "resume-stall":
+        time.sleep(_STALL_S)
+        conn.close()
+        return
+    time.sleep(0.05)
+    _reset(conn)
 
 
 # The provider URL — port included — ends up in every rendered error text,
@@ -364,12 +437,17 @@ def provider_port():
     listener.close()
 
 
-async def _provider_error(port: int, route: str, mode: str) -> BaseException:
+async def _provider_error(
+    port: int, route: str, mode: str, *, timeout_s: float = 20.0
+) -> BaseException:
     """Drive the production model client into ``mode``; return what it raised."""
+    if mode in _RESUME_MODES:
+        _RESUME_BODIES[mode].clear()  # the request cap counts this call only
     model = "claude-sonnet-4-5" if route == "anthropic" else "gpt-4o"
     base_url = f"http://127.0.0.1:{port}/{mode}" + ("/v1" if route == "openai" else "")
     params = ModelParams(model=model, provider=route, api_key="sk-test", base_url=base_url)
-    client = LiteLLMModelClient(resolve_profile(model, route), LitellmClient(default_timeout_s=20))
+    client = LiteLLMModelClient(resolve_profile(model, route),
+                                LitellmClient(default_timeout_s=timeout_s))
     request = ModelRequest(messages=[{"role": "user", "content": "hi"}], tools=[], params=params)
     try:
         async for _ in client.stream_step(request):
@@ -589,6 +667,10 @@ async def test_the_fixtures_exercise_the_shapes_they_claim(provider_port, route)
     which exception a row produces (and so what the row proves)."""
     midstream = await _provider_error(provider_port, route, "midstream-reset")
     assert type(midstream).__name__ == "MidStreamFallbackError"
+    # The stall really is a read timeout (litellm wraps it the same way).
+    stall = await _provider_error(provider_port, route, "resume-stall", timeout_s=1.0)
+    assert type(stall).__name__ == "MidStreamFallbackError"
+    assert "ReadTimeout" in {type(link).__name__ for link in (stall.__cause__, stall.__context__)}
     forbidden = await _provider_error(provider_port, route, "403")
     expected = "APIConnectionError" if route == "anthropic" else "APIError"
     assert type(forbidden).__name__ == expected
@@ -701,8 +783,11 @@ def _done():
 
 @pytest.mark.parametrize("route", ROUTES)
 async def test_a_mid_stream_service_error_is_retried(provider_port, route):
+    """The real MidStreamFallbackError after "Hello ": the retry resumes
+    the text it had emitted instead of replaying it, so the consumer's
+    delta sequence holds every character once."""
     broken = await _provider_error(provider_port, route, "midstream-reset")
-    model = _ScriptedModel([[_text("Hello "), broken], [_text("Hello world"), _done()]])
+    model = _ScriptedModel([[_text("Hello "), broken], [_text("world"), _done()]])
     sleeps: list[float] = []
     ledger = TurnLedger("t")
 
@@ -712,18 +797,110 @@ async def test_a_mid_stream_service_error_is_retried(provider_port, route):
     assert sum(sleeps) == pytest.approx(0.5)  # equal jitter floor of a 1 s ceiling
     assert not [e for e in events if e.type == TYPE_ERROR]
     assert [e.type for e in events].count(TYPE_TURN_DONE) == 1
-    # KNOWN LIMITATION, pinned on purpose: deltas already streamed by the
-    # broken attempt cannot be recalled, so the consumer receives "Hello "
-    # and then the replay's "Hello world" — in the live stream AND in what
-    # the platform persists from it (these deltas are monologue). dev does
-    # the same for a mid-stream stall it retries. Follow-up: resume through
-    # the continuation mechanism instead of replaying. The loop's own
-    # ledger (the provider messages) is clean.
-    assert [e.payload["text"] for e in events if e.type == TYPE_TEXT_DELTA] == [
-        "Hello ", "Hello world",
+    assert [e.payload["text"] for e in events if e.type == TYPE_TEXT_DELTA] == ["Hello ", "world"]
+    assert model.requests[1].messages[-2:] == [
+        {"role": "assistant", "content": "Hello "},
+        {"role": "user", "content": CONTINUE_PREFILL},
     ]
     replies = [m for m in ledger.provider_messages() if m.get("role") == "assistant"]
     assert [m.get("content") for m in replies] == ["Hello world"]
+
+
+async def _resume_turn(port: int, route: str, mode: str, *, timeout_s: float = 20.0):
+    """One loop turn over the production model client against a resume
+    mode: real litellm exceptions, production StepRetry, virtual sleeps."""
+    _RESUME_BODIES[mode].clear()
+    model = "claude-sonnet-4-5" if route == "anthropic" else "gpt-4o"
+    base_url = f"http://127.0.0.1:{port}/{mode}" + ("/v1" if route == "openai" else "")
+    params = ModelParams(model=model, provider=route, api_key="sk-test", base_url=base_url)
+    client = LiteLLMModelClient(resolve_profile(model, route),
+                                LitellmClient(default_timeout_s=timeout_s))
+
+    async def sleep(seconds):
+        pass
+
+    assembly = LoopAssembly(
+        model=client, tools=_NoTools(),
+        projector=PassthroughProjector([{"role": "user", "content": "hi"}], lambda: "tail"),
+        log=NullEventLogWriter(), cancel=_Flag(), expression=ExpressionContract(frozenset()),
+        errors=DefaultErrorClassifier(), compaction=ToolResultPruner(), params=params,
+    )
+    assembly = dataclasses.replace(assembly, retry=StepRetry(rng=lambda: 0.0, sleep=sleep))
+    ledger = TurnLedger("t")
+    events = [e async for e in NexusPowerLoop(assembly, ledger).run_turn()]
+    return events, ledger, _RESUME_BODIES[mode]
+
+
+def _wire_text(content) -> str:
+    if isinstance(content, str):
+        return content
+    return "".join(block.get("text", "") for block in content if isinstance(block, dict))
+
+
+@pytest.mark.parametrize("route", ROUTES)
+@pytest.mark.parametrize("mode", ["resume-reset", "resume-stall"])
+async def test_a_broken_stream_is_resumed_on_the_real_wire(provider_port, route, mode):
+    """Disconnect (TCP reset) and stall (read timeout) after "Hello wor":
+    two requests, every character once, one stored message, and the
+    continuation request carries the fragment as assistant text followed by
+    the continuation user turn, the per-step tail still last. On the
+    breakpoint-caching Anthropic wire the fragment carries the cache
+    breakpoint."""
+    events, ledger, bodies = await _resume_turn(
+        provider_port, route, mode, timeout_s=1.0 if mode == "resume-stall" else 20.0)
+
+    assert len(bodies) == 2
+    assert [e.payload["text"] for e in events if e.type == TYPE_TEXT_DELTA] == [
+        "Hello ", "wor", "ld."]
+    assert not [e for e in events if e.type == TYPE_ERROR]
+    assert events[-1].payload["end_reason"] == "NO_MORE_ACTIONS"
+    assert [m.get("content") for m in ledger.provider_messages()] == ["Hello world."]
+
+    wire = bodies[1]["messages"]
+    if route == "anthropic":
+        fragment, after = wire[-2], wire[-1]
+        assert fragment["role"] == "assistant" and _wire_text(fragment["content"]) == "Hello wor"
+        # litellm merges the continuation turn and the tagged tail into one
+        # user message; the continuation comes first, the tail stays last.
+        assert fragment["content"][-1]["cache_control"] == {"type": "ephemeral"}
+        assert after["role"] == "user"
+        merged = _wire_text(after["content"])
+        assert merged.startswith(CONTINUE_PREFILL) and merged.rstrip().endswith("</system-reminder>")
+    else:
+        assert wire[-3] == {"role": "assistant", "content": "Hello wor"}
+        assert wire[-2] == {"role": "user", "content": CONTINUE_PREFILL}
+        assert wire[-1] == {"role": "system", "content": "tail"}
+
+
+@pytest.mark.parametrize("route", ROUTES)
+async def test_a_model_that_restarts_shows_what_a_replay_showed(provider_port, route):
+    """Worst case on the real wire: the continuation writes the whole reply
+    again. The consumer receives exactly what today's replay delivered
+    ("Hello wor" then "Hello world."); the repeat is also in this turn's
+    stored message."""
+    events, ledger, bodies = await _resume_turn(provider_port, route, "resume-restart")
+
+    assert len(bodies) == 2
+    assert [e.payload["text"] for e in events if e.type == TYPE_TEXT_DELTA] == [
+        "Hello ", "wor", "Hello world."]
+    assert [m.get("content") for m in ledger.provider_messages()] == ["Hello worHello world."]
+
+
+@pytest.mark.parametrize("route", ROUTES)
+async def test_the_platforms_final_output_holds_the_resumed_reply_once(provider_port, route):
+    """The monologue stream (what the platform persists as final_output,
+    the event_log thinking steps and the patrol post) after a resumed
+    break: each character once."""
+    events, _, _ = await _resume_turn(provider_port, route, "resume-reset")
+
+    processor, state = ResponseProcessor(), ExecutionState()
+    for event in events:
+        for legacy in LegacyEventAdapter().translate(event):
+            for result in processor.process(legacy, state):
+                state = processor.apply_state_update(state, result)
+    for result in processor.flush_pending(state):
+        state = processor.apply_state_update(state, result)
+    assert state.final_output == "Hello world."
 
 
 @pytest.mark.parametrize("route", ROUTES)

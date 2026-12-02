@@ -118,6 +118,7 @@ class NexusPowerLoop:
         self._continuation_turn = False  # prefill-rejection repair, armed at most once
         self._continuing = False  # the next request asks for the rest of cut text
         self._continuations = 0  # diagnostic only: reported on turn_done, never a cap
+        self._empty_continuations = 0  # continuation steps that added nothing; diagnostic
         self._unreported_cut = ""  # OUTPUT_TRUNCATED owed if the turn ends now
         self._turn_expressed = False     # any expressive call seen this turn
         # Any COMMITTED text on a step that ran with no expression tool.
@@ -167,10 +168,9 @@ class NexusPowerLoop:
                     except Exception as exc:  # noqa: BLE001 - classified below
                         error = a.errors.classify(exc)
                     if error is None:
-                        # Delivery is sampled when the step COMMITS, never
-                        # when a delta arrives: text from an attempt that
-                        # later broke is thrown away by ``discard_step()``
-                        # below and was never delivered. The expression
+                        # Delivery is sampled when text COMMITS, never when
+                        # a delta arrives: a broken attempt's text commits
+                        # only when a retry resumes it (below). The expression
                         # contract is read at the same moment because
                         # ``expand()`` can grant delivery tools mid-turn
                         # (DISPATCH runs after this point); only on a step
@@ -185,8 +185,9 @@ class NexusPowerLoop:
                     # below either retries or fails, and both need the
                     # ledger back at the state the attempt started from —
                     # otherwise the replay duplicates the text and trips
-                    # the duplicate-call_id guard.
-                    ledger.discard_step()
+                    # the duplicate-call_id guard. A retry below may keep
+                    # the text after all.
+                    text, thinking = ledger.discard_step()
                     if error.error_type is ErrorType.CONTEXT_OVERFLOW:
                         compacted = False
                         async for ev in self._compact("reactive"):
@@ -239,6 +240,15 @@ class NexusPowerLoop:
                         continue
                     attempt += 1
                     if error.retryable and await a.retry.should_retry(error, attempt):
+                        if text.strip():
+                            # That text has reached the consumer and cannot
+                            # be recalled: a replay would show it twice. Keep
+                            # it and ask for the rest, as for a cap cut.
+                            ledger.keep_fragment(text, thinking)
+                            self._turn_text_streamed |= not a.expression.names()
+                            self._continuing = True
+                            self._continuations += 1
+                            request = self._build_request()
                         continue
                     async for ev in self._fail(error):
                         yield ev
@@ -257,7 +267,8 @@ class NexusPowerLoop:
                     return
 
                 # ---- OUTPUT CUT (modeling/output_cut.py) ---------------------
-                # A replay defers a steering message by one model call; a
+                # A replay, or the resume of a broken stream (retried above),
+                # defers a steering message by one model call; a cap-cut
                 # continuation goes through DRAIN_STEERING like any step.
                 produced = bool(step_calls) or step_meta.get("had_text") == "1"
                 if not produced:
@@ -273,6 +284,9 @@ class NexusPowerLoop:
                     output_tokens=int(step_meta.get("output_tokens") or 0),
                     budget_retried=self._truncation_retried,
                 )
+                if not produced and cut is None and request.continued is not None:  # asked for more, got none
+                    self._empty_continuations += 1
+                    logger.warning(f"empty continuation: thread {ledger.thread_id}, model {a.params.model}")
                 # A boosted floor serves only the step it was armed for; left
                 # in place it pushes input + max_tokens past the wall.
                 self._truncation_floor_multiplier = 1
@@ -487,6 +501,7 @@ class NexusPowerLoop:
                     self._ledger.close_turn(
                         EndReason.ERROR, model=self._a.params.model,
                         continuations=self._continuations,
+                        empty_continuations=self._empty_continuations,
                     )
                 )
 
@@ -700,7 +715,8 @@ class NexusPowerLoop:
             cost = None
         return await self._log(
             self._ledger.close_turn(
-                reason, model=model, cost_usd=cost, continuations=self._continuations
+                reason, model=model, cost_usd=cost, continuations=self._continuations,
+                empty_continuations=self._empty_continuations,
             )
         )
 

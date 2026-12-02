@@ -4,6 +4,13 @@ last_verified: 2026-12-02
 stub: false
 ---
 
+## 2026-12-02 — `continuations` 也计断流续写；新增 `empty_continuations`
+
+`turn_done.continuations` 现在是本 turn loop 决定续写的次数：输出上限切断的续写，加上流吐过文本后断掉、重试时的续写（[[loop]]）。
+新增必填的 `empty_continuations`：请求在要「剩下的部分」、而这一步什么都没写也没调用、且不是被输出上限截停的次数（被截停的空 step
+照旧翻倍重放、报 OUTPUT_TRUNCATED，不计）。两者都是纯诊断，永不作上限、也不是
+失败条件；`close_turn` 是唯一写入点（loop 的 `_close` 与 `finally` 兜底都传）。legacy 适配器的 `response.done` 不带这两个字段。
+
 ## 2026-12-02 — payload 声明补齐：`continuations`、`images`、`fatal`、`tool_use_start`、`steer_consumed`
 
 - `turn_done` 多一个必填的 `continuations`：本 turn loop 要求模型续写被切文本的次数，纯诊断，永不作上限（铁律 #14，见 [[loop]] /

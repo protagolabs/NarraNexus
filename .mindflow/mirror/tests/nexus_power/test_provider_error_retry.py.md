@@ -30,7 +30,17 @@ provider 异常可分。
 - 每个 out-of-credit 标记都逐字写在测试里：默认路径下逐个命中，并且与 failure.py 两组标记集合完全一致——删掉一个标记会变红。
 - 假 provider 不在含 401/402/403/429/502/503/504 的端口上监听：端口进了错误文本，而熔断器的瞬时标记、job 的 401 标记、failure.py
   的 403 组合是裸三位数子串，随机端口曾让 BUSINESS 行偶发变成 TRANSIENT（有测试喂坏端口验证会被拒）。
-- 流中途断开被重试：断言消费方收到的 delta 序列（含断掉那次的片段——已知限制，平台持久化的独白同样重复）和干净的 ledger 消息。
+- 流中途断开被重试（脚本化 model 抛真 `MidStreamFallbackError`）：断言消费方的 delta 序列没有重复（`Hello `、`world`）、第二个请求以
+  片段 + 续写 user 轮结尾、ledger 一条消息。
+- 断流续写（resume 模式，两条路由）：第一个请求流出 `Hello `、`wor` 后 RST（`resume-reset`）或静默超过 1s 客户端超时
+  （`resume-stall`，夹具自检钉住它确实是包着 `ReadTimeout` 的 `MidStreamFallbackError`）；带 `CONTINUE_PREFILL` 的续写请求流出剩下的
+  `ld.` 并正常结束。断言：两次请求、delta 每个字一次、存一条 `Hello world.`、续写请求的线上形状（片段是 assistant 文本、后面是续写
+  user 轮、每步尾巴仍在最后；Anthropic 路由上片段带缓存断点，续写轮与带标签的尾巴被 litellm 合成一条 user 消息）。
+  每个 resume 模式超过 4 个请求就回一个点名的 500，回归时快速失败而不是一直重发；计数在每次驱动前清零（`_resume_turn` 与
+  `_provider_error` 都在发请求之前清），所以与测试顺序无关。
+  `resume-restart`：续写请求从头再写全文——消费方收到的与原来的重放相同，存下的消息里也有这段重复。最后把一轮续写的事件经
+  `LegacyEventAdapter` 喂给平台的 `ResponseProcessor` / `ExecutionState`：`final_output`（巡检帖与 `<my_reasoning>` 的来源）
+  只有一份 `Hello world.`。
 - 假 provider 线程内任何异常都回一个点名原因的 500，未知 mode 立刻、可读地失败（有测试）。
 - 5xx 带 `retry-after: 120`（超上限）→ 忽略提示、按退避重试；5xx 带 `retry-after: 5` → 等 5s。
 - 夹具自检：断流那行确实是 `MidStreamFallbackError`、Anthropic 403 确实是 `APIConnectionError`——litellm 升级改了映射时先红在这里，

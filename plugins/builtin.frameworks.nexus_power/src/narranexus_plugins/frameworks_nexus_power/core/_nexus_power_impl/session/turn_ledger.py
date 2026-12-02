@@ -228,7 +228,7 @@ class TurnLedger:
         self._turn_messages.append({"role": "tool", "tool_call_id": call_id, "content": content})
         return [event]
 
-    def discard_step(self) -> None:
+    def discard_step(self) -> tuple[str, str]:
         """Throw away the step currently being streamed.
 
         A retried MODEL_STREAM has to start from the same ledger state as
@@ -242,12 +242,33 @@ class TurnLedger:
         Only the UNCOMMITTED step is affected — ``_fold_step_message``
         has not run, so no message has been produced yet, and calls from
         earlier steps already carry their results.
+
+        Returns the discarded ``(text, thinking)``: the loop may keep the
+        text after all (``keep_fragment``) when it resumes the step.
         """
+        discarded = "".join(self._step_text), "".join(self._step_thinking)
         for call in self._step_calls:
             self._open.pop(call.id, None)
         self._step_calls = []
         self._step_text = []
         self._step_thinking = []
+        return discarded
+
+    def keep_fragment(self, text: str, thinking: str) -> None:
+        """Commit what ``discard_step`` returned for a broken attempt — its
+        text and the CoT behind it, never its calls — as a text-only
+        assistant message: the message the loop's resumed step continues
+        and folds into. The text was already streamed, so what is stored
+        matches what the consumer received.
+
+        Precondition: called directly after ``discard_step()``, with the
+        non-blank text it returned — no step open, so no call can ride
+        along unanswered and no CoT is left behind for the next step.
+        """
+        assert text.strip() and not self._step_calls and not self._step_text, (
+            "keep_fragment must directly follow discard_step()")
+        self._step_text, self._step_thinking = [text], [thinking]
+        self._fold_step_message()
 
     def synthesize_interrupted_results(self, reason: str) -> list[LoopEvent]:
         """Close every open call with a synthetic result so pairing holds
@@ -298,11 +319,14 @@ class TurnLedger:
         structured_output: Any = None,
         cost_usd: float | None = None,
         continuations: int = 0,
+        empty_continuations: int = 0,
     ) -> LoopEvent:
         """Turn closure — the billing chain's single data source; every
         termination path must emit exactly one of these. ``continuations``
-        (text cuts the loop asked the model to continue) is a diagnostic:
-        a long reply is continued as often as it is cut, never capped."""
+        (times the loop decided to continue: cap cuts and broken-stream
+        resumes) and ``empty_continuations`` (continuation steps that added
+        nothing and were not stopped by the output cap) are diagnostics: a long reply is continued as often as it
+        is cut, never capped."""
         self._fold_step_message()
         return self._emit(
             "model",
@@ -314,6 +338,7 @@ class TurnLedger:
                 "structured_output": structured_output,
                 "cost_usd": cost_usd,
                 "continuations": continuations,
+                "empty_continuations": empty_continuations,
             },
             usage=self._usage,
         )
@@ -330,6 +355,10 @@ class TurnLedger:
 
     def total_usage(self) -> Usage:
         return self._usage
+
+    @property
+    def thread_id(self) -> str:
+        return self._thread_id
 
     def last_context_tokens(self) -> int:
         return self._last_context_tokens
