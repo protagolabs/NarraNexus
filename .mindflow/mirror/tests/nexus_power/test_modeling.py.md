@@ -18,12 +18,22 @@ stub: false
   `anthropic/claude-sonnet-5`（profile 是 breakpoints，正是要测的错配），经 `stream_step` 断言路由前缀是 openai、
   尾巴仍是末尾 system 消息——路由只认协议；
 - `test_anthropic_wire_escapes_forged_reminder_tags`：user / tool / 带文本的 assistant、字符串/text 块、大小写与空格变体
-  都被转义，尾巴自身文本里的标签也转义，尾巴带说明句，线上真标签各只一个且在最后，存储的 messages 不被修改，转义幂等；
+  都被转义，尾巴自身文本里的标签也转义，尾巴带说明句，线上真标签各只一个且在最后，存储的 messages 不被修改；幂等断言
+  比较整份线上副本（第二次请求只有尾巴自身被转义，说明句照样在），另对几条以残缺开头结尾的文本断言二次转义不变；
+- `test_a_tag_split_across_adjacent_texts_is_escaped`：三种切法（`…<system-rem` + `inder>…`、结尾 `<` + `system-reminder>…`、
+  结尾 `< /` + 名字）经真 litellm 合并成同一 assistant 轮后，拼接文本里没有未转义的开头，线上真标签只有尾巴那一个；
+- `test_an_escape_without_a_tail_still_brings_the_notice`（最后一条为 user / tool）：没有尾巴但历史被转义 → 追加一条只含
+  说明句的带标签消息，经 litellm 并进最后的 user 轮且排在最后；`test_no_escape_and_no_tail_appends_nothing`：没转义没尾巴 →
+  长度不变、逐条同一对象；`test_a_prefill_without_a_tail_is_escaped_but_keeps_its_place`：以 assistant 结尾（prefill）→ 照样转义，
+  不追加说明，assistant 仍是最后一条；`test_without_a_tail_the_notice_appearing_mid_turn_keeps_the_prefix`：无尾巴时说明句
+  在回合中途出现，前一步缓存前缀仍是后一步的字节前缀；
+- `test_the_tool_marker_is_message_level_only_on_the_anthropic_route`：openai 路由 + breakpoints profile 的 tool 消息仍用块形态标记；
 - `test_anthropic_escape_touches_text_only`：含标签的 tool_call 参数、`reasoning_content`、thinking 块、图片原样上线，
   只有 assistant 的 text 块被转义；去掉那条消息后请求里没有任何转义，尾巴不带说明句；
 - `test_reminder_escape_is_linear_on_pathological_text`：先跑两种已知平方级写法各自回溯的输入——`<` 后 100 万空格再接
   一个**不是**标签名的字符（相邻两个 `\s*` 夹 `/?` 会把空白串各种切分；标签名出现在别处，绕过快路径）、10 万个未闭合开头
-  （名字后的 `[^>]*` 每个都扫到串尾）——再跑 20 万空格串和无名字的长空白串（快路径返回同一对象），断言输出。不断言墙上时钟。
+  （名字后的 `[^>]*` 每个都扫到串尾）——再跑 20 万空格串、无名字的长空白串（只有结尾那个孤立 `<` 被转义）、大量 `<` 后接
+  100 万字母、`<` 后接 100 万空格（残缺开头步骤的线性），断言输出。不断言墙上时钟。
   回退效果已实测：把 `<(?=\s*/?\s*system-reminder\b)`、原写法 `<(\s*/?\s*system-reminder\b[^>]*)>`、
   `<(?=[\s/]*system-reminder\b[^>]*>)` 任一换回去，这条测试要么失败、要么卡住几分钟：两种空白写法 600 s 时仍未跑完
   （被 timeout 杀掉），`[^>]*` 前瞻写法 322 s 后断言失败；当前实现 0.07 s；
