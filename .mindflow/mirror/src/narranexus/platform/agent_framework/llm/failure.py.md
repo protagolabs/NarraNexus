@@ -9,6 +9,9 @@ stub: false
 把 `_FREE_TIER_BUDGET_MARKERS` + `_INSUFFICIENT_BALANCE_MARKERS` 作为一个谓词公开（不带 error type，只看文本）。nexus_power 的
 step 分类器用它判断「这个 429 是钱花完了，不是限流」，从而不重试——之前它自己抄了一份 8 条的副本并已漂移（网关 `ExceededBudget`
 429 被重试）。标记集合与判定口径不变，只是多一个入口；任何要决定「重不重试」的层都该问这里，而不是再抄一份。
+同批再加两样纯新增：`AMBIGUOUS_OUT_OF_CREDIT_MARKERS`（「exceeded your current quota」——OpenAI 的余额耗尽原句，Gemini 的每分钟
+限流也用它开头；仍是 `_INSUFFICIENT_BALANCE_MARKERS` 的一员，值不变）和 `is_out_of_credit_message(..., ignore=...)`，让决定重试的
+调用方在有其它「瞬时」证据时把这一句放到一边。本模块自己的判定（`classify_self_serviceable` 及其所有调用方）不变。
 
 ### 2026-10-29（管线审查 I-3）
 

@@ -22,23 +22,28 @@ import socket
 import struct
 import threading
 import time
+from http import HTTPStatus
 
 import pytest
 
 from narranexus.platform.agent_framework.llm.failure import (
     OUT_OF_CREDIT_REASONS,
     SELF_SERVICEABLE_REASON_INSUFFICIENT_BALANCE,
+    SELF_SERVICEABLE_REASON_INVALID_CREDENTIALS,
     classify_self_serviceable,
     is_out_of_credit_message,
 )
 from narranexus.platform.agent_framework.loop.circuit_breaker import classify_agent_error
 from narranexus.platform.schema import ErrorCategory
+# A deliberate cross-plugin private import: the platform-parity assertions
+# below must exercise the job module's real no-quota pause decision.
 from narranexus_plugins.job_module.job_trigger import _is_no_quota_failure
 from narranexus.platform.agent_framework.llm.litellm_client import LitellmClient
 from narranexus_plugins.frameworks_nexus_power.core.assembly import LoopAssembly
 from narranexus_plugins.frameworks_nexus_power.core.contracts.errors import ErrorType
 from narranexus_plugins.frameworks_nexus_power.core.contracts.events import (
     TYPE_ERROR,
+    TYPE_TEXT_DELTA,
     TYPE_TURN_DONE,
     Usage,
 )
@@ -98,6 +103,9 @@ _HTTP_MODES: dict[str, tuple[int, dict[str, str], str, str]] = {
     "404": (404, {}, "not_found_error", "No such route"),
     "409": (409, {}, "conflict", "Try again"),
     "422": (422, {}, "invalid_request_error", "Field `messages` is malformed"),
+    # Same neutral body as "402", but the status line carries the real reason
+    # phrase, which httpx then copies into the error text.
+    "402-reason": (402, {}, "account_error", "Upgrade your plan to continue"),
     "429-wait30": (429, {"retry-after": "30"}, "rate_limit_error", "Rate limit reached"),
     "429-wait120": (429, {"retry-after": "120"}, "rate_limit_error", "Rate limit reached"),
     "503-wait120": (503, {"retry-after": "120"}, "api_error", "Service unavailable"),
@@ -106,11 +114,10 @@ _HTTP_MODES: dict[str, tuple[int, dict[str, str], str, str]] = {
 
 # A Gemini per-minute 429 (free and paid tiers) in Google's documented error
 # shape: it opens with the same sentence OpenAI uses for an account out of
-# credit, then names a retry delay (prose and a RetryInfo detail). The row
-# documents TODAY's verdict, unchanged from dev: the shared out-of-credit
-# list files it out of credit on both layers, so it is not retried. Telling
-# the two apart changes job and breaker outcomes and is parked for an owner
-# decision.
+# credit, then names a retry delay (prose and a RetryInfo detail). The step
+# classifier sets the ambiguous sentence aside when such a hint is present
+# and retries it as the 429 it is; the platform still files the message as
+# out of credit, exactly as on dev (the layers intentionally differ here).
 GEMINI_RATE_LIMIT_MESSAGE = (
     "You exceeded your current quota, please check your plan and billing details. "
     "For more information on this error, head to: "
@@ -133,6 +140,8 @@ _RAW_MODES: dict[str, tuple[int, dict[str, str], dict]] = {
         ],
     }}),
 }
+
+_REAL_REASON_MODES = frozenset({"402-reason"})
 
 # Real provider wordings around the out-of-credit / rate-limit line.
 # mode -> (status, provider error type, message, is out of credit)
@@ -161,6 +170,10 @@ _WORDINGS: dict[str, tuple[int, str, str, bool]] = {
     "gateway-budget": (429, "budget_exceeded",
                        "Budget has been exceeded! Current cost: 10.52, Max budget: 10.0", True),
     "deepseek-402": (402, "unknown_error", "Insufficient Balance", True),
+    # Adversarial: an unambiguous marker with a retry hint appended. The hint
+    # only ever lifts the ambiguous quota sentence, so this stays billing.
+    "gateway-budget-hinted": (429, "budget_exceeded",
+                              "Budget has been exceeded! Please retry in 5s.", True),
     "anthropic-credit": (400, "invalid_request_error",
                          "Your credit balance is too low to access the Anthropic API. Please go "
                          "to Plans & Billing to upgrade or purchase credits.", True),
@@ -216,6 +229,23 @@ def _reset(conn: socket.socket) -> None:
 
 
 def _answer(conn: socket.socket) -> None:
+    """Serve one request. Any failure in here answers a 500 that names it,
+    so a typo in a mode fails at once and readably instead of leaving the
+    client to time out."""
+    try:
+        _serve_mode(conn)
+    except Exception as exc:  # noqa: BLE001 - surfaced to the client below
+        body = json.dumps({"error": {"message": f"fake provider failed: {exc!r}",
+                                     "type": "fake_provider_failure"}}).encode()
+        try:
+            conn.sendall(b"HTTP/1.1 500 Fake Provider Failure\r\ncontent-type: "
+                         b"application/json\r\ncontent-length: %d\r\nconnection: close"
+                         b"\r\n\r\n%s" % (len(body), body))
+        finally:
+            conn.close()
+
+
+def _serve_mode(conn: socket.socket) -> None:
     path = _read_request(conn)
     if not path:
         conn.close()
@@ -240,21 +270,84 @@ def _answer(conn: socket.socket) -> None:
     if mode in _RAW_MODES:
         status, headers, error = _RAW_MODES[mode]
     else:
+        if mode not in _HTTP_MODES:
+            raise KeyError(f"unknown mode {mode!r}")
         status, headers, kind, message = _HTTP_MODES[mode]
         error = ({"type": "error", "error": {"type": kind, "message": message}} if anthropic
                  else {"error": {"message": message, "type": kind, "code": kind}})
     body = json.dumps(error).encode()
-    head = [f"HTTP/1.1 {status} Error", "content-type: application/json",
+    # A neutral reason phrase by default, so no "Payment Required"-style
+    # wording leaks into the error text unless a mode asks for the real one.
+    reason = HTTPStatus(status).phrase if mode in _REAL_REASON_MODES else "Error"
+    head = [f"HTTP/1.1 {status} {reason}", "content-type: application/json",
             f"content-length: {len(body)}", "connection: close",
             *(f"{k}: {v}" for k, v in headers.items())]
     conn.sendall(("\r\n".join(head) + "\r\n\r\n").encode() + body)
     conn.close()
 
 
-@pytest.fixture(scope="module")
-def provider_port():
+# The provider URL — port included — ends up in every rendered error text,
+# and some platform markers are bare 3-digit substrings: the breaker's
+# transient markers "429" / "502" / "503" / "504" (circuit_breaker
+# ``_TRANSIENT_MARKERS``), the job module's auth marker "401"
+# (job_trigger ``_AUTH_FAILURE_MARKERS``) and the "403" half of failure.py's
+# invalid-credential AND-groups; "402" rides along for the "402 payment"
+# marker. A random port containing one of them flips a verdict (port 50443 made
+# a BUSINESS row TRANSIENT), so the fake provider never listens on one.
+_VERDICT_FLIPPING_NUMBERS: tuple[str, ...] = ("401", "402", "403", "429", "502", "503", "504")
+
+
+def _bind_loopback() -> socket.socket:
     listener = socket.socket()
     listener.bind(("127.0.0.1", 0))
+    return listener
+
+
+def _bind_neutral_listener(bind=_bind_loopback) -> socket.socket:
+    while True:
+        listener = bind()
+        port = str(listener.getsockname()[1])
+        if not any(number in port for number in _VERDICT_FLIPPING_NUMBERS):
+            return listener
+        listener.close()
+
+
+def test_the_fake_provider_never_listens_on_a_verdict_flipping_port():
+    class _Socket:
+        def __init__(self, port):
+            self.port, self.closed = port, False
+
+        def getsockname(self):
+            return ("127.0.0.1", self.port)
+
+        def close(self):
+            self.closed = True
+
+    offered = [_Socket(50443), _Socket(42901), _Socket(35029), _Socket(41234)]
+    queue = list(offered)
+    chosen = _bind_neutral_listener(bind=lambda: queue.pop(0))
+    assert chosen.port == 41234
+    assert [s.closed for s in offered] == [True, True, True, False]
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _default_litellm_transport():
+    """Pin litellm's DEFAULT (aiohttp) transport for this module: the error
+    text — and so several platform verdicts — depends on it (see the 402
+    tests), and the environment must not decide which one runs."""
+    import litellm
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.delenv("DISABLE_AIOHTTP_TRANSPORT", raising=False)
+        patch.setattr(litellm, "disable_aiohttp_transport", False)
+        litellm.in_memory_llm_clients_cache.flush_cache()
+        yield
+    litellm.in_memory_llm_clients_cache.flush_cache()
+
+
+@pytest.fixture(scope="module")
+def provider_port():
+    listener = _bind_neutral_listener()
     listener.listen(32)
 
     def serve() -> None:
@@ -311,8 +404,8 @@ _TABLE = [
     (_BOTH, "reset", ErrorType.SERVER_ERROR, True),
     # litellm's MidStreamFallbackError — a ServiceUnavailableError subclass.
     (_BOTH, "midstream-reset", ErrorType.SERVER_ERROR, True),
-    # Today's verdict for Gemini's per-minute limit (see GEMINI_RATE_LIMIT_MESSAGE).
-    (_BOTH, "gemini-429", ErrorType.BILLING_ERROR, False),
+    # Gemini's per-minute limit: the retry hint lifts the ambiguous sentence.
+    (_BOTH, "gemini-429", ErrorType.RATE_LIMIT, True),
     *(
         (_BOTH, mode, ErrorType.BILLING_ERROR, False) if out_of_credit
         else (_BOTH, mode, ErrorType.RATE_LIMIT, True)
@@ -338,7 +431,9 @@ async def test_real_provider_errors_classify(provider_port, route, mode, expecte
 
 _PARITY = [
     *((message, out_of_credit) for _, _, message, out_of_credit in _WORDINGS.values()),
-    (GEMINI_RATE_LIMIT_MESSAGE, True),  # today's shared verdict, see above
+    # The platform's verdict; the step classifier intentionally differs, see
+    # test_gemini_per_minute_limit_layers_intentionally_differ.
+    (GEMINI_RATE_LIMIT_MESSAGE, True),
 ]
 
 
@@ -351,26 +446,78 @@ def test_both_layers_agree_on_out_of_credit(message, out_of_credit):
     assert is_out_of_credit_message(message) is out_of_credit
 
 
-# (mode, self-serviceable reason, breaker category, job paused as no-quota)
-_PLATFORM_VERDICTS = [
-    ("gemini-429", SELF_SERVICEABLE_REASON_INSUFFICIENT_BALANCE, ErrorCategory.QUOTA, True),
-    ("429-quota", SELF_SERVICEABLE_REASON_INSUFFICIENT_BALANCE, ErrorCategory.QUOTA, True),
-    ("openai-quota-prose", SELF_SERVICEABLE_REASON_INSUFFICIENT_BALANCE,
-     ErrorCategory.QUOTA, True),
-]
+# Every out-of-credit marker, written out: dropping one from failure.py's
+# lists, or from the predicate's default path, turns this red.
+_EVERY_OUT_OF_CREDIT_MARKER = (
+    "insufficient balance", "insufficient_quota", "insufficient funds",
+    "insufficient credit", "not enough balance", "balance not enough",
+    "credit balance is too low", "exceeded your current quota", "payment required",
+    "402 payment", "credit_balance_exhausted",
+    "budget has been exceeded", "exceeded budget", "crossed spend within budget",
+    "exceededbudget",
+)
+
+
+@pytest.mark.parametrize("marker", _EVERY_OUT_OF_CREDIT_MARKER)
+def test_every_marker_counts_on_the_default_path(marker):
+    assert is_out_of_credit_message(f"provider said: {marker.upper()}!") is True
+    assert classify_self_serviceable(None, f"provider said: {marker}") in OUT_OF_CREDIT_REASONS
+
+
+def test_the_marker_list_is_complete():
+    from narranexus.platform.agent_framework.llm import failure
+
+    listed = {*failure._INSUFFICIENT_BALANCE_MARKERS, *failure._FREE_TIER_BUDGET_MARKERS}
+    assert listed == set(_EVERY_OUT_OF_CREDIT_MARKER)
 
 
 @pytest.mark.parametrize("route", ROUTES)
-@pytest.mark.parametrize("mode, reason, category, paused", _PLATFORM_VERDICTS)
+async def test_gemini_per_minute_limit_layers_intentionally_differ(provider_port, route):
+    """The one deliberate divergence: the platform files the message as out
+    of credit (unchanged from dev), while the step classifier, seeing an
+    explicit retry hint next to the ambiguous sentence, retries it."""
+    error = DefaultErrorClassifier().classify(await _provider_error(provider_port, route, "gemini-429"))
+    assert (error.error_type, error.retryable) == (ErrorType.RATE_LIMIT, True)
+    assert classify_self_serviceable(None, error.message) in OUT_OF_CREDIT_REASONS
+
+
+# Every row whose LOOP verdict differs from dev, plus the out-of-credit rows:
+# (routes, mode, self-serviceable reason, breaker category, job paused).
+# A non-None reason also means the breaker exempts the failure before
+# counting it. Under litellm's default transport (pinned above) each row
+# matches what dev's classifier gives for the same rendered error (checked
+# against origin/dev's classifier; recorded in the PR) — the loop's verdict
+# changed, the platform's did not. The one known difference is the
+# non-default httpx transport's 402, tested separately.
+_INSUFFICIENT = SELF_SERVICEABLE_REASON_INSUFFICIENT_BALANCE
+_PLATFORM_VERDICTS = [
+    (_BOTH, "402", _INSUFFICIENT, ErrorCategory.QUOTA, True),
+    (_BOTH, "402-reason", _INSUFFICIENT, ErrorCategory.QUOTA, True),
+    (_BOTH, "deepseek-402", _INSUFFICIENT, ErrorCategory.QUOTA, True),
+    (_BOTH, "403", SELF_SERVICEABLE_REASON_INVALID_CREDENTIALS, ErrorCategory.AUTH, True),
+    (_ANTHROPIC, "422", None, ErrorCategory.BUSINESS, False),
+    (_BOTH, "409", None, ErrorCategory.BUSINESS, False),
+    (_BOTH, "midstream-reset", None, ErrorCategory.TRANSIENT, False),
+    (_BOTH, "gemini-429", _INSUFFICIENT, ErrorCategory.QUOTA, True),
+    (_BOTH, "429-quota", _INSUFFICIENT, ErrorCategory.QUOTA, True),
+    (_BOTH, "openai-quota-prose", _INSUFFICIENT, ErrorCategory.QUOTA, True),
+]
+_VERDICT_CASES = [
+    pytest.param(route, mode, reason, category, paused, id=f"{route}-{mode}")
+    for routes, mode, reason, category, paused in _PLATFORM_VERDICTS
+    for route in routes
+]
+
+
+@pytest.mark.parametrize("route, mode, reason, category, paused", _VERDICT_CASES)
 async def test_platform_callers_read_the_turn_failure_the_same_way(
     provider_port, route, mode, reason, category, paused,
 ):
     """What the platform does with the error a turn reports (legacy type +
     message, exactly as the event adapter forwards them): user guidance,
-    breaker category, background-job pause. An OpenAI account out of credit is
-    out of credit everywhere; so, today, is a Gemini per-minute limit (the
-    breaker itself exempts self-serviceable failures before counting, see
-    circuit_breaker.py's ``_BREAKER_EXEMPTIONS``)."""
+    breaker category, background-job pause. The breaker exempts every
+    self-serviceable failure before counting it (circuit_breaker.py's
+    ``_BREAKER_EXEMPTIONS``)."""
     error = DefaultErrorClassifier().classify(await _provider_error(provider_port, route, mode))
     legacy, message = error.legacy_error_type(), error.message
     assert classify_self_serviceable(legacy, message) == reason
@@ -378,6 +525,62 @@ async def test_platform_callers_read_the_turn_failure_the_same_way(
     assert _is_no_quota_failure(
         {"success": False, "error_type": legacy, "error": message}
     ) is paused
+
+
+@pytest.mark.parametrize("route", ROUTES)
+async def test_the_default_transport_names_every_402_payment_required(provider_port, route):
+    """Why a 402 with a neutral body and a neutral status line was already
+    out of credit on dev under litellm's default transport: the aiohttp
+    transport builds the httpx.Response without the server's reason phrase
+    (litellm aiohttp_transport.py), so httpx falls back to the canonical
+    "Payment Required" (httpx Response.reason_phrase) and writes it into
+    the chained error's text."""
+    error = DefaultErrorClassifier().classify(await _provider_error(provider_port, route, "402"))
+    assert "402 Payment Required" in error.message
+
+
+async def test_a_402_on_the_httpx_transport_is_out_of_credit_by_intent(provider_port, monkeypatch):
+    """With ``litellm.disable_aiohttp_transport`` httpx keeps the server's
+    own reason phrase, so a 402 with a neutral body carries no balance
+    wording at all. dev filed it not self-serviceable / BUSINESS / job
+    rescheduled; now the ``billing_error`` type files it as out of credit
+    (job paused as no-quota, top-up guidance) — intended, a 402 is a
+    billing problem. Tested on the OpenAI route only: when the transport
+    is switched in the middle of a process, the Anthropic route keeps a
+    client built earlier on another event loop, so this test cannot change
+    its transport. With the httpx transport set from process start the
+    Anthropic route keeps the server's phrase too."""
+    import litellm
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    try:
+        exc = await _provider_error(provider_port, "openai", "402")
+    finally:
+        litellm.in_memory_llm_clients_cache.flush_cache()
+    error = DefaultErrorClassifier().classify(exc)
+    assert "402 Error" in error.message and "Payment Required" not in error.message
+    legacy, message = error.legacy_error_type(), error.message
+    assert legacy == "billing_error"
+    assert classify_self_serviceable(legacy, message) == _INSUFFICIENT
+    assert classify_agent_error(legacy, message) is ErrorCategory.QUOTA
+    assert _is_no_quota_failure({"success": False, "error_type": legacy, "error": message})
+
+
+def test_a_bare_billing_type_is_insufficient_balance_by_intent():
+    """The same intent without a transport: the ``billing_error`` type alone
+    files a 402 as out of credit — a 402 is a billing problem, so pausing the
+    job and pointing at the balance is the intended outcome."""
+    assert classify_self_serviceable("billing_error", "Upgrade your plan") == _INSUFFICIENT
+    assert _is_no_quota_failure(
+        {"success": False, "error_type": "billing_error", "error": "Upgrade your plan"}
+    )
+
+
+@pytest.mark.parametrize("route", ROUTES)
+async def test_an_unknown_fake_provider_mode_fails_fast_and_readably(provider_port, route):
+    exc = await _provider_error(provider_port, route, "no-such-mode")
+    assert "fake provider failed" in str(exc) and "no-such-mode" in str(exc)
 
 
 @pytest.mark.parametrize("route", ROUTES)
@@ -453,11 +656,6 @@ class _NoTools:
         raise AssertionError("no tool call expected")
 
 
-class _NeverCancelled:
-    def requested(self):
-        return False
-
-
 class _Flag:
     def __init__(self, set_=False):
         self.set = set_
@@ -466,7 +664,7 @@ class _Flag:
         return self.set
 
 
-async def _run_turn(model, slept, *, cancel=None, cancel_after_ticks=None):
+async def _run_turn(model, slept, *, cancel=None, cancel_after_ticks=None, ledger=None):
     """One real loop turn with the production StepRetry; virtual sleeps."""
     cancel = cancel or _Flag()
 
@@ -488,7 +686,8 @@ async def _run_turn(model, slept, *, cancel=None, cancel_after_ticks=None):
     )
     policy = StepRetry(cancel=cancel, rng=lambda: 0.0, sleep=sleep)
     assembly = dataclasses.replace(assembly, retry=policy)
-    return [e async for e in NexusPowerLoop(assembly, TurnLedger("t")).run_turn()]
+    ledger = ledger or TurnLedger("t")
+    return [e async for e in NexusPowerLoop(assembly, ledger).run_turn()]
 
 
 def _text(text):
@@ -505,13 +704,26 @@ async def test_a_mid_stream_service_error_is_retried(provider_port, route):
     broken = await _provider_error(provider_port, route, "midstream-reset")
     model = _ScriptedModel([[_text("Hello "), broken], [_text("Hello world"), _done()]])
     sleeps: list[float] = []
+    ledger = TurnLedger("t")
 
-    events = await _run_turn(model, sleeps)
+    events = await _run_turn(model, sleeps, ledger=ledger)
 
     assert len(model.requests) == 2
     assert sum(sleeps) == pytest.approx(0.5)  # equal jitter floor of a 1 s ceiling
     assert not [e for e in events if e.type == TYPE_ERROR]
     assert [e.type for e in events].count(TYPE_TURN_DONE) == 1
+    # KNOWN LIMITATION, pinned on purpose: deltas already streamed by the
+    # broken attempt cannot be recalled, so the consumer receives "Hello "
+    # and then the replay's "Hello world" — in the live stream AND in what
+    # the platform persists from it (these deltas are monologue). dev does
+    # the same for a mid-stream stall it retries. Follow-up: resume through
+    # the continuation mechanism instead of replaying. The loop's own
+    # ledger (the provider messages) is clean.
+    assert [e.payload["text"] for e in events if e.type == TYPE_TEXT_DELTA] == [
+        "Hello ", "Hello world",
+    ]
+    replies = [m for m in ledger.provider_messages() if m.get("role") == "assistant"]
+    assert [m.get("content") for m in replies] == ["Hello world"]
 
 
 @pytest.mark.parametrize("route", ROUTES)
@@ -597,4 +809,21 @@ async def test_a_server_errors_short_retry_after_is_waited_out(provider_port, ro
 
     assert len(model.requests) == 2
     assert sum(slept) == pytest.approx(5.0)
+    assert not [e for e in events if e.type == TYPE_ERROR]
+
+
+@pytest.mark.parametrize("route", ROUTES)
+async def test_a_gemini_per_minute_limit_is_retried(provider_port, route):
+    """Retried as the rate limit it is, as on dev. The fixture carries no
+    Retry-After header and the body's retryDelay is not parsed, so the wait
+    is the jittered backoff, which will usually land inside the same
+    per-minute window."""
+    limited = await _provider_error(provider_port, route, "gemini-429")
+    model = _ScriptedModel([[limited], [_text("Hello"), _done()]])
+    slept: list[float] = []
+
+    events = await _run_turn(model, slept)
+
+    assert len(model.requests) == 2
+    assert sum(slept) == pytest.approx(0.5)
     assert not [e for e in events if e.type == TYPE_ERROR]

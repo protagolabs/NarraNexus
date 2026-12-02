@@ -27,7 +27,10 @@ import time
 from collections.abc import Awaitable, Callable
 from datetime import timezone
 
-from narranexus.platform.agent_framework.llm.failure import is_out_of_credit_message
+from narranexus.platform.agent_framework.llm.failure import (
+    AMBIGUOUS_OUT_OF_CREDIT_MARKERS,
+    is_out_of_credit_message,
+)
 from narranexus_plugins.frameworks_nexus_power.core.contracts.errors import (
     ErrorType,
     LoopError,
@@ -93,9 +96,26 @@ _IMAGE_REJECTION_MESSAGE_MARKERS: tuple[str, ...] = (
 # answer an empty wallet or a spent budget with HTTP 429, which litellm
 # maps to RateLimitError — a retryable class — although waiting cannot
 # refill a balance.
+#
+# One local exception: the ambiguous sentence ``AMBIGUOUS_OUT_OF_CREDIT_MARKERS``
+# names is set aside when the error also carries an explicit "retry later"
+# hint from the tokens below (Google's documented 429: "Please retry in
+# 21.4s." plus a google.rpc.RetryInfo detail with ``retryDelay``). Such an
+# error then falls through to its class / status row — a 429 is retried as a
+# rate limit. Only the RETRY decision changes: the platform still reads the
+# original message against the unchanged marker sets, and every unambiguous
+# marker (insufficient_quota, budget, low balance) stays billing whatever
+# hint rides along.
+_TRANSIENT_RETRY_HINTS: tuple[str, ...] = (
+    "please retry in",
+    "retryinfo",
+    "retrydelay",
+)
 
 # (class name, error_type, retryable) — matched EXACTLY against the MRO
-# class names of each exception in the chain, outermost exception first;
+# class names of each exception in the chain (a variant spelled without the
+# ``Error`` suffix, e.g. google.api_core's ``PermissionDenied``, needs its own
+# row), outermost exception first;
 # within one exception the first matching row wins, so a subclass row
 # (ContextWindowExceededError) must precede its parent's (BadRequestError).
 _CLASS_NAME_RULES: tuple[tuple[str, ErrorType, bool], ...] = (
@@ -205,7 +225,9 @@ class DefaultErrorClassifier:
                 return _wrap(
                     exc, ErrorType.IMAGE_INPUT_REJECTED, message, retryable=False
                 )
-        if is_out_of_credit_message(lowered):
+        hinted = any(hint in lowered for hint in _TRANSIENT_RETRY_HINTS)
+        ignore = AMBIGUOUS_OUT_OF_CREDIT_MARKERS if hinted else ()
+        if is_out_of_credit_message(lowered, ignore=ignore):
             return _wrap(exc, ErrorType.BILLING_ERROR, message, retryable=False)
         rule = _class_rule(chain, _CLASS_NAME_RULES)
         if rule is not None:
@@ -287,6 +309,10 @@ def retry_after_s(
     and Anthropic SDKs do, then ``Retry-After`` in both its delay-seconds
     and HTTP-date forms. A missing, malformed, non-positive or
     already-past value is None, so the caller falls back to its backoff.
+
+    Caveat: the walk follows ``__context__`` too (litellm re-raises without
+    ``from``), so an unrelated exception being handled when the error was
+    raised could lend it an older Retry-After.
     """
     for link in _chain(exc):
         for headers in (_safe_attr(link, "litellm_response_headers"),

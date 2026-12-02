@@ -217,6 +217,15 @@ _CONTEXT_WINDOW_MARKERS: tuple[str, ...] = (
 # breaker protection could be masked. Hence the deliberately narrow phrasing.
 Marker = Union[str, tuple[str, ...]]
 
+# Out-of-credit wording that some provider ALSO uses for a transient limit:
+# OpenAI says "You exceeded your current quota, please check your plan and
+# billing details." when the account has no credit, and Gemini's per-minute
+# 429 opens with the same sentence. Listed by name so a caller deciding
+# whether to RETRY can set it aside when other evidence says "transient"
+# (``is_out_of_credit_message(..., ignore=...)``); this module's own verdict
+# does not change.
+AMBIGUOUS_OUT_OF_CREDIT_MARKERS: tuple[str, ...] = ("exceeded your current quota",)
+
 _INSUFFICIENT_BALANCE_MARKERS: tuple[Marker, ...] = (
     "insufficient balance",
     "insufficient_quota",
@@ -225,7 +234,7 @@ _INSUFFICIENT_BALANCE_MARKERS: tuple[Marker, ...] = (
     "not enough balance",
     "balance not enough",  # NetMind 400 literal (word order differs from above)
     "credit balance is too low",  # Anthropic: "Your credit balance is too low..."
-    "exceeded your current quota",
+    *AMBIGUOUS_OUT_OF_CREDIT_MARKERS,
     "payment required",
     "402 payment",  # narrowed from bare "402" (token counts etc. contain 402)
     "credit_balance_exhausted",  # aggregator code folded into the message body
@@ -320,7 +329,9 @@ def _marker_hit(marker: Marker, hay: str) -> bool:
     return marker in hay
 
 
-def is_out_of_credit_message(text: Optional[str]) -> bool:
+def is_out_of_credit_message(
+    text: Optional[str], *, ignore: tuple[str, ...] = ()
+) -> bool:
     """True when ``text`` names a spent balance or budget: the marker sets
     behind ``OUT_OF_CREDIT_REASONS``, read without an error type.
 
@@ -328,11 +339,14 @@ def is_out_of_credit_message(text: Optional[str]) -> bool:
     whether to RETRY a provider error (nexus_power's step classifier) ask
     here, so a 429 whose body says the wallet or budget is spent is never
     retried as a rate limit while this module files it as out-of-credit.
+    ``ignore`` names markers to leave out of this one answer (in practice
+    ``AMBIGUOUS_OUT_OF_CREDIT_MARKERS``); every other marker still counts.
     """
     hay = (text or "").lower()
     return any(
         _marker_hit(m, hay)
         for m in (*_FREE_TIER_BUDGET_MARKERS, *_INSUFFICIENT_BALANCE_MARKERS)
+        if m not in ignore
     )
 
 
