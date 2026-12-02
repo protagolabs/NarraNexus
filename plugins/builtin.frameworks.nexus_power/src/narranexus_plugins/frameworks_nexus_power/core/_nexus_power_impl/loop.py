@@ -118,6 +118,7 @@ class NexusPowerLoop:
         self._continuation_turn = False  # prefill-rejection repair, armed at most once
         self._continuing = False  # the next request asks for the rest of cut text
         self._continuations = 0  # diagnostic only: reported on turn_done, never a cap
+        self._empty_continuations = 0  # continuation steps that added nothing; diagnostic
         self._unreported_cut = ""  # OUTPUT_TRUNCATED owed if the turn ends now
         self._turn_expressed = False     # any expressive call seen this turn
         # Any COMMITTED text on a step that ran with no expression tool.
@@ -283,6 +284,9 @@ class NexusPowerLoop:
                     output_tokens=int(step_meta.get("output_tokens") or 0),
                     budget_retried=self._truncation_retried,
                 )
+                if not produced and cut is None and request.continued is not None:  # asked for more, got none
+                    self._empty_continuations += 1
+                    logger.warning(f"empty continuation: thread {ledger.thread_id}, model {a.params.model}")
                 # A boosted floor serves only the step it was armed for; left
                 # in place it pushes input + max_tokens past the wall.
                 self._truncation_floor_multiplier = 1
@@ -497,6 +501,7 @@ class NexusPowerLoop:
                     self._ledger.close_turn(
                         EndReason.ERROR, model=self._a.params.model,
                         continuations=self._continuations,
+                        empty_continuations=self._empty_continuations,
                     )
                 )
 
@@ -710,7 +715,8 @@ class NexusPowerLoop:
             cost = None
         return await self._log(
             self._ledger.close_turn(
-                reason, model=model, cost_usd=cost, continuations=self._continuations
+                reason, model=model, cost_usd=cost, continuations=self._continuations,
+                empty_continuations=self._empty_continuations,
             )
         )
 

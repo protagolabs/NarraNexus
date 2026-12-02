@@ -12,9 +12,11 @@ production ``StepRetry`` with virtual sleeps; the real-litellm, real-socket
 versions are in test_provider_error_retry.py.
 """
 
+import asyncio
 import dataclasses
 
 import pytest
+from loguru import logger
 
 from narranexus.contracts.agent_events import DATA_TYPE_REPLY_DELTA
 from narranexus_plugins.frameworks_nexus_power.core.contracts.events import (
@@ -37,6 +39,9 @@ from narranexus_plugins.frameworks_nexus_power.core._nexus_power_impl.event_adap
 from narranexus_plugins.frameworks_nexus_power.core._nexus_power_impl.harness.expression import (
     ExpressionContract,
 )
+from narranexus_plugins.frameworks_nexus_power.core._nexus_power_impl.harness.steering import (
+    QueueSteeringInlet,
+)
 from narranexus_plugins.frameworks_nexus_power.core._nexus_power_impl.loop import (
     CONTINUE_PREFILL,
     NexusPowerLoop,
@@ -54,8 +59,10 @@ from narranexus_plugins.frameworks_nexus_power.core._nexus_power_impl.session.tu
     TurnLedger,
 )
 from tests.nexus_power.test_loop_e2e import (
+    _THINKING_PROFILE,
     FakeModel,
     FakeTools,
+    SteerDuringStep,
     _assembly,
     _done,
     _text,
@@ -280,6 +287,102 @@ async def test_a_resume_that_writes_nothing_closes_with_the_fragment():
     assert TYPE_ERROR not in [e.type for e in events]
     assert events[-1].payload["end_reason"] == "NO_MORE_ACTIONS"
     assert [m["content"] for m in _replies(ledger)] == ["Hello wor"]
+    assert events[-1].payload["empty_continuations"] == 1
+
+
+_FULL = 1_000_000  # usage far above any budget: a corroborated cap cut
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first", [
+    [_text("Hello wor"), _broken()],                        # broken-stream resume
+    [_text("Hello wor"), _done(out=_FULL, stop="max_tokens")],  # cap-cut continuation
+], ids=["resume", "cap_cut"])
+async def test_an_empty_continuation_is_counted_and_logged(first):
+    """Diagnostics only: the step that was asked for the rest added
+    nothing. The turn still closes cleanly with the text it has."""
+    model = FakeModel([first, [_done(stop="end_turn")]])
+    warnings: list[str] = []
+    sink = logger.add(lambda message: warnings.append(str(message)), level="WARNING")
+    try:
+        events, _ = await _run(model)
+    finally:
+        logger.remove(sink)
+
+    assert model.requests[1].continued is not None
+    assert events[-1].payload["end_reason"] == "NO_MORE_ACTIONS"
+    assert events[-1].payload["empty_continuations"] == 1
+    assert [w for w in warnings if "empty continuation: thread t1, model fake-model" in w]
+
+
+@pytest.mark.asyncio
+async def test_a_thinking_exhausted_resume_is_reported_as_truncated_not_counted():
+    """A resumed step whose hidden thinking ate the whole budget is the
+    existing empty-step shape: replayed with a doubled floor, then reported
+    as OUTPUT_TRUNCATED. It is not an empty continuation (the model did not
+    end; the cap stopped it), so it is not counted."""
+    model = FakeModel([[_text("Hello wor"), _broken()],
+                       [_thinking("long CoT"), _done(stop="max_tokens")],
+                       [_thinking("longer CoT"), _done(stop="max_tokens")]],
+                      profile=_THINKING_PROFILE)
+    events, _ = await _run(model)
+
+    assert len(model.requests) == 3
+    assert model.requests[2].floor_multiplier == 2
+    assert _error(events).payload["error_type"] == "output_truncated"
+    assert events[-1].payload["empty_continuations"] == 0
+
+
+@pytest.mark.asyncio
+async def test_an_empty_step_that_was_not_a_continuation_is_not_counted():
+    """An ordinary empty step, and an empty step a steer redirected after a
+    cap cut (the continuation flag is still up, but the request did not ask
+    for the rest), are not empty continuations."""
+    plain = FakeModel([[_done(stop="end_turn")]])
+    events, _ = await _run(plain)
+    assert events[-1].payload["empty_continuations"] == 0
+
+    queue: asyncio.Queue = asyncio.Queue()
+    await queue.put({"role": "user", "content": "answer this instead"})
+    steered = FakeModel([[_text("a long reply, cut"), _done(out=_FULL, stop="max_tokens")],
+                         [_done(stop="end_turn")]])
+    events, _ = await _run(steered, steering=QueueSteeringInlet(queue))
+    assert steered.requests[1].continued is None
+    assert events[-1].payload["empty_continuations"] == 0
+
+
+class _RecordingLog:
+    def __init__(self):
+        self.events = []
+
+    async def append(self, event):
+        self.events.append(event)
+
+
+@pytest.mark.asyncio
+async def test_the_fallback_closure_reports_empty_continuations_too():
+    """A turn whose consumer stops early is closed by run_turn's finally
+    fallback; that turn_done carries the diagnostic like any other."""
+    queue: asyncio.Queue = asyncio.Queue()
+    model = SteerDuringStep([[_text("Hello wor"), _broken()],
+                             [_done(stop="end_turn")],
+                             [_text("still going"), _done(stop="end_turn")]],
+                            queue, at=1, text="one more thing")
+    log = _RecordingLog()
+    assembly = dataclasses.replace(
+        _assembly(model, FakeTools(), expression=ExpressionContract(frozenset())),
+        steering=QueueSteeringInlet(queue), log=log,
+        retry=StepRetry(rng=lambda: 0.0, sleep=lambda seconds: asyncio.sleep(0)),
+    )
+    turn = NexusPowerLoop(assembly, TurnLedger("t1")).run_turn()
+    async for event in turn:
+        if event.type == TYPE_TEXT_DELTA and event.payload["text"] == "still going":
+            break
+    await turn.aclose()
+
+    (done,) = [e for e in log.events if e.type == TYPE_TURN_DONE]
+    assert done.payload["end_reason"] == "ERROR"
+    assert done.payload["empty_continuations"] == 1
 
 
 @pytest.mark.asyncio
@@ -366,9 +469,8 @@ async def test_a_second_break_after_a_resume_folds_into_the_same_message():
 
 @pytest.mark.asyncio
 async def test_a_resume_cut_by_the_output_cap_is_continued_again():
-    full = 1_000_000  # usage far above any budget: a corroborated cut
     model = FakeModel([[_text("Hello "), _broken()],
-                       [_text("wor"), _done(out=full, stop="max_tokens")],
+                       [_text("wor"), _done(out=_FULL, stop="max_tokens")],
                        [_text("ld."), _done(stop="end_turn")]])
     events, ledger = await _run(model)
 

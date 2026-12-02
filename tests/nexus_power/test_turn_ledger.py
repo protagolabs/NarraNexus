@@ -355,6 +355,29 @@ def test_a_kept_fragment_and_its_continuation_fold_into_one_message():
     assert [c.id for c in ledger.open_tool_calls()] == ["c2"]
 
 
+@pytest.mark.parametrize("open_step", [
+    [_text("still streaming")],
+    [_tool_use("c1", "bash")],
+], ids=["text", "call"])
+def test_keep_fragment_refuses_an_open_step(open_step):
+    """Precondition, not convention: called with a step still open, the
+    fragment would carry that step's call without a result (or its text
+    twice). It must directly follow discard_step()."""
+    ledger = TurnLedger("t1")
+    for event in open_step:
+        ledger.record_model_event(event)
+    with pytest.raises(AssertionError, match="directly follow discard_step"):
+        ledger.keep_fragment("Hello wor", "")
+
+
+def test_keep_fragment_refuses_blank_text():
+    """A blank fragment would fold nothing and leave its CoT buffered for
+    the next step."""
+    ledger = TurnLedger("t1")
+    with pytest.raises(AssertionError, match="directly follow discard_step"):
+        ledger.keep_fragment(" \n", "orphan CoT")
+
+
 def test_a_message_with_tool_calls_is_never_extended():
     """Its results belong right after it; a later step never folds into it
     (even with the results still outstanding)."""

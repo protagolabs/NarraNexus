@@ -441,6 +441,8 @@ async def _provider_error(
     port: int, route: str, mode: str, *, timeout_s: float = 20.0
 ) -> BaseException:
     """Drive the production model client into ``mode``; return what it raised."""
+    if mode in _RESUME_MODES:
+        _RESUME_BODIES[mode].clear()  # the request cap counts this call only
     model = "claude-sonnet-4-5" if route == "anthropic" else "gpt-4o"
     base_url = f"http://127.0.0.1:{port}/{mode}" + ("/v1" if route == "openai" else "")
     params = ModelParams(model=model, provider=route, api_key="sk-test", base_url=base_url)

@@ -259,7 +259,14 @@ class TurnLedger:
         text and the CoT behind it, never its calls — as a text-only
         assistant message: the message the loop's resumed step continues
         and folds into. The text was already streamed, so what is stored
-        matches what the consumer received."""
+        matches what the consumer received.
+
+        Precondition: called directly after ``discard_step()``, with the
+        non-blank text it returned — no step open, so no call can ride
+        along unanswered and no CoT is left behind for the next step.
+        """
+        assert text.strip() and not self._step_calls and not self._step_text, (
+            "keep_fragment must directly follow discard_step()")
         self._step_text, self._step_thinking = [text], [thinking]
         self._fold_step_message()
 
@@ -312,12 +319,14 @@ class TurnLedger:
         structured_output: Any = None,
         cost_usd: float | None = None,
         continuations: int = 0,
+        empty_continuations: int = 0,
     ) -> LoopEvent:
         """Turn closure — the billing chain's single data source; every
         termination path must emit exactly one of these. ``continuations``
-        (continuation requests: cap cuts and broken-stream resumes) is a
-        diagnostic: a long reply is continued as often as it is cut,
-        never capped."""
+        (times the loop decided to continue: cap cuts and broken-stream
+        resumes) and ``empty_continuations`` (continuation steps that added
+        nothing and were not stopped by the output cap) are diagnostics: a long reply is continued as often as it
+        is cut, never capped."""
         self._fold_step_message()
         return self._emit(
             "model",
@@ -329,6 +338,7 @@ class TurnLedger:
                 "structured_output": structured_output,
                 "cost_usd": cost_usd,
                 "continuations": continuations,
+                "empty_continuations": empty_continuations,
             },
             usage=self._usage,
         )
@@ -345,6 +355,10 @@ class TurnLedger:
 
     def total_usage(self) -> Usage:
         return self._usage
+
+    @property
+    def thread_id(self) -> str:
+        return self._thread_id
 
     def last_context_tokens(self) -> int:
         return self._last_context_tokens

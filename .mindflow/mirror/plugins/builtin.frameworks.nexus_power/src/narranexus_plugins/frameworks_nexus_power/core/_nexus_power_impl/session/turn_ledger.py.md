@@ -9,7 +9,9 @@ stub: false
 `discard_step` 清空的东西和以前完全一样（文本、CoT、调用、`_open` 里的调用），只是把被丢的 `(text, thinking)` 返回——loop
 断流续写时要用（[[loop]]）。另外两个调用方不读返回值：loop 的空 step 丢弃、以及测试。`keep_fragment(text, thinking)` 把它们
 （从不带调用）当成一个 step 折叠：成为一条纯文本 assistant 消息，续写那一步按既有的续写折叠规则折进去；它若接在一条纯文本
-assistant 后面（续写中又断了），就折进那一条。
+assistant 后面（续写中又断了），就折进那一条。前置条件写进方法并断言：必须紧接 `discard_step()`、文本非空白——否则一个还开着的
+step 的调用会没有结果地折进消息，或空文本让 CoT 留给下一步。合不成一个方法：loop 必须先无条件丢弃，保不保留要等 `should_retry`
+返回才知道。另加只读的 `thread_id`（loop 的诊断日志用）。
 
 ## 2026-12-02 — discard_step docstring 去掉「v1 NoRetry 默认」
 
@@ -25,7 +27,7 @@ assistant 后面（续写中又断了），就折进那一条。
 本 turn 的投影（`_turn_messages`）里回复是一条消息；跨 turn 的历史由 `history_projection` 从事件日志重建，它本来就把连续的独白段折成
 一条 assistant，两边一致。
 事件日志（`entries()`）、UI 事件、每步 usage 都按 step 记，不受影响；`discard_step` 只作用于还没折叠的 step，丢弃一次续写尝试
-不会动到它要续写的那条。`close_turn(continuations=…)`：本 turn loop 发出的续写请求数（上限切断与断流续写都算），作为诊断写进 `turn_done`，从不用作上限。
+不会动到它要续写的那条。`close_turn(continuations=…, empty_continuations=…)`：本 turn loop 决定续写的次数（上限切断与断流续写都算）、以及续写那一步什么都没加且不是被上限截停的次数，作为诊断写进 `turn_done`，从不用作上限。
 
 ## 2026-12-02 — 记录整段 prompt 而非未缓存部分
 

@@ -36,7 +36,8 @@ provider 异常可分。
   （`resume-stall`，夹具自检钉住它确实是包着 `ReadTimeout` 的 `MidStreamFallbackError`）；带 `CONTINUE_PREFILL` 的续写请求流出剩下的
   `ld.` 并正常结束。断言：两次请求、delta 每个字一次、存一条 `Hello world.`、续写请求的线上形状（片段是 assistant 文本、后面是续写
   user 轮、每步尾巴仍在最后；Anthropic 路由上片段带缓存断点，续写轮与带标签的尾巴被 litellm 合成一条 user 消息）。
-  每个 resume 模式超过 4 个请求就回一个点名的 500，回归时快速失败而不是一直重发。
+  每个 resume 模式超过 4 个请求就回一个点名的 500，回归时快速失败而不是一直重发；计数在每次驱动前清零（`_resume_turn` 与
+  `_provider_error` 都在发请求之前清），所以与测试顺序无关。
   `resume-restart`：续写请求从头再写全文——消费方收到的与原来的重放相同，存下的消息里也有这段重复。最后把一轮续写的事件经
   `LegacyEventAdapter` 喂给平台的 `ResponseProcessor` / `ExecutionState`：`final_output`（巡检帖与 `<my_reasoning>` 的来源）
   只有一份 `Hello world.`。

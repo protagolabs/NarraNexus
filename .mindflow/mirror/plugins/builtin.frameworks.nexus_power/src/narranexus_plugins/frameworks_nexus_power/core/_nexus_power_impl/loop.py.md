@@ -22,7 +22,7 @@ stub: false
 | 中途失败 | 否（不可重试、次数用完、限流 Retry-After 超上限） | 任意 | 丢弃本次尝试，`_fail`（不变；之前续写时提交的片段留着） |
 | 请求被拒：溢出 / prefill / 图片 | — | 实际为空 | 丢弃，各自修复后重放（不变）；若发生在续写请求上，`_continuing` 仍在，重建的仍是续写请求 |
 | 成功 | — | — | OUTPUT CUT 判定（不变）；续写那一步又被上限切了，照常再续 |
-| 续写那一步成功，但什么都没写、也没调用 | — | — | 正常收工，片段就是回复，不报错 |
+| 续写那一步成功，什么都没写、也没调用，且不是被上限截停 | — | — | 正常收工，片段就是回复，不报错；计入 `empty_continuations` 并打一条带 thread / model 的 warning（被上限截停的空 step 照旧翻倍重放 / OUTPUT_TRUNCATED，不计） |
 
 - **续写就是一次重试**：和重放一样消耗本 step 已有的尝试次数（`StepRetry` 的 `max_attempts_per_step`，默认 3，#459 起；次数本身
   待 Owner 定），退避照常递增，次数用完就像以前一样失败。所以一条回复在一个模型 step 内最多扛得住（次数 − 1）次断流；每个成功结束的
@@ -32,7 +32,11 @@ stub: false
   上限切断的续写才和普通 step 一样经过 DRAIN。
 - **续写什么都没写就收工**：模型被要求接着写、却什么都没加并正常结束，turn 干净收工，片段就是回复，不报错。这是模型自己的判断：流可能
   在最后一段文本之后、结束帧之前才断，此时片段本就完整；我们分不出「完整」和「放弃」，报 OUTPUT_TRUNCATED 会把这类完整回复误报成截断。
-  上限续写以非截断 stop 空着收尾时也是同样处理。
+  上限续写以非截断 stop 空着收尾时也是同样处理。用户看到的行为不变，但这一步留下诊断：`turn_done.empty_continuations` 加一，
+  并打一条带 thread / model 的 warning。判据三条同时成立：这一步什么都没产出；截断判定没有结论（`cut is None`——被上限截停、思考吃光
+  预算的空 step 照旧走翻倍重放 / OUTPUT_TRUNCATED，不计）；这一步的请求确实在要「剩下的部分」（`request.continued` 不为 None，两种
+  续写都算，prefill 修复的续写也算）。不看 `_continuing`：steering 截走续写那一步时 `_continuing` 仍为 True，但那个请求并没有要续写。
+  只是诊断，从不作为失败条件。
 - **等待、Retry-After、Stop 不变**：保留发生在 `should_retry` 返回 True 之后，所以等待与取消轮询照旧。等待中按了 Stop，
   `should_retry` 提前返回 True，片段照样提交（与任何取消时已流出的 delta 留在账本上一致），循环顶部的取消检查以 INTERRUPTED 收工，
   不再发请求、无错误事件。
@@ -40,7 +44,7 @@ stub: false
   续写之后若终局失败，`fatal` 为 False（平台记 `recovered_after_reply`）；有表达工具的 turn 上片段是独白，不算交付，`fatal` 只看
   `_turn_expressed`。job 侧（#455）的判定不受影响：非致命错误只有在证明交付（回复工具调用 / 房间发帖）时才算成功，纯文本从不算。
   不重试的失败不提交片段，所以「断掉那次的文本不算交付」在那条路径上照旧（`test_plain_text_discarded_by_a_broken_attempt_is_not_delivery`）。
-- `continuations` 诊断同时计上限续写和断流续写，仍不是上限。
+- `continuations` 计的是 loop 决定续写的次数（上限切断与断流续写都算；等待中被取消、没发出的那次也算，与上限续写同一口径），仍不是上限。
 - **最坏情况**：模型无视续写指令、从头再写，消费方收到的与原来的重放相同，另外本 turn 账本里也多了这段重复。
 - **仍会重复的（不在本次范围）**：只有 CoT 就断、以及输出预算 REPLAY，CoT 会再显示一遍（不进 `final_output` / 历史）；半截工具调用
   没有作废信号——前端留着那次的 pending 行（非回复工具）或半截的流式回复气泡（回复工具），刷新后消失（两者都不持久化）；NarraMessenger 语音轮的
