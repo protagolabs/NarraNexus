@@ -1,8 +1,63 @@
 ---
 code_file: plugins/builtin.channels.narramessenger/src/narranexus_plugins/narramessenger_module/matrix_trigger.py
 stub: false
-last_verified: 2026-11-25
+last_verified: 2026-12-01
 ---
+
+## 2026-12-01 — 文字轮结束后给入站消息贴结果 reaction（✅ / ❌）
+
+与 Hermes / OpenClaw 对齐：agent 处理完一条 dm / group_mention 文字消息后，用自己的 Matrix 账号对**那条入站消息**发一个
+`m.reaction`。固定流程，不是 agent 工具。单元本身（emoji、载体、txn id、后台任务）在 [[_result_reaction.py]]，本文件只接线。
+
+**结果 → reaction**（每轮恰好一个请求，轮次结束时发；开头不发，从不撤回）：
+- ✅：轮次正常结束——回复已送达、agent 主动沉默、或平台代写的回复（step_3 的 1:1 兜底）。
+- ❌：运行期见到 `MessageType.ERROR`（任何 severity，含「先回复后报错」）、运行抛异常、异常逃出运行路径、或回复没送达
+  （`_send_matrix_reply` 返回 False）。两条路径原本就把任何 ERROR 当失败（流式置 `error_seen`，原子路径看 `result.is_error`），
+  这里沿用同一口径。
+- 不发：熔断拒绝（闸门已经按群窗口节流发过拒绝文案，每条被拒消息一个 reaction 会绕过节流）、被取消（停机 / 任务取消 / 30 分钟
+  `PROCESS_MESSAGE_TIMEOUT_SECONDS` 的 wait_for 取消）、一切语音通话轮（严格 / 降级、重复认领被丢弃的、以及
+  `STREAMING_ENABLED=False` 时被剥成文字走原子路径的——与 typing 钩子一致，那仍是通话里来的消息）、以及根本到不了完整
+  agent 路径的消息（group_silent、authorize 拒绝、echo、ingress breaker、没有 live client）。
+
+**结果怎么从运行路径走到发送点**：
+- 不放在 `processing_indicator` 钩子里：钩子只看得到「怎么退出」（正常 / 异常 / 取消），看不到「结果」（见过 ERROR、回复没送达、
+  被拒绝）。改为本类自己的分发：`_build_and_run_agent` 先分走语音轮（kill switch 降级分支直接调原子路径、不经过 reaction），
+  文字轮交给新的 `_run_text_turn`。
+- `_run_text_turn` 建一个 `TurnReport`，按 `STREAMING_ENABLED` 选路径并以 `report=` 传入；路径抛出的 `Exception` 记为
+  FAILED 后原样上抛；`finally` 里 `report.outcome` 非 None 才 `self._result_reactions.react(...)`（同步调度、不 await）。
+  `CancelledError` 不是 `Exception`，且两条路径的记录都是 return 之前的最后一句、后面没有 await，所以取消一定落在记录之前 → 不发。
+- **每条路径只在一处记录**：原子路径——拒绝直接 return（不记录），否则发回复（非空时）拿到 `delivered`，最后
+  `TurnOutcome.of(failed=output.failed or not delivered)`。流式路径——收尾的三个分支（有 narra_reply / 平台代写 / 沉默或报错标记）
+  改成 if/elif/else 只赋值 `text` 与 `delivered`，最后统一 `TurnOutcome.of(failed=state.error_seen or not delivered)` 再 return。
+  语音轮不传 report（`_run_voice_serialized` 与降级分支都不传），这两处的 `report is not None` 判断就是「只有文字轮」。
+- 原子路径要知道「这轮失败了」：基类 `ChannelTurnOutput` 新增 `failed`，`_run_agent_turn` 的两个出错 return（运行抛异常、
+  `result.is_error`）置 True（见 [[channel_trigger_base.py]]）。不从返回文本反推（出错时文本是错误文案，和回复无法区分）。
+
+**发送：typing 与 reaction 共用 `_send_cosmetic`**：原来的 `_send_typing_bounded`（超时）+ `_send_typing`（live client、吞异常、
+判 `RoomTypingResponse`）合并成通用的 `_send_cosmetic(credential, what, request, *, ok, timeout)`，放在 `_with_live_client`
+旁边；`_send_typing(credential, room_id, typing)` 现在只是一行调用（上限仍是 `TYPING_REQUEST_TIMEOUT_SECONDS`，
+debug 日志字段相同、措辞顺序微调，行为不变）。reaction 用同一函数，`ok=RoomSendResponse`、上限 `REACTION_REQUEST_TIMEOUT_SECONDS`：经 `_with_live_client`
+（不给 fallback，取不到 client 跳过，绝不新建 client；请求期间被退役的 client 请求结束后补关），nio 失败时返回的
+`RoomSendError`、抛出的异常、超时都只打 debug，不写审计、不碰 `disable_credential`。上文 2026-11-25 条目里的
+`_send_typing_bounded` 即指合并前的那个函数。
+
+**停机**：`stop()` 在取消 typing 泵的同一段（没有 await）里 `self._result_reactions.cancel_all()`，然后摘空 `_clients`，再把泵
+和 reaction 任务一起有上限地等（`COSMETIC_DRAIN_SECONDS`：被取消的任务只需要收尾，和单次请求的上限分开），最后关 client。
+
+**已知边界**：
+- reaction 在回复之后由后台任务发出，通常紧跟回复一次 HTTP 往返；homeserver 慢或 429 时最多等 10 秒后放弃（只打 debug）。
+- 原子路径下平台代写的回复会被本类再发一次（原有行为，不在本次范围），reaction 按送达结果给 ✅ / ❌。
+- 托管（managed / Manyfold）入站不经过 `_process_message`，不发 reaction（与 typing 一致）。
+
+测试：`tests/narramessenger_module/test_matrix_result_reaction.py`（46 条，假 nio client + 假 runtime，真实
+`_build_and_run_agent` / 两条路径 / 基类 `_run_agent_turn`，熔断用 sqlite 上的真实实现）：结果表每一行 × 两条路径；语音四种
+（严格回复、严格报错、重复认领、kill switch 降级）；线上 content 与目标 event id；txn id 确定性（同输入相同、换 emoji / 换事件
+不同）；无 event id 不发；失败吞掉（错误响应 / 抛异常，且凭据不动）、请求上限、无 live client 跳过且不建 client、homeserver
+不应答时 worker 不等、`stop()` 取消在途 reaction、重连后发到新 client；走真实 `_process_message` 的 dm / group_mention 正例与
+group_silent / 拒绝 / ingress / echo / 无 client 反例，以及 reaction 失败不影响 inbox。实测变异各自变红：原子路径忽略
+`output.failed`（4）、原子 / 流式忽略送达结果（各 1）、流式忽略 `error_seen`（5）、逃逸异常不记 FAILED（2）、随机 txn id（1）、
+`stop()` 不取消 reaction（1）、降级语音轮走文字分发（2）、不按发送时的 live client 发（1）、去掉请求上限（1）、拒绝也记 ✅（1）。
+
 
 ## 2026-11-25（二）— 订阅循环之外、nio `AsyncClient` 上的请求统一走 `_with_live_client`；语音判定收口
 

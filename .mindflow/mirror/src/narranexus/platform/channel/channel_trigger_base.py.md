@@ -1,8 +1,18 @@
 ---
 code_file: src/narranexus/platform/channel/channel_trigger_base.py
 stub: false
-last_verified: 2026-11-25
+last_verified: 2026-12-01
 ---
+
+## 2026-12-01 — `ChannelTurnOutput.failed`：把「这轮失败了」带出 `_run_agent_turn`
+
+`_run_agent_turn` 的两个出错 return（`run_and_collect` 抛异常、`result.is_error`）现在返回
+`ChannelTurnOutput(err_text, failed=True)`。原因：出错时 `text` 是给用户看的错误文案，自己发送返回文本的渠道
+（NarraMessenger 原子路径）没法从文本区分「回复」与「错误」，而它要按结果给入站消息贴 ✅ / ❌（见 [[matrix_trigger.py]]
+2026-12-01、[[_result_reaction.py]]）。默认 False，其余渠道只读 `.text` / `.refused`，行为不变；Telegram 覆写的
+`processing_indicator` 未动。
+`processing_indicator` 上方的注释补了一段：表示「轮次怎么结束」的 reaction 不归这个钩子管——钩子只看得到退出方式，看不到结果；
+NarraMessenger 在自己的运行分发里发。Slack 的 `reactions.add` 那行说的是「处理中」指示，仍是 TBD。
 
 ## 2026-11-25 — `processing_indicator` 注释补上 Matrix（仅注释，行为不变）
 
