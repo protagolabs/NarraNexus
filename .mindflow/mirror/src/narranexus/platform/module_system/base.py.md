@@ -1,6 +1,6 @@
 ---
 code_file: src/narranexus/platform/module_system/base.py
-last_verified: 2026-09-07
+last_verified: 2026-12-02
 ---
 
 ## 2026-09-07（批 1 三轮复审移植）— `meta` 不再夹带 `enabled`
@@ -118,7 +118,7 @@ summaries). Default for both is no-op.
 
 **`contribute_instructions()` 用 `ContextData` 做动态格式化**：指令字符串里可以有 `{awareness}`、`{jobs_information}` 等占位符，在 `contribute_instructions()` 调用时用当前 `ctx_data` 字段填充。子类只需在 `__init__` 里赋值 `self.instructions`。
 
-**`mcp_server()` 是抽象方法但允许返回 `None`**：这迫使子类明确表态"我有/没有 MCP 服务器"，而不是漏掉这个决定。没有 MCP 服务器的模块（如 `MemoryModule`）直接 `return None`。
+**`mcp_server()` 是抽象方法但允许返回 `None`**：这迫使子类明确表态"我有/没有 MCP 服务器"，而不是漏掉这个决定。没有 MCP 服务器的模块直接 `return None`。
 
 ## Gotcha / 边界情况
 

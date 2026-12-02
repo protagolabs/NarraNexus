@@ -1,6 +1,6 @@
 ---
 code_file: src/narranexus/platform/agent_runtime/_agent_runtime_steps/step_3_agent_loop.py
-last_verified: 2026-10-30
+last_verified: 2026-12-02
 stub: false
 ---
 
@@ -953,7 +953,6 @@ Chat history is injected into the system prompt (not as native multi-turn messag
 |-------|-------------|
 | `ctx_data` | Built fresh by ContextRuntime; not a pre-existing ctx field |
 | `ctx.execution_result` | Set by router after this generator yields `PathExecutionResult` |
-| `ctx.evermemos_memories` | Read here (cached in step 1); passed to ContextRuntime |
 
 ## Gotchas / Edge Cases
 
