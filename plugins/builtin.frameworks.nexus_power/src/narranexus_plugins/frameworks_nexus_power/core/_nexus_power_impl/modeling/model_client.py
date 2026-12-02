@@ -434,12 +434,21 @@ def _anthropic_messages(messages: list[ProviderMessage]) -> list[ProviderMessage
     point the model writes on from, so nothing on the wire follows it and
     escaping its trailing ``<`` would only change the byte the model
     continues from (and the stored reply gets the unescaped original).
-    It alone skips that step; full openers in it are still escaped. This
-    does not break per-message byte stability: the exempt fragment is
-    never history in the same form — on the next step it is followed by
-    its continuation (another message, cut-opener step applied again) —
-    and history that must keep its bytes across steps is never the last
-    text.
+    It alone skips that step; full openers in it are still escaped. The
+    cost, only on a request where the exemption actually changes the
+    outcome (the fragment ends in a cut-opener candidate): the history
+    breakpoint planned on that message is written once in vain, because
+    on the next step the fragment is followed by its continuation, gets
+    the step again and has different bytes, so the history is re-read
+    once. In exchange the bytes the model continues from are untouched;
+    history that keeps its bytes across steps is never the last text.
+
+    Not covered yet: the loop's prefill-rejection repair, where the
+    fragment is followed by the loop's own continuation turn. The model
+    client cannot tell that turn from any user message, and a shape test
+    would also exempt real history; the loop has to pass the fact. Until
+    then that fragment gets the step (that request has no tail, so when
+    the step changes it the notice is delivered).
 
     Returns a new list; stored history is untouched. An all-system list is
     the leading block, not a tail.
@@ -447,6 +456,12 @@ def _anthropic_messages(messages: list[ProviderMessage]) -> list[ProviderMessage
     end = conversation_end(messages)
     if not end:
         return list(messages)
+    # An assistant message last in the projection is text the model writes
+    # on from; one carrying tool_calls is never last. The platform history
+    # ends with this turn's user input (context_runtime appends it last),
+    # and the loop records a result for every call of a step before it
+    # builds the next request (``loop.py`` DISPATCH; on cancel the turn
+    # ends instead).
     prefill = end == len(messages) and messages[-1].get("role") == "assistant"
     conversation = [
         _escaped_tags(m, continued=prefill and i == end - 1)
@@ -482,20 +497,25 @@ def _escaped_tags(message: ProviderMessage, *, continued: bool) -> ProviderMessa
     if isinstance(content, str):
         escaped: Any = _escape(content, followed=not continued)
     elif isinstance(content, list):
-        texts = [
-            i for i, block in enumerate(content)
-            if isinstance(block, dict) and block.get("type") == "text"
-            and isinstance(block.get("text"), str)
-        ]
-        final = texts[-1] if continued and texts else -1
+        # The last TEXT block, not the last block (images may follow it).
+        final = max(
+            (i for i, block in enumerate(content) if _is_text(block)), default=-1
+        ) if continued else -1
         escaped = [
             {**block, "text": _escape(block["text"], followed=i != final)}
-            if i in texts else block
+            if _is_text(block) else block
             for i, block in enumerate(content)
         ]
     else:
         return message
     return message if escaped == content else {**message, "content": escaped}
+
+
+def _is_text(block: Any) -> bool:
+    return (
+        isinstance(block, dict) and block.get("type") == "text"
+        and isinstance(block.get("text"), str)
+    )
 
 
 def _tail_text(message: ProviderMessage) -> str:
