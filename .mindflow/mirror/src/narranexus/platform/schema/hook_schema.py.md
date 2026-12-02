@@ -1,6 +1,6 @@
 ---
 code_file: src/narranexus/platform/schema/hook_schema.py
-last_verified: 2026-09-04
+last_verified: 2026-12-02
 stub: false
 ---
 
@@ -97,7 +97,7 @@ Every module in the system has a `after_turn()` callback that fires after the ag
 
 **Three nested dataclasses (`HookExecutionContext`, `HookIOData`, `HookExecutionTrace`) instead of one flat dataclass**: this grouping reflects what different kinds of modules need. A lightweight module might only need `execution_ctx` (who/where/what). A heavy analysis module like `JobModule` additionally needs `trace` (the raw agent loop response to parse tool calls). The nesting means a module can assert `if params.trace is None: return` and skip expensive processing entirely.
 
-**`HookAfterExecutionParams.event` and `narrative` fields**: these were added specifically for EverMemOS-style memory writing that needs the live Narrative and Event objects (not just their IDs). Rather than adding another layer of nesting, they sit directly on the params struct.
+**`HookAfterExecutionParams.event` and `narrative` fields**: these carry the live Narrative and Event objects (not just their IDs) for hooks that need them — `ChatModule.persist_turn` reads `params.event.created_at`; `narrative` currently has no in-repo reader. Rather than adding another layer of nesting, they sit directly on the params struct.
 
 **Convenience properties on `HookAfterExecutionParams`**: `params.event_id`, `params.final_output`, `params.event_log` etc. are pass-through properties that flatten the nesting for the common case. The nesting is there for type clarity but should not force every module to write `params.execution_ctx.event_id`.
 

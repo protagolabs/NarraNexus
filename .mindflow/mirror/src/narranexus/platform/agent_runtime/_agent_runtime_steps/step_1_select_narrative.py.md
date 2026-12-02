@@ -1,6 +1,6 @@
 ---
 code_file: src/narranexus/platform/agent_runtime/_agent_runtime_steps/step_1_select_narrative.py
-last_verified: 2026-09-04
+last_verified: 2026-12-02
 stub: false
 ---
 
@@ -52,15 +52,15 @@ Session.last_query / current_narrative_id 只在人-回复轮被覆盖。两个
 
 ## 为什么存在
 
-每次对话都需要找到对应的"记忆上下文"（Narrative）——是继续上一个话题还是开启新话题？是复用已有 Narrative 还是创建新的？这个决策依赖 LLM 推理（话题连续性检测）和向量检索（语义相似度匹配），两者都是耗时操作，需要支持取消信号中断。选出 Narrative 后还要确保当前用户在该 Narrative 中有独立的 ChatModule instance（多用户场景）。
+每次对话都需要找到对应的"记忆上下文"（Narrative）——是继续上一个话题还是开启新话题？是复用已有 Narrative 还是创建新的？这个决策依赖 LLM 推理（话题连续性检测）和 BM25 关键词检索（低置信度时再由 LLM 判定），两者都是耗时操作，需要支持取消信号中断。选出 Narrative 后还要确保当前用户在该 Narrative 中有独立的 ChatModule instance（多用户场景）。
 
 ## 上下游关系
 
 输入：`ctx.session`（上次查询信息）、`ctx.awareness`（agent 上下文）、`ctx.input_content`（用户输入）、`ctx.forced_narrative_id`（Job trigger 指定的 Narrative）。
 
-输出到 RunContext：`ctx.narrative_list`（选出的 Narrative 列表）、`ctx.query_embedding`（本次查询的向量，Step 3.2 的 ContextRuntime 会复用它）、`ctx.user_chat_instances`（每个 Narrative 对应的用户 ChatModule instance ID）、`ctx.evermemos_memories`（Phase 2 EverMemOS 缓存）。
+输出到 RunContext：`ctx.narrative_list`（选出的 Narrative 列表）、`ctx.no_durable_topic`（judge 判定本轮没有持久话题；Step 4 据此只挂 event、不让本轮改写 Narrative 的 name/summary/keywords）、`ctx.user_chat_instances`（每个 Narrative 对应的用户 ChatModule instance ID）。
 
-关键依赖：`NarrativeService.select()` 封装了话题连续性检测 + 向量检索的完整逻辑。这个调用被 `_run_with_cancellation()` 包装，支持中途取消。
+关键依赖：`NarrativeService.select()` 封装了话题连续性检测 + BM25 关键词检索的完整逻辑。这个调用被 `_run_with_cancellation()` 包装，支持中途取消。
 
 ## 设计决策
 
@@ -73,7 +73,7 @@ Session.last_query / current_narrative_id 只在人-回复轮被覆盖。两个
 ## Gotcha / 边界情况
 
 - 选出的 `narrative_list` 可能包含多个 Narrative（主 Narrative + 相关 Narrative），`ctx.main_narrative` 是第一个（最相关的）。Step 4 会对所有 Narrative 都追加 Event，但只对第一个做完整的 LLM summary 更新。
-- `retrieval_method` 字段记录了本次选择用了哪种方式（`evermemos`/`vector`/`fallback_vector`/`forced`），传给 ProgressMessage 的 details，便于调试 Narrative 选择行为。
+- `retrieval_method` 字段记录了本次选择用了哪种方式（如 `session`/`keyword`/`forced`），传给 ProgressMessage 的 details，便于调试 Narrative 选择行为。
 
 ## 新人易踩的坑
 

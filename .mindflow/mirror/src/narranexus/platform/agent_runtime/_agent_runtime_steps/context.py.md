@@ -1,6 +1,6 @@
 ---
 code_file: src/narranexus/platform/agent_runtime/_agent_runtime_steps/context.py
-last_verified: 2026-09-04
+last_verified: 2026-12-02
 stub: false
 ---
 
@@ -57,7 +57,7 @@ RunContext 新增 turn_profile 输入字段（None=普通路径）。
 
 **`previous_instances` 在 Step 1.5 deep copy**：在模块决策（Step 2）改变 `active_instances` 之前，先保存一份快照用于 trajectory 对比，需要 deepcopy 避免引用共享。
 
-**`evermemos_memories` 和 `trigger_extra_data`** 是 Phase 2 功能和 trigger 层数据的透传字段，从 Step 1 填入，到 Step 3 的 `ContextRuntime.run()` 使用。
+**`trigger_extra_data`** 是 trigger 层数据的透传字段（例如 channel_tag、`retrieval_anchor`），由 `run()` 入口填入，供后续 step 读取。
 
 ## Gotcha / 边界情况
 
@@ -67,7 +67,6 @@ RunContext 新增 turn_profile 输入字段（None=普通路径）。
 ## 新人易踩的坑
 
 - `ctx.execution_result` 在 Step 3 完成后才有值，Step 4 和 Step 5 读它时如果 Step 3 抛出异常，这个字段是 `None`，`step_4_persist_results` 有 `if not execution_result: return` 的保护。
-- `ctx.module_list` 在 Step 2 中追加了 `MemoryModule`（不通过 Instance 机制管理的 agent 级模块），但 `ctx.active_instances` 里没有 MemoryModule 对应的 instance。两个列表的长度和内容不对应。
 
 ## 2026-08-12 — `on_plain_text_delivery`
 

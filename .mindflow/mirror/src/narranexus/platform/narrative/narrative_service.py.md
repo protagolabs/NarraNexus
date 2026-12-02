@@ -1,6 +1,6 @@
 ---
 code_file: src/narranexus/platform/narrative/narrative_service.py
-last_verified: 2026-11-26
+last_verified: 2026-12-02
 stub: false
 ---
 
@@ -352,7 +352,7 @@ anchor, so it's the narrative the user is actually looking at.
 
 ## 为什么存在
 
-AgentRuntime 在编排流水线时不应该知道"向量检索是怎么做的"或"embedding 是什么时候更新的"。`NarrativeService` 就是这层隔离：它把七八个私有实现类（`NarrativeCRUD`、`NarrativeRetrieval`、`NarrativeUpdater`、`InstanceHandler`、`PromptBuilder`、`ContinuityDetector`）统一包装成四类公开操作——select、update、CRUD、instance management。
+AgentRuntime 在编排流水线时不应该知道"检索是怎么做的"或"Narrative 摘要是什么时候更新的"。`NarrativeService` 就是这层隔离：它把七八个私有实现类（`NarrativeCRUD`、`NarrativeRetrieval`、`NarrativeUpdater`、`InstanceHandler`、`PromptBuilder`、`ContinuityDetector`）统一包装成四类公开操作——select、update、CRUD、instance management。
 
 ## 上下游关系
 
@@ -362,7 +362,7 @@ AgentRuntime 在编排流水线时不应该知道"向量检索是怎么做的"�
 
 ## 设计决策
 
-`select()` 的逻辑分两条路：如果 `ContinuityDetector` 判断当前 query 属于 session 里记录的那条 Narrative（连续性为真），就**直接返回那条活跃主 Narrative**（2026-06-04 起：embedding 退役后不再做「补充 Top-K 候选」的向量检索）；如果连续性为假或没有 session，则走 `NarrativeRetrieval.retrieve_top_k()`——**纯 BM25 关键词检索**（name+summary+topic_keywords），低置信度时再由 LLM unified-match 仲裁。整条路径零向量、零 EverMemOS。主 Narrative 强制排在第一位这个设计是有意的，确保 AgentRuntime 的 step_2 在 contextruntime 组装时总能优先渲染主线 events。
+`select()` 的逻辑分两条路：如果 `ContinuityDetector` 判断当前 query 属于 session 里记录的那条 Narrative（连续性为真），就**直接返回那条活跃主 Narrative**（2026-06-04 起：embedding 退役后不再做「补充 Top-K 候选」的向量检索）；如果连续性为假或没有 session，则走 `NarrativeRetrieval.retrieve_top_k()`——**纯 BM25 关键词检索**（name+summary+topic_keywords），低置信度时再由 LLM unified-match 仲裁。整条路径零向量。主 Narrative 强制排在第一位这个设计是有意的：下游一律把 `narrative_list[0]` 当主线（`RunContext.main_narrative`）。
 
 `update_with_event()` 有两个重要 flag：`is_main_narrative` 控制是否做完整的 LLM 动态更新（更新 name、current_summary、topic_keywords），`is_default_narrative` 控制是否只加 event_id 而跳过一切其他更新（default Narrative 是全局共享的兜底分类，不允许被某一次对话"污染"摘要）。
 
@@ -370,7 +370,7 @@ AgentRuntime 在编排流水线时不应该知道"向量检索是怎么做的"�
 
 ## Gotcha / 边界情况
 
-`_updater.set_vector_store(self._retrieval.vector_store)` 曾经是为了让 `_retrieval` 和 `_updater` 共享同一个 `VectorStore`，保证 embedding 更新后检索侧立刻可见。**2026-06-04 起这层耦合已失效**：随统一记忆改造，narrative 路由改为 BM25（name+summary+keywords 词法匹配），`_updater` 不再维护任何 embedding/VectorStore，`check_and_update_embedding` / `force_update_embedding` / `_async_embedding_update` 全部删除。这行 `set_vector_store` 目前是无害的遗留物，待读路径向量代码一并清理时移除——不再有"别删掉"的理由。
+`_retrieval` 和 `_updater` 之间曾经靠 `set_vector_store` 共享同一个 `VectorStore`，保证 embedding 更新后检索侧立刻可见。随 2026-06 统一记忆改造，narrative 路由改为 BM25，`VectorStore` 和 `set_vector_store` 已不在代码中，这条接线随之消失；两者现在都经 `set_event_service()` 注入同一个 `EventService`。
 
 连续性检测失败（LLM 报错）会静默 fallback 到"不连续"，不会抛出异常。这意味着偶发的 LLM 调用超时不会影响主流程，但会导致该轮对话建出一个新 Narrative，引起记忆碎片化。高并发下值得监控 `"Continuity detection failed"` 日志。
 
