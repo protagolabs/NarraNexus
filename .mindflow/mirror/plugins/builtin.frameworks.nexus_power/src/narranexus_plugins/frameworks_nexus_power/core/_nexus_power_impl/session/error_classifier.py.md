@@ -50,14 +50,9 @@ stub: false
   时 httpx 保留服务器自己的 phrase，此时一个 reason phrase 非标准、body 也没有余额措辞的 402（实测 openai 路由）平台判定与 dev
   **不同**：dev 不豁免、BUSINESS、job 改期；现在 `billing_error` 类型判 insufficient_balance、熔断豁免（类别 QUOTA）、job 按无额度暂停——
   **有意**，402 就是账单问题（有测试）。
-- **已知限制（本 PR 扩大了它）**：流已经吐出文字后断开、被重试时，重放从头开始；断掉那次已经发出的 delta 收不回来。NexusPower 的
-  文本 delta 是独白：它们经 event_adapter（带 monologue 标记的 thinking item）进入平台的 `execution_state.record_thinking`，所以
-  **直播流和平台从流里持久化的内容都会重复**——`final_output`、`events.event_log` 的 thinking 段、`meta_data.reasoning`，以及下一轮
-  的 `<my_reasoning>`。在以纯文本为回复的 turn 上重复会进入**已投递**的回复：已核对巡检（patrol）路径——`run_collector` 在
-  `include_monologue=True` 时把每段独白并进 `turn.text`，`message_bus_trigger` 把 `turn.text` 原样贴进团队房间。loop 自己的 ledger
-  （provider messages，下一步发给模型的历史）是干净的。dev 上中途卡死超时的流本来就会这样被重试（实测 origin/dev 3201e20fc：
-  3 次请求、`Hello ` 收到三遍）；本 PR 让中途断连也走这条路径。后续计划：经现有的续写机制恢复断流——把已发出的文字作为被切的
-  片段提交、请模型接着写，不再从头重放。
+- **流中途断开**：中途断连（`MidStreamFallbackError`）和中途卡住的读超时一样可重试。吐过文本之后断开的，重试不从头重放，
+  而是把已发出的文本作为片段续写（见 [[loop]] 断流续写一节）：模型照指令接着写时，文本不再重复；模型从头重写或复读时仍会重复，
+  CoT 和半截工具调用参数也仍会重复。没有可见文本的照旧重放。
 
 都还是数据表，没有按 provider 分支、没有模型名。新分类全部落在既有词汇里，平台侧消费方（legacy error_type、熔断、job 暂停、
 self-serviceable）拿到的值都在 `CLI_ERROR_TYPES` 之内。

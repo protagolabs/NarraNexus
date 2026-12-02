@@ -317,6 +317,44 @@ def test_discarding_a_continuation_step_keeps_the_fragment():
     assert [m["content"] for m in ledger.provider_messages()] == ["the first half and the rest"]
 
 
+def test_discard_step_hands_back_the_broken_steps_text_and_cot():
+    """What the loop needs to resume a broken stream; the step itself is
+    gone exactly as before (no message, no open call)."""
+    ledger = TurnLedger("t1")
+    ledger.record_model_event(ModelEvent(kind="thinking_delta", payload={"text": "plan "}))
+    ledger.record_model_event(_text("Hello "))
+    ledger.record_model_event(_text("wor"))
+    ledger.record_model_event(_tool_use("c1", "bash"))
+
+    assert ledger.discard_step() == ("Hello wor", "plan ")
+    assert ledger.provider_messages() == []
+    assert not ledger.open_tool_calls()
+    assert ledger.discard_step() == ("", "")
+
+
+def test_a_kept_fragment_and_its_continuation_fold_into_one_message():
+    """The fragment commits as a text-only message with its CoT and none
+    of the broken attempt's calls; the resumed step folds into it."""
+    ledger = TurnLedger("t1")
+    ledger.record_model_event(ModelEvent(kind="thinking_delta", payload={"text": "plan A"}))
+    ledger.record_model_event(_text("Hello wor"))
+    ledger.record_model_event(_tool_use("c1", "bash"))
+    ledger.keep_fragment(*ledger.discard_step())
+    assert ledger.provider_messages() == [
+        {"role": "assistant", "content": "Hello wor", "reasoning_content": "plan A"}
+    ]
+
+    ledger.record_model_event(ModelEvent(kind="thinking_delta", payload={"text": "plan B"}))
+    ledger.record_model_event(_text("ld."))
+    ledger.record_model_event(_tool_use("c2", "bash"))
+    ledger.record_model_event(_done())
+    (message,) = ledger.provider_messages()
+    assert message["content"] == "Hello world."
+    assert message["reasoning_content"] == "plan A\n\nplan B"
+    assert [c["id"] for c in message["tool_calls"]] == ["c2"]
+    assert [c.id for c in ledger.open_tool_calls()] == ["c2"]
+
+
 def test_a_message_with_tool_calls_is_never_extended():
     """Its results belong right after it; a later step never folds into it
     (even with the results still outstanding)."""

@@ -4,6 +4,11 @@ last_verified: 2026-12-02
 stub: false
 ---
 
+## 2026-12-02 — `continuations` 也计断流续写
+
+`turn_done.continuations` 现在是本 turn loop 发出的续写请求数：输出上限切断的续写，加上流吐过文本后断掉、重试时的续写（[[loop]]）。
+仍是纯诊断。
+
 ## 2026-12-02 — payload 声明补齐：`continuations`、`images`、`fatal`、`tool_use_start`、`steer_consumed`
 
 - `turn_done` 多一个必填的 `continuations`：本 turn loop 要求模型续写被切文本的次数，纯诊断，永不作上限（铁律 #14，见 [[loop]] /

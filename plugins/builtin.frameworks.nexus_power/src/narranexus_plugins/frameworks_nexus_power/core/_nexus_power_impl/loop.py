@@ -167,10 +167,9 @@ class NexusPowerLoop:
                     except Exception as exc:  # noqa: BLE001 - classified below
                         error = a.errors.classify(exc)
                     if error is None:
-                        # Delivery is sampled when the step COMMITS, never
-                        # when a delta arrives: text from an attempt that
-                        # later broke is thrown away by ``discard_step()``
-                        # below and was never delivered. The expression
+                        # Delivery is sampled when text COMMITS, never when
+                        # a delta arrives: a broken attempt's text commits
+                        # only when a retry resumes it (below). The expression
                         # contract is read at the same moment because
                         # ``expand()`` can grant delivery tools mid-turn
                         # (DISPATCH runs after this point); only on a step
@@ -185,8 +184,9 @@ class NexusPowerLoop:
                     # below either retries or fails, and both need the
                     # ledger back at the state the attempt started from —
                     # otherwise the replay duplicates the text and trips
-                    # the duplicate-call_id guard.
-                    ledger.discard_step()
+                    # the duplicate-call_id guard. A retry below may keep
+                    # the text after all.
+                    text, thinking = ledger.discard_step()
                     if error.error_type is ErrorType.CONTEXT_OVERFLOW:
                         compacted = False
                         async for ev in self._compact("reactive"):
@@ -239,6 +239,15 @@ class NexusPowerLoop:
                         continue
                     attempt += 1
                     if error.retryable and await a.retry.should_retry(error, attempt):
+                        if text.strip():
+                            # That text has reached the consumer and cannot
+                            # be recalled: a replay would show it twice. Keep
+                            # it and ask for the rest, as for a cap cut.
+                            ledger.keep_fragment(text, thinking)
+                            self._turn_text_streamed |= not a.expression.names()
+                            self._continuing = True
+                            self._continuations += 1
+                            request = self._build_request()
                         continue
                     async for ev in self._fail(error):
                         yield ev
@@ -257,7 +266,8 @@ class NexusPowerLoop:
                     return
 
                 # ---- OUTPUT CUT (modeling/output_cut.py) ---------------------
-                # A replay defers a steering message by one model call; a
+                # A replay, or the resume of a broken stream (retried above),
+                # defers a steering message by one model call; a cap-cut
                 # continuation goes through DRAIN_STEERING like any step.
                 produced = bool(step_calls) or step_meta.get("had_text") == "1"
                 if not produced:
