@@ -2,8 +2,9 @@
 @file_name: _result_reaction.py
 @date: 2026-12-01
 @description: The result reaction — one emoji the agent's Matrix account
-puts on the inbound message once a text turn has ended (✅ completed,
-❌ failed), matching what other agent runtimes on NarraMessenger show.
+puts on the inbound message once a text turn has ended (✅ the person
+got a usable answer, ❌ they did not), matching what other agent runtimes
+on NarraMessenger show.
 
 A fixed channel flow, not an agent tool: ``MatrixTrigger`` records how the
 turn ended in a :class:`TurnReport` and hands it to
@@ -26,12 +27,6 @@ from nio import AsyncClient, RoomSendResponse
 from narranexus.platform.schema.parsed_message import ParsedMessage
 
 from ._narramessenger_credential_manager import NarramessengerCredential
-
-# One shot per turn and lost for good if dropped, so it gets more room than
-# a typing refresh — but it is bounded: nio retries a 429 without limit
-# inside one request.
-REACTION_REQUEST_TIMEOUT_SECONDS = 10.0
-
 
 class TurnOutcome(Enum):
     """How a text turn ended; the value is the reaction key."""
@@ -94,14 +89,20 @@ class ResultReactions:
         credential: NarramessengerCredential,
         message: ParsedMessage,
         outcome: TurnOutcome,
+        *,
+        timeout: float,
     ) -> None:
         """Schedule the reaction for ``message`` and return at once.
+
+        ``timeout`` bounds the request (the trigger's
+        ``REACTION_REQUEST_TIMEOUT_SECONDS``, read per turn like the typing
+        knobs).
 
         Called from the turn's ``finally``: raising here would replace the
         turn's result (or its exception), so nothing gets out.
         """
         try:
-            self._schedule(credential, message, outcome)
+            self._schedule(credential, message, outcome, timeout)
         except Exception as e:  # noqa: BLE001 — cosmetic, never abort
             logger.debug(
                 f"[matrix:{credential.agent_id}] result reaction not "
@@ -113,6 +114,7 @@ class ResultReactions:
         credential: NarramessengerCredential,
         message: ParsedMessage,
         outcome: TurnOutcome,
+        timeout: float,
     ) -> None:
         event_id, room_id = message.message_id, message.chat_id
         if not event_id or not room_id:
@@ -134,7 +136,7 @@ class ResultReactions:
                 f"result reaction {key} (room={room_id}, event={event_id})",
                 _request,
                 ok=RoomSendResponse,
-                timeout=REACTION_REQUEST_TIMEOUT_SECONDS,
+                timeout=timeout,
             ),
             name=f"matrix-reaction:{credential.agent_id}:{event_id}",
         )

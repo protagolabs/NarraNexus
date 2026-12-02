@@ -7,9 +7,13 @@ last_verified: 2026-12-01
 ## 2026-12-01 — `ChannelTurnOutput.failed`：把「这轮失败了」带出 `_run_agent_turn`
 
 `_run_agent_turn` 的两个出错 return（`run_and_collect` 抛异常、`result.is_error`）现在返回
-`ChannelTurnOutput(err_text, failed=True)`。原因：出错时 `text` 是给用户看的错误文案，自己发送返回文本的渠道
-（NarraMessenger 原子路径）没法从文本区分「回复」与「错误」，而它要按结果给入站消息贴 ✅ / ❌（见 [[matrix_trigger.py]]
-2026-12-01、[[_result_reaction.py]]）。默认 False，其余渠道只读 `.text` / `.refused`，行为不变；Telegram 覆写的
+`ChannelTurnOutput(err_text, failed=True)`。`failed` 的含义是**「这轮没有可用输出」**，不是「见过错误帧」：这两个出口都把
+错误文案当 `text` 交回——`result.is_error` 出口对**任何**严重度（含 `recoverable` / `recovered_after_reply`）都用 `err_text`
+顶掉 agent 的回复（既有行为，本 PR 不改），所以两处都是 True，站点上有注释写明这一点。它描述的是 `text`：靠自己工具投递的渠道，
+agent 在出错前可能已经把回复发给了人（`already_replied`），读这个字段的渠道不能把它理解成「人什么都没看到」。
+原因：自己发送返回文本的渠道（NarraMessenger 原子路径）没法从文本区分「回复」与「错误」，而它要按结果给入站消息贴 ✅ / ❌
+（见 [[matrix_trigger.py]] 2026-12-01、[[_result_reaction.py]]）；Matrix 流式路径不经过这里，按 `RunErrorTracker.is_fatal`
+判，所以「非致命错误 + 有回复」这一格两条路径不同（流式 ✅、原子 ❌），各自与用户所见一致。默认 False，其余渠道只读 `.text` / `.refused`，行为不变；Telegram 覆写的
 `processing_indicator` 未动。
 `processing_indicator` 上方的注释补了一段：表示「轮次怎么结束」的 reaction 不归这个钩子管——钩子只看得到退出方式，看不到结果；
 NarraMessenger 在自己的运行分发里发。Slack 的 `reactions.add` 那行说的是「处理中」指示，仍是 TBD。

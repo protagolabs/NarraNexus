@@ -100,6 +100,7 @@ from nio import (
     UnknownEvent,
 )
 
+from narranexus.platform.agent_runtime.run_collector import RunErrorTracker
 from narranexus.platform.channel.channel_audit_events import (
     EVENT_ATTACHMENT_FETCH_FAILED,
     EVENT_ATTACHMENT_PERSISTED,
@@ -121,7 +122,7 @@ from narranexus.platform.schema.parsed_message import (
     MessageContentType,
     ParsedMessage,
 )
-from narranexus.platform.schema.runtime_message import MessageType
+from narranexus.platform.schema.runtime_message import ErrorMessage, MessageType
 from narranexus.platform.schema.turn_profile import TurnProfile
 
 from ._matrix_send import (
@@ -335,6 +336,11 @@ class _StreamReplyState:
     - ``error_seen`` — set True by ``_handle_stream_event`` on any
       ``MessageType.ERROR`` OR by the outer stream try/except catching a
       Python exception. Signals finalize to surface ``STREAM_ERROR_MARKER``.
+    - ``errors`` — the same error frames fed to ``run_collector``'s
+      ``RunErrorTracker`` (a raised stream counts as a fatal frame), so
+      "did this turn produce usable output" is the collector's verdict and
+      never disagrees with it. ``error_seen`` stays separate: a non-fatal
+      error with no reply still shows the error marker.
     - ``last_error_message`` — short excerpt for the log line only;
       never rendered in the room (which just gets the generic marker).
     - ``platform_reply_text`` — a reply the PLATFORM wrote and ALREADY
@@ -347,6 +353,7 @@ class _StreamReplyState:
     """
     narra_reply_text: str = ""
     error_seen: bool = False
+    errors: RunErrorTracker = field(default_factory=RunErrorTracker)
     last_error_message: str = ""
     platform_reply_text: str = ""
     # F28 voice turn only: the live-delivery bridge. None on text turns —
@@ -621,6 +628,12 @@ class MatrixTrigger(VoiceControlMixin, ChannelTriggerBase):
     TYPING_TIMEOUT_MS = 30000
     TYPING_REFRESH_SECONDS = 20.0
     TYPING_REQUEST_TIMEOUT_SECONDS = 2.0
+
+    # ── Result reaction (m.reaction) ─────────────────────────────────────
+    # One shot per turn and lost for good if dropped, so it gets more room
+    # than a typing refresh — but it is bounded: nio retries a 429 without
+    # limit inside one request.
+    REACTION_REQUEST_TIMEOUT_SECONDS = 10.0
 
     # stop() waits this long for the cancelled typing pumps and result
     # reactions to unwind before it closes the clients.
@@ -2542,7 +2555,12 @@ class MatrixTrigger(VoiceControlMixin, ChannelTriggerBase):
             raise
         finally:
             if report.outcome is not None:
-                self._result_reactions.react(credential, message, report.outcome)
+                self._result_reactions.react(
+                    credential,
+                    message,
+                    report.outcome,
+                    timeout=self.REACTION_REQUEST_TIMEOUT_SECONDS,
+                )
 
     def _reconcile_room_shape(
         self, message: ParsedMessage, target: _ClassifyTarget
@@ -2758,9 +2776,11 @@ class MatrixTrigger(VoiceControlMixin, ChannelTriggerBase):
                - narra_reply captured → fresh ``room_send`` the reply text.
                - No reply + error_seen → fresh ``room_send`` STREAM_ERROR_MARKER.
                - No reply + no error → NO-OP (room stays untouched).
-          4. ``report`` (text turns only) receives the outcome: failed when
-             an error was seen or the reply was not delivered. Nothing for
-             a refusal; voice turns pass no report.
+          4. ``report`` (text turns only) receives the outcome: failed on a
+             fatal error (``run_collector``'s verdict; a raised stream is
+             fatal), an undelivered reply, or an error marker standing in
+             for the reply. A non-fatal error after a delivered reply is a
+             success. Nothing for a refusal; voice turns pass no report.
         """
         # Lazy import — see top-of-file comment about circular dependency.
         from narranexus.platform.agent_runtime.client import (
@@ -2873,6 +2893,11 @@ class MatrixTrigger(VoiceControlMixin, ChannelTriggerBase):
             # to a normal no-reply turn).
             state.error_seen = True
             state.last_error_message = f"{type(e).__name__}: {e}"[:200]
+            state.errors.observe(ErrorMessage(
+                error_type=type(e).__name__,
+                error_message=state.last_error_message,
+                severity="fatal",
+            ))
             logger.warning(
                 f"[matrix:{credential.agent_id}] run_stream raised: "
                 f"{type(e).__name__}: {e}"
@@ -2937,11 +2962,13 @@ class MatrixTrigger(VoiceControlMixin, ChannelTriggerBase):
 
         final_text = (state.narra_reply_text or "").strip()
         platform_text = (state.platform_reply_text or "").strip()
-        delivered = True
+        # Whether the person ended up with a usable answer, judged from what
+        # reached the room; a fatal error is a failure even if a reply did.
+        received = True
         if final_text:
             # No placeholder to edit — fresh-send via the retry-aware
             # reply sender (same one the atomic path uses).
-            delivered = await self._send_matrix_reply(
+            received = await self._send_matrix_reply(
                 credential,
                 message.chat_id,
                 final_text,
@@ -2962,9 +2989,14 @@ class MatrixTrigger(VoiceControlMixin, ChannelTriggerBase):
             await self._finalize_stream_silent(
                 credential, message.chat_id, state
             )
+            # Silence by choice is an answer; silence after any error shows
+            # the error marker, whatever the severity.
+            received = not state.error_seen
             text = ""
         if report is not None:
-            report.outcome = TurnOutcome.of(failed=state.error_seen or not delivered)
+            report.outcome = TurnOutcome.of(
+                failed=state.errors.is_fatal or not received
+            )
         return text
 
     async def _handle_stream_event(
@@ -2991,6 +3023,7 @@ class MatrixTrigger(VoiceControlMixin, ChannelTriggerBase):
         # "crashed silent" from "chose silent" — the UX branches on this.
         if mt == MessageType.ERROR:
             state.error_seen = True
+            state.errors.observe(event)
             err_msg = (
                 getattr(event, "error_message", "")
                 or getattr(event, "message", "")

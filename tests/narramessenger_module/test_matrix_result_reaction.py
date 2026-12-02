@@ -8,10 +8,15 @@ with one emoji showing how the turn ended.
 Contract locked here:
 - Exactly one ``m.reaction`` per turn, sent after the turn, annotating the
   inbound event (``ParsedMessage.message_id``):
-  ✅ when the turn completed (reply delivered, deliberate silence, or a
-  platform-written reply); ❌ when it failed (runtime ERROR seen, the run
-  raised, an exception escaped the run path, or the reply was not
-  delivered). Same mapping on the streaming and the atomic path.
+  ✅ when the turn produced usable output the person received (reply
+  delivered, deliberate silence, or a platform-written reply) — including
+  after a NON-fatal runtime error; ❌ when it did not (a fatal runtime
+  error, the run raised, an exception escaped the run path, the reply was
+  not delivered, or an error left nothing but the error marker).
+  Fatal-vs-not is ``run_collector``'s verdict, not the channel's.
+  One cell differs by path, on purpose: a non-fatal error after a reply is
+  ✅ on streaming (the reply is delivered) and ❌ on atomic (the base
+  replaces the reply with its error copy, which is what gets sent).
 - No reaction for a circuit-breaker refusal, a cancelled turn, any
   voice-call turn (strict, duplicate claim, or degraded by the streaming
   kill switch), or a message that never reaches the full-agent path
@@ -237,9 +242,14 @@ def _platform_reply(text: str = "platform said this"):
     )
 
 
-def _error_event():
+FATAL = "fatal"
+NON_FATAL = ["recoverable", "recovered", "recovered_after_reply"]
+
+
+def _error_event(severity: str = FATAL):
     return SimpleNamespace(
-        message_type=MessageType.ERROR, error_type="Boom", error_message="boom"
+        message_type=MessageType.ERROR, error_type="Boom", error_message="boom",
+        severity=severity,
     )
 
 
@@ -253,15 +263,19 @@ class _Runtime:
 
     ``scenario`` picks the turn: "reply", "silent", "platform", "error",
     "reply_then_error", "raise" or "hang" (never ends; for cancellation).
+    ``severity`` is the severity of the error the error scenarios report.
+    Streaming only: "reply_fatal_then_recoverable" (a fatal followed by a
+    less informed recoverable frame) and "reply_then_raise".
     """
 
     def __init__(self) -> None:
         self.scenario = "reply"
+        self.severity = FATAL
         self.calls = 0
 
     def run_stream(self, **_kw):
         self.calls += 1
-        scenario = self.scenario
+        scenario, severity = self.scenario, self.severity
 
         async def _gen():
             if scenario == "reply":
@@ -269,12 +283,19 @@ class _Runtime:
             elif scenario == "platform":
                 yield _platform_reply()
             elif scenario == "error":
-                yield _error_event()
+                yield _error_event(severity)
             elif scenario == "reply_then_error":
                 yield _reply()
-                yield _error_event()
+                yield _error_event(severity)
+            elif scenario == "reply_fatal_then_recoverable":
+                yield _reply()
+                yield _error_event(FATAL)
+                yield _error_event("recoverable")
             elif scenario == "raise":
                 raise RuntimeError("transport crashed mid-stream")
+            elif scenario == "reply_then_raise":
+                yield _reply()
+                raise RuntimeError("transport crashed after the reply")
             elif scenario == "hang":
                 await asyncio.Event().wait()
 
@@ -287,7 +308,7 @@ class _Runtime:
             raise RuntimeError("runtime crashed")
         if scenario == "hang":
             await asyncio.Event().wait()
-        error = RunError(error_type="Boom", error_message="boom", severity="fatal")
+        error = RunError(error_type="Boom", error_message="boom", severity=self.severity)
         return {
             "reply": RunCollection(raw_items=[_tool_item({"text": ANSWER})]),
             "silent": RunCollection(),
@@ -410,13 +431,82 @@ async def test_platform_written_reply_reacts_ok(h, path):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("path", PATHS)
 @pytest.mark.parametrize("scenario", ["error", "reply_then_error", "raise"])
-async def test_runtime_failure_reacts_failed(h, path, scenario):
-    """A runtime ERROR (with or without a reply before it) or a runtime
+async def test_fatal_runtime_failure_reacts_failed(h, path, scenario):
+    """A FATAL runtime error — even after a reply went out — or a runtime
     that raised is a failed turn, on both paths."""
     h.path(path)
     h.runtime.scenario = scenario
     await h.run()
     await h.settled()
+    assert h.client.keys() == [FAILED]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("severity", NON_FATAL)
+async def test_non_fatal_error_after_a_delivered_reply_reacts_ok_on_streaming(h, severity):
+    """The agent answered and the person got the answer: a non-fatal frame
+    (absorbed hiccup, or a verdict that a reply already went out) is not a
+    failure."""
+    h.runtime.scenario, h.runtime.severity = "reply_then_error", severity
+    out = await h.run()
+    await h.settled()
+    assert out == ANSWER
+    assert h.client.replies() == [ANSWER]
+    assert h.raw_sends == []  # no error marker
+    assert h.client.keys() == [OK]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("severity", NON_FATAL)
+async def test_non_fatal_error_after_a_reply_reacts_failed_on_atomic(h, severity):
+    """The base replaces the reply with its error copy on ANY error, and the
+    atomic path sends that copy: the person sees an error, so ❌ matches."""
+    h.path("atomic")
+    h.runtime.scenario, h.runtime.severity = "reply_then_error", severity
+    out = await h.run()
+    await h.settled()
+    assert out != ANSWER
+    assert h.client.replies() == [out]
+    assert h.client.keys() == [FAILED]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", PATHS)
+@pytest.mark.parametrize("severity", NON_FATAL)
+async def test_non_fatal_error_with_no_reply_reacts_failed(h, path, severity):
+    """Nothing was said and the person is shown an error (the streaming error
+    marker, the atomic error copy): ❌, whatever the severity."""
+    h.path(path)
+    h.runtime.scenario, h.runtime.severity = "error", severity
+    await h.run()
+    await h.settled()
+    if path == "streaming":
+        assert [c.get("body") for c in h.raw_sends] == [h.t.STREAM_ERROR_MARKER]
+    else:
+        assert len(h.client.replies()) == 1
+    assert h.client.keys() == [FAILED]
+
+
+@pytest.mark.asyncio
+async def test_stream_raising_after_the_reply_is_fatal(h):
+    """The reply went out, then the transport crashed: no verdict says the
+    turn finished, so it counts as fatal."""
+    h.runtime.scenario = "reply_then_raise"
+    out = await h.run()
+    await h.settled()
+    assert out == ANSWER
+    assert h.client.replies() == [ANSWER]
+    assert h.client.keys() == [FAILED]
+
+
+@pytest.mark.asyncio
+async def test_fatal_stays_failed_when_a_recoverable_frame_follows(h):
+    """Fatality is sticky: a later, less informed recoverable frame does not
+    turn a fatal turn into a success."""
+    h.runtime.scenario = "reply_fatal_then_recoverable"
+    await h.run()
+    await h.settled()
+    assert h.client.replies() == [ANSWER]
     assert h.client.keys() == [FAILED]
 
 
@@ -613,9 +703,7 @@ async def test_failed_reaction_is_swallowed(h, fail):
 
 @pytest.mark.asyncio
 async def test_reaction_request_is_bounded(h):
-    from narranexus_plugins.narramessenger_module import _result_reaction
-
-    h.monkeypatch.setattr(_result_reaction, "REACTION_REQUEST_TIMEOUT_SECONDS", 0.05)
+    h.t.REACTION_REQUEST_TIMEOUT_SECONDS = 0.05  # on the instance, after construction
     h.client.reaction_gate = asyncio.Event()  # never answers
     assert await h.run() == ANSWER
     await h.settled()  # gave up after the bound instead of hanging

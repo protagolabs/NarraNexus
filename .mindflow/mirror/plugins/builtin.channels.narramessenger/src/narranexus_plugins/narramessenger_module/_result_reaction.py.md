@@ -17,12 +17,12 @@ NarraMessenger 上其他 agent 平台（Hermes、OpenClaw）会在用户的消�
 
 本文件只放这个单元自己的东西，[[matrix_trigger.py]] 只负责接线（它已经 4000 多行）：
 - `TurnOutcome`：`SUCCEEDED` / `FAILED`，枚举值就是 reaction 的 key（✅ / ❌）——emoji 只在这里写一次。`of(failed=...)`
-  是两条运行路径共用的映射。
+  是两条运行路径共用的映射；`failed` 指「这个人没拿到可用的回答」（致命错误、回复没送达、错误标记 / 错误文案代替了回复），
+  不是「见过错误帧」，判据在 [[matrix_trigger.py]]。
 - `TurnReport`：一个只有 `outcome: Optional[TurnOutcome]` 的小载体，从「知道结果的运行路径」带到「负责发 reaction 的分发点」。
   `None` = 不发（熔断拒绝、被取消、没走到终点）。
 - `reaction_content` / `reaction_txn_id`：线上格式与事务 id。
 - `ResultReactions`：后台发送 + 在途任务的生命周期。
-- `REACTION_REQUEST_TIMEOUT_SECONDS = 10`：单次请求上限。
 
 ## 设计决策
 
@@ -31,7 +31,9 @@ NarraMessenger 上其他 agent 平台（Hermes、OpenClaw）会在用户的消�
   同一条消息的 ✅ 与 ❌ txn id 不同——但每轮只发一个，不会两个都出现。
 - **不占 worker**：`react()` 是同步的，只 `asyncio.create_task` 然后返回；worker 立刻去写 inbox。`react()` 自己不抛异常：它在一轮的 `finally` 里被调用，抛出来会顶掉这一轮的返回值或原异常，所以调度失败（例如 event id 无法编码）只记一条 debug。任务登记在 `_tasks`，
   `add_done_callback` 负责摘除和兜底打点（发送函数本身吞掉了除取消以外的一切，回调里的 warning 只防意外崩溃悄无声息）。
-- **有上限**：nio 对 429 无上限退避。10 秒比 typing 的 2 秒宽，因为 reaction 只发一次、丢了就没了；typing 会续期。
+- **有上限**：nio 对 429 无上限退避。上限由调用方每次传入（`react(..., timeout=)`），旋钮是
+  `MatrixTrigger.REACTION_REQUEST_TIMEOUT_SECONDS = 10`，和 typing 的旋钮放在一起；10 秒比 typing 的 2 秒宽，因为 reaction
+  只发一次、丢了就没了，typing 会续期。
 - **发送委托给 trigger 的 `_send_cosmetic`**（注入的 `CosmeticSender`），不在这里重写一遍「live client + 超时 + 吞异常 +
   判响应类型」：typing 与 reaction 走的是同一段逻辑，见 [[matrix_trigger.py]] 2026-12-01 条目。因此 reaction 只发到
   **发送那一刻**的 live client（重连后新 client 接手），没有 live client 就跳过，绝不为它新建 client；nio 的
