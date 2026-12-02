@@ -751,7 +751,7 @@ async def test_crashed_pump_is_replaced_and_its_callback_spares_the_new_one(
     seen: dict = {}
     warnings: list[str] = []
     sink = logger.add(lambda m: warnings.append(str(m)), level="WARNING")
-    real_send = t._send_typing_bounded
+    real_send = t._send_typing
     crashed = False
 
     def _enter_between_crash_and_callback() -> None:
@@ -771,7 +771,7 @@ async def test_crashed_pump_is_replaced_and_its_callback_spares_the_new_one(
             raise RuntimeError("pump bug")
         await real_send(credential, room_id, typing)
 
-    monkeypatch.setattr(t, "_send_typing_bounded", _send)
+    monkeypatch.setattr(t, "_send_typing", _send)
     try:
         async with t.processing_indicator(_cred(), _msg()):
             await _until(lambda: "new" in seen)

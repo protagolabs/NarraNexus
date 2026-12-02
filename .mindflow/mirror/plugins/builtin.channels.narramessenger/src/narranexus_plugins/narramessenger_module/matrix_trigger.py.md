@@ -1,8 +1,81 @@
 ---
 code_file: plugins/builtin.channels.narramessenger/src/narranexus_plugins/narramessenger_module/matrix_trigger.py
 stub: false
-last_verified: 2026-11-25
+last_verified: 2026-12-01
 ---
+
+## 2026-12-01 — 文字轮结束后给入站消息贴结果 reaction（✅ / ❌）
+
+与 Hermes / OpenClaw 对齐：agent 处理完一条 dm / group_mention 文字消息后，用自己的 Matrix 账号对**那条入站消息**发一个
+`m.reaction`。固定流程，不是 agent 工具。单元本身（emoji、载体、txn id、后台任务）在 [[_result_reaction.py]]，本文件只接线。
+
+**结果 → reaction**（每轮恰好一个请求，轮次结束时发；开头不发，从不撤回）：
+判据是「这个人最终有没有拿到可用的回答」，不是「见没见过 ERROR 帧」。致命与否用 `run_collector` 的口径
+（`RunErrorTracker` / `is_fatal`：`recoverable`、`recovered`、`recovered_after_reply` 三种不算致命，空 severity 按致命算，
+致命是粘性的——后面再来一个信息更少的 `recoverable` 帧也翻不回来），渠道里不另抄一份严重度表。
+- ✅：回复已送达、agent 主动沉默、或平台代写的回复（step_3 的 1:1 兜底）——包括期间出现过**非致命**错误的轮次
+  （例如 agent 已经回复后的 `recovered_after_reply`）。
+- ❌：致命错误（即使之前已有回复送达）、运行抛异常（流式里 `run_stream` 抛出按致命帧喂给 tracker）、异常逃出运行路径、
+  回复没送达（`_send_matrix_reply` 返回 False，与严重度无关）、或者没有回复且出过错——不论严重度，这时房间里看到的是
+  错误标记 / 错误文案，reaction 跟用户看到的一致。
+- **两条路径唯一有意不同的一格：非致命错误 + agent 有回复。** 流式 ✅（回复照常送达）；原子 ❌——基类
+  `_run_agent_turn` 在 `result.is_error`（任何严重度）时用错误文案顶掉了 agent 的回复，原子路径发出去的就是那段错误文案，
+  用户看到的是错误。两边都与用户所见一致；要让它们一致只能改原子路径（或基类）的既有回复行为，不在本 PR 范围。
+- 不发：熔断拒绝（闸门已经按群窗口节流发过拒绝文案，每条被拒消息一个 reaction 会绕过节流）、被取消（停机 / 任务取消 / 30 分钟
+  `PROCESS_MESSAGE_TIMEOUT_SECONDS` 的 wait_for 取消）、一切语音通话轮（严格 / 降级、重复认领被丢弃的、以及
+  `STREAMING_ENABLED=False` 时被剥成文字走原子路径的——与 typing 钩子一致，那仍是通话里来的消息）、以及根本到不了完整
+  agent 路径的消息（group_silent、authorize 拒绝、echo、ingress breaker、没有 live client）。
+
+**结果怎么从运行路径走到发送点**：
+- 不放在 `processing_indicator` 钩子里：钩子只看得到「怎么退出」（正常 / 异常 / 取消），看不到「结果」（致命错误、回复没送达、
+  被拒绝）。改为本类自己的分发：`_build_and_run_agent` 先分走语音轮（kill switch 降级分支直接调原子路径、不经过 reaction），
+  文字轮交给新的 `_run_text_turn`。
+- `_run_text_turn` 建一个 `TurnReport`，按 `STREAMING_ENABLED` 选路径并以 `report=` 传入；路径抛出的 `Exception` 记为
+  FAILED 后原样上抛；`finally` 里 `report.outcome` 非 None 才 `self._result_reactions.react(...)`（同步调度、不 await）。
+  `CancelledError` 不是 `Exception`，且两条路径的记录都是 return 之前的最后一句、后面没有 await，所以取消一定落在记录之前 → 不发。
+- **每条路径只在一处记录**：原子路径——拒绝直接 return（不记录），否则发回复（非空时）拿到 `delivered`，最后
+  `TurnOutcome.of(failed=output.failed or not delivered)`。流式路径——收尾的三个分支（有 narra_reply / 平台代写 / 沉默或报错标记）
+  改成 if/elif/else 只赋值 `text` 与 `received`（回复分支 = 是否送达；平台代写 = 是；沉默分支 = `not error_seen`，因为出过错
+  就会发错误标记），最后统一 `TurnOutcome.of(failed=state.errors.is_fatal or not received)` 再 return。
+  `_StreamReplyState.errors` 是一个 `RunErrorTracker`：`_handle_stream_event` 把每个 ERROR 帧喂给它，`run_stream` 抛异常的
+  分支喂一个 `severity="fatal"` 的 `ErrorMessage`。`error_seen` **保持原义不动**——`_finalize_stream_silent` 仍按它决定发不发
+  `STREAM_ERROR_MARKER`（非致命错误且没有回复仍然要发标记）。
+  语音轮不传 report（`_run_voice_serialized` 与降级分支都不传），这两处的 `report is not None` 判断就是「只有文字轮」。
+- 原子路径要知道「这轮失败了」：基类 `ChannelTurnOutput` 新增 `failed`，`_run_agent_turn` 的两个出错 return（运行抛异常、
+  `result.is_error`）置 True（见 [[channel_trigger_base.py]]）。不从返回文本反推（出错时文本是错误文案，和回复无法区分）。
+  `failed` 的含义是「这轮没有可用输出」：这两个出口都把错误文案当 `text` 交回（`is_error` 出口对任何严重度都顶掉回复），
+  所以任何严重度都是 True——对原子路径来说正是用户看到的东西。
+
+**发送：typing 与 reaction 共用 `_send_cosmetic`**：原来的 `_send_typing_bounded`（超时）+ `_send_typing`（live client、吞异常、
+判 `RoomTypingResponse`）合并成通用的 `_send_cosmetic(credential, what, request, *, ok, timeout)`，放在 `_with_live_client`
+旁边；`_send_typing(credential, room_id, typing)` 现在只是一行调用（上限仍是 `TYPING_REQUEST_TIMEOUT_SECONDS`，
+debug 日志字段相同、措辞顺序微调，行为不变）。reaction 用同一函数，`ok=RoomSendResponse`、上限 `MatrixTrigger.REACTION_REQUEST_TIMEOUT_SECONDS = 10`（与 typing 的旋钮
+同在类属性里，`_run_text_turn` 每轮读一次传给 `react(..., timeout=)`，所以实例上改它立即生效）：经 `_with_live_client`
+（不给 fallback，取不到 client 跳过，绝不新建 client；请求期间被退役的 client 请求结束后补关），nio 失败时返回的
+`RoomSendError`、抛出的异常、超时都只打 debug，不写审计、不碰 `disable_credential`。上文 2026-11-25 条目里的
+`_send_typing_bounded` 即指合并前的那个函数。
+
+**停机**：`stop()` 在取消 typing 泵的同一段（没有 await）里 `self._result_reactions.cancel_all()`，然后摘空 `_clients`，再把泵
+和 reaction 任务一起有上限地等（`COSMETIC_DRAIN_SECONDS`：被取消的任务只需要收尾，和单次请求的上限分开），最后关 client。
+
+**已知边界**：
+- reaction 在回复之后由后台任务发出，通常紧跟回复一次 HTTP 往返；homeserver 慢或 429 时最多等 10 秒后放弃（只打 debug）。
+- 原子路径下平台代写的回复会被本类再发一次（原有行为，不在本次范围），reaction 按送达结果给 ✅ / ❌。
+- 托管（managed / Manyfold）入站不经过 `_process_message`，不发 reaction（与 typing 一致）。
+
+测试：`tests/narramessenger_module/test_matrix_result_reaction.py`（60 条，假 nio client + 假 runtime，真实
+`_build_and_run_agent` / 两条路径 / 基类 `_run_agent_turn`，熔断用 sqlite 上的真实实现）：结果表每一行 × 两条路径；按严重度
+拆开的错误格（致命 ❌ 两条路径；三种非致命 + 有回复：流式 ✅ 且回复送达、原子 ❌ 且发的是错误文案；三种非致命 + 无回复：
+两条路径 ❌，流式发了错误标记；回复后 `run_stream` 抛异常 ❌；致命后跟 recoverable 仍 ❌）；语音四种
+（严格回复、严格报错、重复认领、kill switch 降级）；线上 content 与目标 event id；txn id 确定性（同输入相同、换 emoji / 换事件
+不同）；无 event id 不发；失败吞掉（错误响应 / 抛异常，且凭据不动）、请求上限、无 live client 跳过且不建 client、homeserver
+不应答时 worker 不等、`stop()` 取消在途 reaction、重连后发到新 client；走真实 `_process_message` 的 dm / group_mention 正例与
+group_silent / 拒绝 / ingress / echo / 无 client 反例，以及 reaction 失败不影响 inbox。实测变异各自变红：原子路径忽略
+`output.failed`（4）、原子 / 流式忽略送达结果（各 1）、流式忽略 `error_seen`（5）、逃逸异常不记 FAILED（2）、随机 txn id（1）、
+`stop()` 不取消 reaction（1）、降级语音轮走文字分发（2）、不按发送时的 live client 发（1）、去掉请求上限（1）、拒绝也记 ✅（1）。
+review 第一轮（严重度口径）后的变异：流式改回按 `error_seen` 判（3）、沉默分支出错不算失败（3）、抛异常不喂 tracker（1）、
+ERROR 帧不喂 tracker（2）、流式只看送达（3）、基类 `is_error` 出口改成 `failed=is_fatal`（6）、超时旋钮不读类属性（1）。
+
 
 ## 2026-11-25（二）— 订阅循环之外、nio `AsyncClient` 上的请求统一走 `_with_live_client`；语音判定收口
 

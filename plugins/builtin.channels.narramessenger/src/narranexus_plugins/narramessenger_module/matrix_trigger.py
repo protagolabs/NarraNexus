@@ -37,6 +37,8 @@ Scope of THIS FILE (Phase 1, Commits 3 + 4b + 5 + 6 + 7):
   ✓  Typing indicator (``m.typing`` via ``client.room_typing``) while
      the agent works on a dm / group_mention text turn — see
      :meth:`processing_indicator`
+  ✓  Result reaction (``m.reaction`` ✅ / ❌ on the inbound message) once
+     a dm / group_mention text turn has ended — see :meth:`_run_text_turn`
 
   ✓  (Phase 3) Multimodal: ``m.image`` / ``m.file`` / ``m.audio`` /
      ``m.video`` → ``_wrap_event`` marshals the mxc URI, ``parse_event``
@@ -98,6 +100,7 @@ from nio import (
     UnknownEvent,
 )
 
+from narranexus.platform.agent_runtime.run_collector import RunErrorTracker
 from narranexus.platform.channel.channel_audit_events import (
     EVENT_ATTACHMENT_FETCH_FAILED,
     EVENT_ATTACHMENT_PERSISTED,
@@ -119,7 +122,7 @@ from narranexus.platform.schema.parsed_message import (
     MessageContentType,
     ParsedMessage,
 )
-from narranexus.platform.schema.runtime_message import MessageType
+from narranexus.platform.schema.runtime_message import ErrorMessage, MessageType
 from narranexus.platform.schema.turn_profile import TurnProfile
 
 from ._matrix_send import (
@@ -130,6 +133,7 @@ from ._narramessenger_credential_manager import (
     NarramessengerCredential,
     NarramessengerCredentialManager,
 )
+from ._result_reaction import ResultReactions, TurnOutcome, TurnReport
 from .voice._rtc_voice import (
     extract_common_voice_instructions,
     is_leaf_tool,
@@ -273,7 +277,8 @@ class _NoLiveClient:
 # What MatrixTrigger._with_live_client returns, without running the
 # request, when the subscriber has no registered client (sync loop torn
 # down: unbind, stop, or between two connects). Each caller decides what
-# that means for it — an audited failure for a reply, a skip for typing.
+# that means for it — an audited failure for a reply, a skip for the
+# cosmetic signals (typing, result reaction).
 _NO_LIVE_CLIENT = _NoLiveClient()
 
 
@@ -331,6 +336,11 @@ class _StreamReplyState:
     - ``error_seen`` — set True by ``_handle_stream_event`` on any
       ``MessageType.ERROR`` OR by the outer stream try/except catching a
       Python exception. Signals finalize to surface ``STREAM_ERROR_MARKER``.
+    - ``errors`` — the same error frames fed to ``run_collector``'s
+      ``RunErrorTracker`` (a raised stream counts as a fatal frame), so
+      "did this turn produce usable output" is the collector's verdict and
+      never disagrees with it. ``error_seen`` stays separate: a non-fatal
+      error with no reply still shows the error marker.
     - ``last_error_message`` — short excerpt for the log line only;
       never rendered in the room (which just gets the generic marker).
     - ``platform_reply_text`` — a reply the PLATFORM wrote and ALREADY
@@ -343,6 +353,7 @@ class _StreamReplyState:
     """
     narra_reply_text: str = ""
     error_seen: bool = False
+    errors: RunErrorTracker = field(default_factory=RunErrorTracker)
     last_error_message: str = ""
     platform_reply_text: str = ""
     # F28 voice turn only: the live-delivery bridge. None on text turns —
@@ -618,6 +629,16 @@ class MatrixTrigger(VoiceControlMixin, ChannelTriggerBase):
     TYPING_REFRESH_SECONDS = 20.0
     TYPING_REQUEST_TIMEOUT_SECONDS = 2.0
 
+    # ── Result reaction (m.reaction) ─────────────────────────────────────
+    # One shot per turn and lost for good if dropped, so it gets more room
+    # than a typing refresh — but it is bounded: nio retries a 429 without
+    # limit inside one request.
+    REACTION_REQUEST_TIMEOUT_SECONDS = 10.0
+
+    # stop() waits this long for the cancelled typing pumps and result
+    # reactions to unwind before it closes the clients.
+    COSMETIC_DRAIN_SECONDS = 2.0
+
     def __init__(self, max_workers: int = 3):
         super().__init__(
             base_workers=max_workers,
@@ -718,6 +739,9 @@ class MatrixTrigger(VoiceControlMixin, ChannelTriggerBase):
         # still at zero. stop() cancels whatever is left.
         self._typing_pumps: dict[tuple[str, str], _TypingPump] = {}
 
+        # ── Result reaction ──────────────────────────────────────────────
+        self._result_reactions = ResultReactions(self._send_cosmetic)
+
     # ────────────────────────────────────────────────────────────────────
     # Lifecycle
     # ────────────────────────────────────────────────────────────────────
@@ -753,20 +777,22 @@ class MatrixTrigger(VoiceControlMixin, ChannelTriggerBase):
 
         self._stop_voice_control()
 
-        # Typing pumps go before the clients, with no await in between:
-        # once the clients are unregistered no hook can start a new pump
-        # (entry needs a live client) and no request can pick a client
-        # that is being closed. The cancelled pumps are then awaited
+        # Typing pumps and result reactions go before the clients, with no
+        # await in between: once the clients are unregistered no hook can
+        # start a new pump (entry needs a live client) and no request can
+        # pick a client that is being closed (a reaction scheduled later
+        # finds no client and skips). The cancelled tasks are then awaited
         # (bounded) so none is still mid-request when the clients close.
-        pumps = [p.task for p in self._typing_pumps.values()]
-        for task in pumps:
+        pending = [p.task for p in self._typing_pumps.values()]
+        for task in pending:
             task.cancel()
+        pending += self._result_reactions.cancel_all()
         self._typing_pumps.clear()
         self._typing_refs.clear()
         clients = list(self._clients.items())
         self._clients.clear()
-        if pumps:
-            await asyncio.wait(pumps, timeout=self.TYPING_REQUEST_TIMEOUT_SECONDS)
+        if pending:
+            await asyncio.wait(pending, timeout=self.COSMETIC_DRAIN_SECONDS)
 
         for key, client in clients:
             try:
@@ -807,7 +833,8 @@ class MatrixTrigger(VoiceControlMixin, ChannelTriggerBase):
         :data:`_NO_LIVE_CLIENT` comes back and ``request`` is not called.
         Only the reply sender passes a fallback: a reply retried across a
         reconnect window must still be delivered (as it always was), while
-        typing is cosmetic and the room-shape lookups are fail-closed.
+        the cosmetic signals (typing, result reaction) are skipped and the
+        room-shape lookups are fail-closed.
 
         Looking up first only protects the first attempt: nio retries
         inside one request (429 back-off without limit, a transport retry)
@@ -841,6 +868,53 @@ class MatrixTrigger(VoiceControlMixin, ChannelTriggerBase):
                         f"client after its request ended failed (non-fatal): "
                         f"{type(e).__name__}: {e}"
                     )
+
+    async def _send_cosmetic(
+        self,
+        credential: NarramessengerCredential,
+        what: str,
+        request: Callable[[AsyncClient], Awaitable[Any]],
+        *,
+        ok: type,
+        timeout: float,
+    ) -> None:
+        """One cosmetic request (typing, result reaction) on the CURRENT client.
+
+        Sent via :meth:`_with_live_client` with no fallback: no live client →
+        skipped, and no client is ever created for a cosmetic signal. Bounded
+        by ``timeout`` because nio retries a 429 without limit inside one
+        request.
+
+        Never raises other than cancellation: nio returns an error response
+        (anything but ``ok``) instead of raising on a Matrix-level failure,
+        transport errors raise — both, a timeout and a missing client end in
+        one debug line and nothing else (no audit, no credential change).
+        """
+        try:
+            resp = await asyncio.wait_for(
+                self._with_live_client(credential, request), timeout=timeout
+            )
+        except asyncio.TimeoutError:
+            logger.debug(
+                f"[matrix:{credential.agent_id}] {what} timed out (non-fatal)"
+            )
+            return
+        except Exception as e:  # noqa: BLE001 — cosmetic, never abort
+            logger.debug(
+                f"[matrix:{credential.agent_id}] {what} raised (non-fatal): "
+                f"{type(e).__name__}: {e}"
+            )
+            return
+        if resp is _NO_LIVE_CLIENT:
+            logger.debug(
+                f"[matrix:{credential.agent_id}] {what} skipped: no live client"
+            )
+            return
+        if not isinstance(resp, ok):
+            logger.debug(
+                f"[matrix:{credential.agent_id}] {what} failed (non-fatal): "
+                f"{getattr(resp, 'status_code', None) or type(resp).__name__}"
+            )
 
     # ────────────────────────────────────────────────────────────────────
     # Abstract-method implementations
@@ -2007,7 +2081,7 @@ class MatrixTrigger(VoiceControlMixin, ChannelTriggerBase):
             if refresh_at is None or self._typing_refs.get(ref_key, 0) > 0:
                 now = loop.time()
                 if refresh_at is None or now >= refresh_at:
-                    await self._send_typing_bounded(credential, room_id, True)
+                    await self._send_typing(credential, room_id, True)
                     refresh_at = loop.time() + self.TYPING_REFRESH_SECONDS
                     continue
                 try:
@@ -2015,7 +2089,7 @@ class MatrixTrigger(VoiceControlMixin, ChannelTriggerBase):
                 except asyncio.TimeoutError:
                     pass
                 continue
-            await self._send_typing_bounded(credential, room_id, False)
+            await self._send_typing(credential, room_id, False)
             if self._typing_refs.get(ref_key, 0) > 0:
                 refresh_at = None
                 continue
@@ -2024,69 +2098,24 @@ class MatrixTrigger(VoiceControlMixin, ChannelTriggerBase):
                 self._typing_pumps.pop(ref_key, None)
             return
 
-    async def _send_typing_bounded(
-        self,
-        credential: NarramessengerCredential,
-        room_id: str,
-        typing: bool,
-    ) -> None:
-        """``_send_typing`` capped at ``TYPING_REQUEST_TIMEOUT_SECONDS``.
-
-        nio retries a 429 without limit inside ``room_typing``; the cap
-        keeps the pump responsive. Only the timeout is absorbed here —
-        cancellation propagates."""
-        try:
-            await asyncio.wait_for(
-                self._send_typing(credential, room_id, typing),
-                timeout=self.TYPING_REQUEST_TIMEOUT_SECONDS,
-            )
-        except asyncio.TimeoutError:
-            logger.debug(
-                f"[matrix:{credential.agent_id}] typing={typing} timed out "
-                f"(non-fatal, room={room_id})"
-            )
-
     async def _send_typing(
         self,
         credential: NarramessengerCredential,
         room_id: str,
         typing: bool,
     ) -> None:
-        """One ``m.typing`` report through the subscriber's CURRENT client.
-
-        Sent via :meth:`_with_live_client` (looked up at send time, a
-        client retired during the request is closed afterwards). No live
-        client → skipped; no client is ever created for this signal.
-
-        Never raises (other than cancellation): nio returns a
-        ``RoomTypingError`` instead of raising on a Matrix-level failure,
-        and transport errors raise — both are cosmetic, so both end in a
-        debug line and nothing else (no audit, no credential change)."""
-        try:
-            resp = await self._with_live_client(
-                credential,
-                lambda client: client.room_typing(
-                    room_id, typing_state=typing, timeout=self.TYPING_TIMEOUT_MS
-                ),
-            )
-        except Exception as e:  # noqa: BLE001 — cosmetic, never abort
-            logger.debug(
-                f"[matrix:{credential.agent_id}] typing={typing} raised "
-                f"(non-fatal, room={room_id}): {type(e).__name__}: {e}"
-            )
-            return
-        if resp is _NO_LIVE_CLIENT:
-            logger.debug(
-                f"[matrix:{credential.agent_id}] typing={typing} skipped: "
-                f"no live client (room={room_id})"
-            )
-            return
-        if not isinstance(resp, RoomTypingResponse):
-            logger.debug(
-                f"[matrix:{credential.agent_id}] typing={typing} failed "
-                f"(non-fatal, room={room_id}): "
-                f"{getattr(resp, 'status_code', None) or type(resp).__name__}"
-            )
+        """One ``m.typing`` report, capped at ``TYPING_REQUEST_TIMEOUT_SECONDS``
+        so a request nio keeps retrying cannot stop the pump reacting to a
+        wake."""
+        await self._send_cosmetic(
+            credential,
+            f"typing={typing} (room={room_id})",
+            lambda client: client.room_typing(
+                room_id, typing_state=typing, timeout=self.TYPING_TIMEOUT_MS
+            ),
+            ok=RoomTypingResponse,
+            timeout=self.TYPING_REQUEST_TIMEOUT_SECONDS,
+        )
 
     # ────────────────────────────────────────────────────────────────────
     # Reply sender + failure notification
@@ -2443,14 +2472,14 @@ class MatrixTrigger(VoiceControlMixin, ChannelTriggerBase):
         *,
         attachments: Optional[list] = None,
     ) -> str:
-        """Dispatch: streaming (m.replace edits) or atomic (single send).
+        """Dispatch: voice turns, then text turns (streaming or atomic).
 
-        Toggled by :data:`STREAMING_ENABLED`. The streaming path uses
-        ``run_stream`` from the runtime client and edits the placeholder
-        message as the agent generates text; the atomic path retains
-        the pre-2026-07-03 behaviour of one final ``room_send`` after
-        the runtime completes. Both paths still let the base's
-        ``_process_message`` write to the inbox on the returned string.
+        Toggled by :data:`STREAMING_ENABLED`. The streaming path consumes
+        ``run_stream`` and sends the captured reply when the stream ends;
+        the atomic path sends once after ``run_and_collect``. Both paths
+        still let the base's ``_process_message`` write to the inbox on the
+        returned string. Only text turns get a result reaction
+        (:meth:`_run_text_turn`): on a call the call UI is the feedback.
         """
         # F28 voice turns serialize per call BEFORE dispatch: the trigger's
         # worker pool runs same-room messages concurrently (by design for
@@ -2464,34 +2493,74 @@ class MatrixTrigger(VoiceControlMixin, ChannelTriggerBase):
                 # delivery IS streaming, so degrade the whole turn to a
                 # plain text turn (no voice register, no speak surface,
                 # no serialization) instead of half-activating voice on
-                # the atomic path.
-                message = replace(
-                    message,
-                    raw={
-                        k: v
-                        for k, v in (message.raw or {}).items()
-                        if k != "rtc_voice"
-                    },
+                # the atomic path. Still a call turn: no result reaction.
+                return await self._build_and_run_agent_atomic(
+                    credential,
+                    replace(
+                        message,
+                        raw={
+                            k: v
+                            for k, v in (message.raw or {}).items()
+                            if k != "rtc_voice"
+                        },
+                    ),
+                    sender_name,
+                    attachments=attachments,
                 )
-            else:
-                # Voice contract v15: one logical turn runs at most once,
-                # however many times it is delivered, and never after it
-                # was cancelled. Claimed HERE — past every gate of the base
-                # pipeline (a turn the ingress breaker turns away must stay
-                # claimable for Narra's re-send) and before the per-call
-                # queue (a duplicate must be dropped, not merged in).
-                if not await self._claim_voice_turn(credential, message):
-                    return ""
-                return await self._run_voice_serialized(
-                    credential, message, sender_name, attachments=attachments
-                )
-        if self.STREAMING_ENABLED:
-            return await self._build_and_run_agent_streaming(
+            # Voice contract v15: one logical turn runs at most once,
+            # however many times it is delivered, and never after it was
+            # cancelled. Claimed HERE — past every gate of the base
+            # pipeline (a turn the ingress breaker turns away must stay
+            # claimable for Narra's re-send) and before the per-call queue
+            # (a duplicate must be dropped, not merged in).
+            if not await self._claim_voice_turn(credential, message):
+                return ""
+            return await self._run_voice_serialized(
                 credential, message, sender_name, attachments=attachments
             )
-        return await self._build_and_run_agent_atomic(
+        return await self._run_text_turn(
             credential, message, sender_name, attachments=attachments
         )
+
+    async def _run_text_turn(
+        self,
+        credential: NarramessengerCredential,
+        message: ParsedMessage,
+        sender_name: str,
+        *,
+        attachments: Optional[list] = None,
+    ) -> str:
+        """Run a text turn, then react to its message with the result.
+
+        The run path records the outcome in ``report`` as its last step; an
+        exception escaping it is a failure (and still propagates). Nothing
+        recorded — a circuit-breaker refusal (the gate already sent a
+        throttled notice), or a cancellation, which lands before the
+        record — means no reaction. The reaction is scheduled, never
+        awaited: the worker moves on to the inbox write at once.
+        """
+        run = (
+            self._build_and_run_agent_streaming
+            if self.STREAMING_ENABLED
+            else self._build_and_run_agent_atomic
+        )
+        report = TurnReport()
+        try:
+            return await run(
+                credential, message, sender_name,
+                attachments=attachments, report=report,
+            )
+        except Exception:
+            report.outcome = TurnOutcome.FAILED
+            raise
+        finally:
+            if report.outcome is not None:
+                self._result_reactions.react(
+                    credential,
+                    message,
+                    report.outcome,
+                    timeout=self.REACTION_REQUEST_TIMEOUT_SECONDS,
+                )
 
     def _reconcile_room_shape(
         self, message: ParsedMessage, target: _ClassifyTarget
@@ -2644,6 +2713,7 @@ class MatrixTrigger(VoiceControlMixin, ChannelTriggerBase):
         sender_name: str,
         *,
         attachments: Optional[list] = None,
+        report: Optional[TurnReport] = None,
     ) -> str:
         """Pre-streaming atomic path: base returns text, we send once.
 
@@ -2653,6 +2723,10 @@ class MatrixTrigger(VoiceControlMixin, ChannelTriggerBase):
         the base gate already delivered it through ``_send_circuit_refusal``
         (throttled per group window), so sending the returned text again
         would double it and bypass the throttle (#394 fifth review N-3).
+
+        ``report`` (text turns only) receives the outcome: failed when the
+        run failed (its error text is still sent as the reply) or the reply
+        was not delivered; nothing for a refusal.
         """
         output = await self._run_agent_turn(
             credential, message, sender_name, attachments=attachments
@@ -2660,13 +2734,18 @@ class MatrixTrigger(VoiceControlMixin, ChannelTriggerBase):
         text = output.text
         if output.refused:
             return text
-        if not text or not text.strip():
+        delivered = True
+        if text and text.strip():
+            delivered = await self._send_matrix_reply(
+                credential, message.chat_id, text
+            )
+        else:
             logger.info(
                 f"[matrix:{credential.agent_id}] agent chose silent "
                 f"reply (room={message.chat_id}); nothing sent"
             )
-            return text
-        await self._send_matrix_reply(credential, message.chat_id, text)
+        if report is not None:
+            report.outcome = TurnOutcome.of(failed=output.failed or not delivered)
         return text
 
     async def _build_and_run_agent_streaming(
@@ -2676,6 +2755,7 @@ class MatrixTrigger(VoiceControlMixin, ChannelTriggerBase):
         sender_name: str,
         *,
         attachments: Optional[list] = None,
+        report: Optional[TurnReport] = None,
     ) -> str:
         """Silent-first streaming path — no placeholder.
 
@@ -2696,6 +2776,11 @@ class MatrixTrigger(VoiceControlMixin, ChannelTriggerBase):
                - narra_reply captured → fresh ``room_send`` the reply text.
                - No reply + error_seen → fresh ``room_send`` STREAM_ERROR_MARKER.
                - No reply + no error → NO-OP (room stays untouched).
+          4. ``report`` (text turns only) receives the outcome: failed on a
+             fatal error (``run_collector``'s verdict; a raised stream is
+             fatal), an undelivered reply, or an error marker standing in
+             for the reply. A non-fatal error after a delivered reply is a
+             success. Nothing for a refusal; voice turns pass no report.
         """
         # Lazy import — see top-of-file comment about circular dependency.
         from narranexus.platform.agent_runtime.client import (
@@ -2808,6 +2893,11 @@ class MatrixTrigger(VoiceControlMixin, ChannelTriggerBase):
             # to a normal no-reply turn).
             state.error_seen = True
             state.last_error_message = f"{type(e).__name__}: {e}"[:200]
+            state.errors.observe(ErrorMessage(
+                error_type=type(e).__name__,
+                error_message=state.last_error_message,
+                severity="fatal",
+            ))
             logger.warning(
                 f"[matrix:{credential.agent_id}] run_stream raised: "
                 f"{type(e).__name__}: {e}"
@@ -2871,19 +2961,21 @@ class MatrixTrigger(VoiceControlMixin, ChannelTriggerBase):
             # behave exactly as on a text turn.
 
         final_text = (state.narra_reply_text or "").strip()
+        platform_text = (state.platform_reply_text or "").strip()
+        # Whether the person ended up with a usable answer, judged from what
+        # reached the room; a fatal error is a failure even if a reply did.
+        received = True
         if final_text:
             # No placeholder to edit — fresh-send via the retry-aware
             # reply sender (same one the atomic path uses).
-            await self._send_matrix_reply(
+            received = await self._send_matrix_reply(
                 credential,
                 message.chat_id,
                 final_text,
                 voice_reply=state.voice_reply,
             )
-            return final_text
-
-        platform_text = (state.platform_reply_text or "").strip()
-        if platform_text:
+            text = final_text
+        elif platform_text:
             # Already in the room: step_3's fallback delivered it through
             # ChannelSenderRegistry before this stream ended. Return it so
             # the base writes the real text to the inbox, and touch the room
@@ -2892,12 +2984,20 @@ class MatrixTrigger(VoiceControlMixin, ChannelTriggerBase):
                 f"[matrix:{credential.agent_id}] stream ended with a "
                 f"platform-delivered reply; recording it without a room write"
             )
-            return platform_text
-
-        await self._finalize_stream_silent(
-            credential, message.chat_id, state
-        )
-        return ""
+            text = platform_text
+        else:
+            await self._finalize_stream_silent(
+                credential, message.chat_id, state
+            )
+            # Silence by choice is an answer; silence after any error shows
+            # the error marker, whatever the severity.
+            received = not state.error_seen
+            text = ""
+        if report is not None:
+            report.outcome = TurnOutcome.of(
+                failed=state.errors.is_fatal or not received
+            )
+        return text
 
     async def _handle_stream_event(
         self,
@@ -2923,6 +3023,7 @@ class MatrixTrigger(VoiceControlMixin, ChannelTriggerBase):
         # "crashed silent" from "chose silent" — the UX branches on this.
         if mt == MessageType.ERROR:
             state.error_seen = True
+            state.errors.observe(event)
             err_msg = (
                 getattr(event, "error_message", "")
                 or getattr(event, "message", "")
