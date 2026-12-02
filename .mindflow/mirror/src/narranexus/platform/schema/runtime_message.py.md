@@ -1,8 +1,13 @@
 ---
 code_file: src/narranexus/platform/schema/runtime_message.py
-last_verified: 2026-09-11
+last_verified: 2026-12-02
 stub: false
 ---
+
+## 2026-12-02 — `OUTPUT_BUDGET_EXHAUSTED_ERROR_TYPE` 注释补第二个成因
+
+除「思考吃光预算、翻倍重放后仍无答案」外，也标记「回复文本续写一次后仍被预算切断」（同为 nexus_power 的
+OUTPUT_TRUNCATED）。只改注释，取值与消费方不变。
 
 ## 2026-09-11 — 新增 `OUTPUT_BUDGET_EXHAUSTED_ERROR_TYPE`；`severity` 文档补 plain-text 交付
 

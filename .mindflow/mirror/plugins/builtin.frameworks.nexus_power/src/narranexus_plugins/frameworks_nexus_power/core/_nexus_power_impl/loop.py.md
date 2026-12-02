@@ -1,8 +1,46 @@
 ---
 code_file: plugins/builtin.frameworks.nexus_power/src/narranexus_plugins/frameworks_nexus_power/core/_nexus_power_impl/loop.py
-last_verified: 2026-09-24
+last_verified: 2026-12-02
 stub: false
 ---
+
+## 2026-12-02 — 截断判定搬出 loop；有文本被切→续写，可重复武装，报错推迟到收尾点
+
+两种「输出上限切断」形状的判定合并进 [[output_cut]] 的 `judge_output_cut`（返回 replay / continue / exhausted / None），
+loop 只按结果改状态，体积从 799 行降到 763 行。
+
+- **零产出**（B-03）：判定不变——翻倍地板重放一次（`_truncation_retried`，每 turn 一次），加不大请求或翻倍后仍空 → exhausted；
+  **变的是报错时机**：不再当场失败，和文本截断一样推迟到 turn 本要收工的那一刻（见下）。
+- **有文本、无调用**（新）：原来落进 STOP_CHECK 当 `NO_MORE_ACTIONS` 正常收工，不续写、平台也看不出被截断。现在 stop_reason
+  必须被 usage 佐证（`output_tokens` 达到本步实际发送的 `requested_max_tokens`；provider 不报 usage 即 0 时才只信 stop_reason）——
+  网关谎报 stop_reason 有前科。确认被切 → 置 `_continuing`，`_build_request` 追加 `CONTINUE_PREFILL`。`_continuing` 自己武装、
+  与 prefill 修复的 `_continuation_turn` 分开，每个未被切的 step 之后复位；只有「续写那一步自己又被切」才算 exhausted。
+- **exhausted 不立即失败**：记进 `_unreported_cut`，照常走 DISPATCH / DRAIN_STEERING / WAIT / STOP_CHECK；只在 turn 本来要以
+  `NO_MORE_ACTIONS` 收工的那一刻（静默 turn 提醒也没触发时）才 `_fail(OUTPUT_TRUNCATED)`。之后若有 steering 或提醒带来的 step **确实产出了东西**
+  （文本或工具调用），`_unreported_cut` 才清空——平台绝不当打断者；产出为空的 step（哪怕报 end_turn）不清，turn 照样以
+  OUTPUT_TRUNCATED 收尾，否则又回到「静默空回复」。续写中的 step 在判定前就 `continue`，不动它。平台侧仍是既有的 `output_budget_exhausted`（熔断豁免、`fatal` 按是否已交付）。
+
+**续写判定跳过尾巴**：投影末尾常是每步尾巴（system 消息，计划/来源/回复工具全空的静默 turn 时尾巴为空、不出现），原来只看
+`messages[-1]`，有尾巴时 prefill 续写修复从不生效。现在用 [[projector]] 的 `conversation_end` 找对话结尾，续写消息插在尾巴之前。
+
+**续写步的历史断点留在账本消息上**：`plan_cache` 在插入 `CONTINUE_PREFILL` **之前**对投影本身规划。否则 `conversation_end`
+会把这条临时修复消息算进历史，第二枚断点落在它上面——它不进账本、之后没有任何一步再发它，这一步的缓存写入无从复用。
+插入点是 `end`，在所有已规划下标之后，下标不移位。Anthropic 线上该步的实际形状（被切的 assistant 文本带断点 → 同一个
+user 轮里先 `CONTINUE_PREFILL` 后带标签的尾巴、用户文本与 assistant 残句里的伪造标签只在线上被转义、存储的 messages 与最终回复不变）由
+`test_a_continuation_step_on_the_anthropic_wire` 经 litellm 自己的 `AnthropicConfig.transform_request` 锁定。
+
+**被续写的消息由 loop 点名**：插入 `CONTINUE_PREFILL` 的那一处（prefill 被拒的修复和文本被切的续写共用）同时把被续写的
+assistant 在投影里的下标放进 `ModelRequest.continued`；其余请求为 None。只有 loop 知道那条 user 消息是自己插的，
+[[model_client]] 据此让残句结尾不被转义（模型从真实字节接着写）。
+
+对 job：这里的 ERROR 收尾带 `fatal = 未交付`。job 触发器（#455，已在 dev）对非 fatal 的错误看是否已交付：已交付的记成功（房间来源的 job 只认本 turn 在来源房间的帖子，其余 job 认 job 来源回复工具的调用；纯输出文本不算交付），未交付的记失败。
+
+测试：`test_text_cut_by_the_output_cap_gets_one_continuation`、`test_a_length_stop_the_usage_contradicts_is_a_normal_finish`、
+`test_a_provider_without_usage_falls_back_to_the_stop_reason`、`test_text_cut_again_after_the_continuation_reports_the_truncation`、
+`test_an_exhausted_continuation_still_lets_a_queued_steer_through`、`test_a_cut_after_a_prefill_repair_still_gets_its_continuation`、
+`test_the_continuation_rearms_after_a_step_completes_normally`、`test_prefill_repair_still_applies_behind_the_per_step_tail`、
+`test_a_pending_cut_survives_a_later_step_that_produces_nothing`、`test_a_pending_cut_is_settled_by_a_step_that_calls_a_tool`。
+`test_a_brief_but_real_answer_is_not_treated_as_truncation` 保留（2 个输出 token，usage 与 stop_reason 矛盾）。
 
 ## 2026-09-24 浏览器视觉输入
 

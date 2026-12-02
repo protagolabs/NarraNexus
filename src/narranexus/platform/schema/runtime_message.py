@@ -377,9 +377,11 @@ SELF_SERVICEABLE_ERROR_TYPE = "config_actionable"
 # rules #14/#15): surfaces the truth + a retry hint only — never a force-stop.
 EXECUTOR_INFRA_ERROR_TYPE = "infra_transient"
 
-# error_type marker for a framework turn whose model spent its whole output
-# budget on hidden reasoning and never produced an answer (NexusPower's
-# OUTPUT_TRUNCATED, after its one budget-doubling replay). The cause is the
+# error_type marker for a framework turn that ran out of output budget:
+# its model spent the whole budget on hidden reasoning and never produced
+# an answer (after NexusPower's one budget-doubling replay), or its reply
+# text was cut by the budget again after the one continuation (both are
+# NexusPower's OUTPUT_TRUNCATED). The cause is the
 # platform's own budget choice meeting a thinking-by-default model the user
 # picked — waiting does not heal it, and cooling the agent would only reject the
 # user's next message. The circuit breaker therefore stays out of it entirely

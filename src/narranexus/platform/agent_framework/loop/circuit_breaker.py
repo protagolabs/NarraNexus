@@ -279,7 +279,8 @@ def _is_output_budget_exhausted(
     error_type: Optional[str], error_message: Optional[str]
 ) -> bool:
     # Output-budget exhaustion (a thinking model spent its whole max_tokens on
-    # reasoning, even after the framework's one budget-doubling replay) is our
+    # reasoning even after the framework's one budget-doubling replay, or a
+    # reply was cut again after its one continuation) is our
     # own budget choice meeting the model the user picked. It is deterministic
     # — waiting never heals it — so a cooldown would only reject the user's
     # next message: the platform as the interruption source (binding rule

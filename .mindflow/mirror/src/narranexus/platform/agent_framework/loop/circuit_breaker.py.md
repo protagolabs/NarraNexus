@@ -1,8 +1,13 @@
 ---
 code_file: src/narranexus/platform/agent_framework/loop/circuit_breaker.py
-last_verified: 2026-09-11
+last_verified: 2026-12-02
 stub: false
 ---
+
+## 2026-12-02 — 输出预算豁免多一个来源
+
+nexus_power 的 OUTPUT_TRUNCATED 现在还覆盖「回复文本续写一次后仍被输出上限切断」。豁免理由不变（平台预算取值 ×
+用户选的模型，确定性、等待不愈），只更新了谓词旁注释。
 
 ## 2026-09-11（PR #394 rebase 到 #396 之后）— 探测结算与三道豁免并存
 
