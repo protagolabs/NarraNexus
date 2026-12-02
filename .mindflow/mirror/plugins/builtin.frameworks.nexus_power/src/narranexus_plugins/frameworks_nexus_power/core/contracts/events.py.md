@@ -4,6 +4,14 @@ last_verified: 2026-12-02
 stub: false
 ---
 
+## 2026-12-02 — `TurnDonePayload.continuations`、`ToolResultPayload.images`
+
+`turn_done` 多一个必填的 `continuations`：本 turn loop 要求模型续写被切文本的次数，纯诊断，永不作上限（铁律 #14，见 [[loop]] /
+[[output_cut]]）。`close_turn` 是 `turn_done` 唯一的写入点，每次都写它（默认 0），所以声明为必填。`tool_result` 的 `images`
+（每张图一条 `ToolImage.describe()` 描述，只在结果带图时出现）原来没声明，现在用 `total=False` 基类声明为可选键——不用
+`NotRequired`，因为本文件开着 `from __future__ import annotations`，运行时的 `__optional_keys__` 看不到它。
+`test_turn_ledger` 里两条形状测试拿账本实际写出的键对照这两个 TypedDict 的必填/可选键。
+
 ## 2026-12-02 — `Usage.context_tokens`
 
 四个桶互斥：`input_tokens` 只是未命中缓存的那部分。占了多少上下文窗口要看整段 prompt =

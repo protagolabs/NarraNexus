@@ -19,7 +19,7 @@ loop 只按结果改状态，体积从 799 行降到 782 行。
   必须被 usage 佐证（`output_tokens` 达到本步实际发送的 `requested_max_tokens`）——网关谎报 stop_reason 有前科；**没有 usage
   就不续写**（只会漏判、不会误判，见 [[output_cut]]，忽略时打一行 info 日志）。确认被切 → 置 `_continuing`，`_build_request`
   追加 `CONTINUE_PREFILL`。**只要在推进就续写**：推进按本步自己的文本判——全是空白、或在被续写的那段里**逐字**出现过（模型在
-  原样复读），就不算推进，判定为 None、按正常 STOP_CHECK 收工，已写的文字都留着。近似复读（带计数器、大小写或空白变了）算新文本，
+  原样复读），就不算推进，判定为 None、按正常 STOP_CHECK 收工；这一步的文本（复读的那段）也折进被续写的那条消息；纯文本就是回复时，用户会看到这段重复出现——它已经流式发给了 UI，留着才让存储的内容与 UI 显示的一致。近似复读（带计数器、大小写或空白变了）算新文本，
   会一直续写。推进不计次数（铁律 #14），本 turn 续写了几次作为诊断记在 `turn_done` 的 `continuations` 里。一个不停写新内容（含近似
   复读）的模型唯一的边界是上下文窗口：每次续写都把整段回复再发一遍，输入一路涨到 provider 报溢出；reactive 压缩用的默认压缩器只裁
   工具结果，纯文本续写链里没有（或裁完了）就无可压缩，`_fail` 以 CONTEXT_OVERFLOW 收尾——本 turn 已交付过（有表达工具调用，或没有
@@ -39,7 +39,7 @@ loop 只按结果改状态，体积从 799 行降到 782 行。
 | 本步结果 | 判定 | 之后 | `_unreported_cut` |
 |---|---|---|---|
 | 有调用 | None | DISPATCH → 下一步 | 清空 |
-| 有文本、未被切（或无 usage 佐证，或没有推进） | None | DRAIN / WAIT / STOP_CHECK | 清空 |
+| 有文本、未被切（或无 usage 佐证，或没有推进——没有推进时本步的复读文本也折进消息） | None | DRAIN / WAIT / STOP_CHECK | 清空 |
 | 有文本、被切、佐证且在推进 | continue | DRAIN：有 steering → 回应它；没有 → 续写请求 | 清空 |
 | 空、截断 stop、可翻倍且未重放过 | replay | 直接下一步：同一请求翻倍地板重发（本步是续写就仍是续写请求；steering 推迟一次调用） | 不变 |
 | 空、截断 stop、不能再大 | exhausted | DRAIN / WAIT / STOP_CHECK | 置位 |

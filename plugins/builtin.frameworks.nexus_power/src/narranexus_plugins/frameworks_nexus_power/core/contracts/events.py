@@ -217,7 +217,16 @@ class PlanPayload(TypedDict):
     note: str
 
 
-class ToolResultPayload(TypedDict):
+class _ToolResultImages(TypedDict, total=False):
+    # One ToolImage.describe() per image; present only when the result
+    # carries images (the bytes go to the provider view, never the log).
+    # A total=False base rather than NotRequired: under
+    # ``from __future__ import annotations`` NotRequired is invisible to
+    # the runtime __optional_keys__.
+    images: list[dict[str, Any]]
+
+
+class ToolResultPayload(_ToolResultImages):
     """``tool_result``: one tool outcome on the model track."""
 
     call_id: str
@@ -253,6 +262,7 @@ class TurnDonePayload(TypedDict):
     num_steps: int
     structured_output: Any  # per TurnOptions.output_schema; None otherwise
     cost_usd: float | None  # priced by the model client; None = unknown price
+    continuations: int  # text cuts the loop asked the model to continue; diagnostic, never a cap
 
 
 class ErrorPayload(TypedDict):

@@ -26,8 +26,11 @@ Two shapes, two repairs:
     A corroborated cut is continued while the model makes progress, judged
     on the step's OWN text: whitespace only, or text that already occurs
     VERBATIM in the message being continued (a model repeating itself),
-    is not progress — the turn then finishes normally with everything
-    written so far. Near-repeats (a counter, changed case or spacing) are
+    is not progress — the turn then finishes normally, and that step's
+    text (the repeat) is kept in the message it continued: where plain
+    text is the reply, the user sees the passage twice. It is kept
+    because it was already streamed, so what is stored matches what the
+    UI showed. Near-repeats (a counter, changed case or spacing) are
     new text and keep being continued. Progress is continued however often
     it is cut: there is no count (binding rule #14). What bounds a model
     that keeps writing new text is the context window: the input grows
