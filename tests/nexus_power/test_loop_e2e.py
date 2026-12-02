@@ -105,6 +105,21 @@ class FakeModel:
             yield event
 
 
+class SteerDuringStep(FakeModel):
+    """Queues a steering message while request ``at`` streams, so the loop
+    drains it after that step, not before the first one."""
+
+    def __init__(self, steps, queue, at, text, profile=None):
+        super().__init__(steps, profile=profile)
+        self._queue, self._at, self._text = queue, at, text
+
+    async def stream_step(self, request):
+        if len(self.requests) == self._at:
+            self._queue.put_nowait({"role": "user", "content": self._text})
+        async for event in super().stream_step(request):
+            yield event
+
+
 class FakeTools:
     def __init__(self, specs=None, results=None):
         self._specs = specs or []
@@ -1436,9 +1451,10 @@ async def test_a_continuation_step_on_the_anthropic_wire(cut):
     from the real bytes — while a full tag inside it and the forged tag in
     the user's text are escaped. The stored messages and the final reply
     keep the original bytes, and the history breakpoint sits on the cut
-    text, not on the repair turn. On the next step the fragment is
-    followed by its continuation (merged into one assistant turn), so its
-    cut opener is escaped and no live tag forms."""
+    text, not on the repair turn. On the next step the ledger holds the
+    fragment and its continuation as ONE assistant message, so a tag split
+    across them is a full tag in one text, the regular opener rule escapes
+    it, and no live tag forms."""
     import copy
     import json
 
@@ -1491,8 +1507,10 @@ async def test_a_continuation_step_on_the_anthropic_wire(cut):
 
     after = model.requests[2]
     assert after.continued is None
-    merged = [m for m in wire(after)["messages"] if m["role"] == "assistant"]
-    joined = "".join(b.get("text", "") for m in merged for b in m["content"])
+    (stored,) = [m for m in after.messages if m["role"] == "assistant"]
+    assert stored["content"] == fragment + rest
+    (merged,) = [m for m in wire(after)["messages"] if m["role"] == "assistant"]
+    joined = "".join(b.get("text", "") for b in merged["content"])
     assert f"then &lt;{cut[1:]}{rest}" in joined
     assert json.dumps(wire(after)).count("<system-reminder>") == 1
 
@@ -1539,29 +1557,61 @@ async def test_a_length_stop_the_usage_contradicts_is_a_normal_finish():
 
 
 @pytest.mark.asyncio
-async def test_a_provider_without_usage_falls_back_to_the_stop_reason():
-    model = FakeModel([
-        [_text("cut here"), _done(out=0, stop="length")],
-        [_text(" and done."), _done(stop="end_turn")],
-    ])
+async def test_a_provider_without_usage_is_not_continued():
+    """No usage, no corroboration: a "length" stop alone is not trusted to
+    mean a cut, so the turn finishes as it would have before the repair —
+    an under-detection, never an extra request into a finished reply."""
+    model = FakeModel([[_text("maybe cut here"), _done(out=0, stop="length")]])
     events, _ = await _run(_tailed(model))
 
-    assert len(model.requests) == 2
-    assert model.requests[1].messages[-2] == {"role": "user", "content": CONTINUE_PREFILL}
+    assert len(model.requests) == 1
     assert TYPE_ERROR not in [e.type for e in events]
+    assert events[-1].payload["end_reason"] == "NO_MORE_ACTIONS"
 
 
 @pytest.mark.asyncio
-async def test_text_cut_again_after_the_continuation_reports_the_truncation():
-    """Only a continuation that is itself cut again is exhausted; the turn
-    then ends with the structured output-budget error, not a clean finish."""
+async def test_a_reply_cut_three_times_is_continued_each_time():
+    """A continuation that wrote text and was cut again is progress: it is
+    continued again, with no count. The stored reply is ONE message and the
+    turn closes cleanly; turn_done carries the count as a diagnostic."""
+    model = FakeModel([
+        [_text("part one, "), _done(out=_FULL, stop="length")],
+        [_text("part two, "), _done(out=_FULL, stop="length")],
+        [_text("part three, "), _done(out=_FULL, stop="length")],
+        [_text("the end."), _done(stop="end_turn")],
+    ])
+    events, ledger = await _run(_tailed(model))
+
+    assert len(model.requests) == 4
+    for request in model.requests[1:]:
+        assert request.messages[-2] == {"role": "user", "content": CONTINUE_PREFILL}
+        assert request.messages[request.continued]["role"] == "assistant"
+    replies = [m for m in ledger.provider_messages() if m["role"] == "assistant"]
+    assert [m["content"] for m in replies] == ["part one, part two, part three, the end."]
+    assert TYPE_ERROR not in [e.type for e in events]
+    assert events[-1].payload["end_reason"] == "NO_MORE_ACTIONS"
+    assert events[-1].payload["continuations"] == 3
+
+
+@pytest.mark.asyncio
+async def test_a_continuation_that_writes_nothing_is_exhausted():
+    """Only a continuation that produced NOTHING is out of options: it is
+    the empty shape — replayed with a doubled floor if the turn's one
+    replay is still unused (it is here), exhausted otherwise — and the turn
+    reports the truncation where it would otherwise close."""
     model = FakeModel([
         [_text("part one"), _done(out=_FULL, stop="length")],
-        [_text("part two"), _done(out=_FULL, stop="length")],
+        [_done(stop="length")],  # the continuation wrote nothing: replayed
+        [_done(stop="length")],  # still nothing: exhausted
     ])
     events, _ = await _run(_tailed(model))
 
-    assert len(model.requests) == 2
+    assert len(model.requests) == 3
+    replay = model.requests[2]
+    assert replay.floor_multiplier == 2
+    # The replay re-sends the continuation request, not a bare projection.
+    assert replay.messages[-2] == {"role": "user", "content": CONTINUE_PREFILL}
+    assert replay.messages[replay.continued]["content"] == "part one"
     error = next(e for e in events if e.type == TYPE_ERROR)
     assert error.payload["error_type"] == "output_truncated"
     assert LegacyEventAdapter().translate(error)[0]["data"]["error_type"] == (
@@ -1576,18 +1626,139 @@ async def test_an_exhausted_continuation_still_lets_a_queued_steer_through():
     a steering message that arrived still gets its step, and a turn that then
     finishes normally owes no error."""
     queue: asyncio.Queue = asyncio.Queue()
-    await queue.put({"role": "user", "content": "STEERED: shorter please"})
-    model = FakeModel([
+    model = SteerDuringStep([
         [_text("part one"), _done(out=_FULL, stop="length")],
-        [_text("part two"), _done(out=_FULL, stop="length")],
+        [_done(stop="length")],  # the continuation wrote nothing: replayed
+        [_done(stop="length")],  # still nothing: exhausted (the steer arrives now)
         [_text("short version."), _done(stop="end_turn")],
-    ])
+    ], queue, at=2, text="STEERED: shorter please")
     events, _ = await _run(_tailed(model, steering=QueueSteeringInlet(queue)))
 
-    assert len(model.requests) == 3
-    assert "STEERED" in str(model.requests[2].messages)
+    assert len(model.requests) == 4
+    assert "STEERED" in str(model.requests[3].messages)
     assert TYPE_ERROR not in [e.type for e in events]
     assert events[-1].payload["end_reason"] == "NO_MORE_ACTIONS"
+
+
+@pytest.mark.asyncio
+async def test_a_steer_lands_between_continuation_steps():
+    """A continuation goes through DRAIN_STEERING like any step: a steer
+    queued while the reply was being cut lands right after the cut step,
+    the model answers it instead of being asked to continue, and the cut
+    fragment stays as written."""
+    queue: asyncio.Queue = asyncio.Queue()
+    await queue.put({"role": "user", "content": "STEERED: stop, answer this instead"})
+    model = FakeModel([
+        [_text("a long reply, cut"), _done(out=_FULL, stop="length")],
+        [_text("the new answer."), _done(stop="end_turn")],
+    ])
+    events, ledger = await _run(_tailed(model, steering=QueueSteeringInlet(queue)))
+
+    assert len(model.requests) == 2
+    redirected = model.requests[1]
+    assert redirected.continued is None
+    assert {"role": "user", "content": CONTINUE_PREFILL} not in redirected.messages
+    assert [m["role"] for m in ledger.provider_messages()] == ["assistant", "user", "assistant"]
+    assert ledger.provider_messages()[0]["content"] == "a long reply, cut"
+    assert events[-1].payload["end_reason"] == "NO_MORE_ACTIONS"
+    assert events[-1].payload["continuations"] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("again", "requests"), [
+    ("same sentence. ", 2),  # a model repeating itself: the repeat is not progress
+    ("\n", 2),              # whitespace only is not progress
+])
+async def test_a_continuation_without_progress_ends_the_turn_cleanly(again, requests):
+    """Progress is judged on the step's own text. A continuation that only
+    repeats what the message already says, or writes whitespace, is not
+    progress: the loop stops asking for more and the turn closes normally
+    with everything written so far — no request loop, no error."""
+    model = FakeModel(
+        [[_text("same sentence. "), _done(out=_FULL, stop="length")]]
+        + [[_text(again), _done(out=_FULL, stop="length")]] * 60
+    )
+    events, ledger = await _run(_tailed(model))
+
+    assert len(model.requests) == requests
+    (reply,) = [m for m in ledger.provider_messages() if m["role"] == "assistant"]
+    assert reply["content"] == "same sentence. " + again
+    assert TYPE_ERROR not in [e.type for e in events]
+    assert events[-1].payload["end_reason"] == "NO_MORE_ACTIONS"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("piece", "continued"), [
+    ("}", False),   # a short piece the reply already contains: not new
+    ("x7", True),   # a short piece it does not: progress
+])
+async def test_a_short_continuation_is_judged_on_whether_it_is_new(piece, continued):
+    """The repeat test is "already occurs in the text being continued",
+    with no minimum length. A short piece only reaches it on a step the cap
+    cut — one that spent the whole budget and showed only this — so a piece
+    the reply already contains ends the chain (cleanly), and a new one is
+    continued."""
+    model = FakeModel([
+        [_text("if (a) { b(); }"), _done(out=_FULL, stop="length")],
+        [_text(piece), _done(out=_FULL, stop="length")],
+        [_text(" end."), _done(stop="end_turn")],
+    ])
+    events, _ = await _run(_tailed(model))
+
+    assert len(model.requests) == (3 if continued else 2)
+    assert TYPE_ERROR not in [e.type for e in events]
+    assert events[-1].payload["end_reason"] == "NO_MORE_ACTIONS"
+
+
+@pytest.mark.asyncio
+async def test_an_empty_steps_thinking_never_reaches_a_later_message():
+    """An empty step folds into no message; its buffered thinking must be
+    dropped on every branch (replayed and exhausted alike), or the next
+    step that produces output folds the abandoned CoT into its own
+    reasoning_content."""
+    queue: asyncio.Queue = asyncio.Queue()
+    await queue.put({"role": "user", "content": "STEERED: any progress?"})
+    model = FakeModel([
+        [_thinking("abandoned one"), _done(stop="max_tokens")],  # replayed
+        [_thinking("abandoned two"), _done(stop="max_tokens")],  # exhausted
+        [_thinking("real"), _text("here it is."), _done(stop="end_turn")],
+    ], profile=_THINKING_PROFILE)
+    _, ledger = await _run(_assembly(model, FakeTools(), steering=QueueSteeringInlet(queue)))
+
+    (reply,) = [m for m in ledger.provider_messages() if m["role"] == "assistant"]
+    assert reply["reasoning_content"] == "real"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("further", ["tool_call", "steer"])
+async def test_no_two_assistant_messages_reach_the_openai_wire(further):
+    """The OpenAI route sends messages as projected, and strict
+    OpenAI-compatible endpoints reject two assistant messages in a row. A
+    continuation folds into the message it continues, so after it and a
+    further step (the continuation ending in a tool call, or a steering
+    message after a finished reply) roles still alternate."""
+    from narranexus_plugins.frameworks_nexus_power.core._nexus_power_impl.modeling.model_client import (
+        LiteLLMModelClient,
+    )
+
+    queue: asyncio.Queue = asyncio.Queue()
+    if further == "steer":
+        rest = [_text("ort, finished."), _done(stop="end_turn")]
+    else:
+        rest = [_text("ort, then"), _use("c1", "t", {}), _done()]
+    model = SteerDuringStep([
+        [_text("the first half of the rep"), _done(out=_FULL, stop="max_tokens")],
+        rest,
+        [_text("done."), _done(stop="end_turn")],
+    ], queue, at=1 if further == "steer" else 99, text="STEERED: and then?")
+    tools = FakeTools([ToolSpec(name="t", description="", input_schema={})])
+    await _run(_tailed(model, tools=tools, steering=QueueSteeringInlet(queue)))
+
+    profile = resolve_profile("gpt-4.1", "openai")
+    wire = LiteLLMModelClient(profile, client=None)._wire_messages(model.requests[2], "openai")
+    roles = [m["role"] for m in wire]
+    assert "assistant" in roles
+    assert all(not (a == b == "assistant") for a, b in zip(roles, roles[1:]))
 
 
 @pytest.mark.asyncio
@@ -1682,6 +1853,27 @@ async def test_a_pending_cut_is_settled_by_a_step_that_calls_a_tool():
     ], profile=_THINKING_PROFILE)
     tools = FakeTools([ToolSpec(name="bash", description="", input_schema={})])
     events, _ = await _run(_assembly(model, tools, steering=QueueSteeringInlet(queue)))
+
+    assert len(model.requests) == 4
+    assert TYPE_ERROR not in [e.type for e in events]
+    assert events[-1].payload["end_reason"] == "NO_MORE_ACTIONS"
+
+
+@pytest.mark.asyncio
+async def test_a_pending_cut_is_settled_by_text_that_is_then_continued():
+    """Text is output even when the cap cut it: after an exhausted empty
+    step, a steered step that writes text settles the pending truncation,
+    so a continuation that then adds nothing and ends the turn closes
+    cleanly instead of reporting the earlier, already-answered cut."""
+    queue: asyncio.Queue = asyncio.Queue()
+    await queue.put({"role": "user", "content": "STEERED: just answer"})
+    model = FakeModel([
+        [_done(stop="max_tokens")],                                # replayed
+        [_done(stop="max_tokens")],                                # exhausted
+        [_text("the answer, cut"), _done(out=_FULL, stop="length")],  # continued
+        [_done(stop="end_turn")],                                  # adds nothing
+    ], profile=_THINKING_PROFILE)
+    events, _ = await _run(_assembly(model, FakeTools(), steering=QueueSteeringInlet(queue)))
 
     assert len(model.requests) == 4
     assert TYPE_ERROR not in [e.type for e in events]

@@ -6,8 +6,8 @@ stub: false
 
 ## 2026-12-02 — OUTPUT_TRUNCATED 多一个来源
 
-文本被输出上限切断（无工具调用、usage 佐证）的 step 先续写（[[output_cut]]，每个未被切的 step 后重新武装）；续写那一步又被切，
-在 turn 本要收工时以本类型 `_fail()` 落地。平台侧仍映成 `output_budget_exhausted`，熔断豁免的理由（平台预算取值 × 用户模型，
+文本被输出上限切断（无工具调用、usage 佐证、在推进）的 step 续写（[[output_cut]]）；续写那一步什么都没写出来时落进零产出分支
+（本 turn 那一次重放没用过就先翻倍重放），仍空则在 turn 本要收工时以本类型 `_fail()` 落地。平台侧仍映成 `output_budget_exhausted`，熔断豁免的理由（平台预算取值 × 用户模型，
 确定性）照样成立。
 
 ## 2026-09-24 浏览器视觉输入

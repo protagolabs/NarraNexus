@@ -70,15 +70,15 @@ reminder 标签」，不转义的话它下一步就以真标签形态留在历�
 （[[model]]），因为只有 loop 知道那条 user 消息是自己插的；model client 不按消息形状推断（「assistant 后跟 user」会把
 需要封口的真历史一起豁免）。loop 的两条插入路径（prefill 被拒的修复、文本被切的续写）走 `_build_request` 里同一处
 插入，都会设它。下标是在投影上的，只用来选豁免的那条：不参与断点规划，也不拿去索引可能多一条说明消息的线上列表。
-续写步里残句后面是另一角色（user）的 `CONTINUE_PREFILL`，litellm 不会把它并进 assistant 轮，拼不出标签；下一步残句
-与续写是相邻的两条 assistant（会被并成一轮），此时没有续写消息、`continued` 为 None，残句重新走这一步，
-`…<` + `system-reminder>…` 照样被转义（`test_a_continuation_step_on_the_anthropic_wire` 用真 litellm 锁定）。
+续写步里残句后面是另一角色（user）的 `CONTINUE_PREFILL`，litellm 不会把它并进 assistant 轮，拼不出标签；下一步账本
+已把续写折进被续写的那条消息（[[turn_ledger]]），残句与续写是同一段文本，拼出的标签就是一段文本里的完整开头，由常规规则转义
+（`test_a_continuation_step_on_the_anthropic_wire` 用真 litellm 锁定）。
 位置由 `_anthropic_messages` 定下传下去（`_escaped_tags(continued=…)` → `_escape(followed=…)`），`_escape` 自己不猜；常规完整开头
 的转义照旧作用于它（残句中间的完整标签仍转义）；同一条消息里前面的 text 块后面还跟着最后一块，照常走这一步。
-代价（只在豁免真的改变结果、即残句以残缺开头候选结尾的请求上）：历史断点正打在这条消息上——prefill 时它是最后一条
-对话消息，续写步里 loop 在插入续写消息之前规划断点，也落在这条被切的 assistant 上——下一步它后面跟着续写、重新走这一步、
-字节变了，于是这次断点写入作废一次、下一步历史重读一次；换来的是模型续写起点的字节不被改。断点不因此挪开——绝大多数
-残句并不以 `<` 结尾。要求逐步字节稳定的历史永远不是被续写的那段。豁免后若残句的尾 `<` 是本请求唯一的
+缓存：历史断点打在被续写的这条消息上（prefill 时它是最后一条对话消息；续写步里 loop 在插入续写消息之前规划断点，也落在它上面）。
+账本把每次续写折进这条消息，它每一步都在变长、字节都不同，所以在打断点的路由上，每个续写步都要从回复之前最后一枚没变的断点起，
+把到目前为止的整段回复重新写一遍缓存——N 次续写的缓存写入随 N 平方增长（与每次重发整段回复的输入同阶）。这是续写折叠的代价，
+豁免不额外花钱（这条消息反正每步都变）。要求逐步字节稳定的历史永远不是被续写的那段。豁免后若残句的尾 `<` 是本请求唯一的
 候选，`escaped` 为 False、不投递说明——没改字节就不该说明。以 assistant 结尾的投影不会是「带 tool_calls、还没结果」的
 那种：平台历史以本回合的用户输入结尾（context_runtime 最后追加它），loop 在 DISPATCH 里给一步的每个调用记下结果之后才
 构造下一个请求，取消则直接结束本回合（代码里有注释）。
@@ -121,7 +121,7 @@ OpenAI 路由不转义。尾巴内容不是 `str` 时 `_tail_text` 直接抛 `Ty
 | `prefill` | 请求以 assistant 结尾 = prefill | 线上最后一条的角色 |
 | 快路径 `_REMINDER_NAME.search` | 可能有完整开头 | 同一名字常量 |
 | 残缺开头 | 文本结尾可被后文补成开头 | 同一 `_GAP` + 同一名字正则 |
-| 残缺开头只在 `followed` 时做 | 模型不从这段文本接着写 | `_anthropic_messages`：prefill 的最后一条，或 loop 设的 `ModelRequest.continued`（loop 插了续写消息这一事实本身），取该消息最后一个 text 块 |
+| 残缺开头只在 `followed` 时做 | 模型不从这段文本接着写 | `_anthropic_messages`：prefill 的最后一条，或 loop 设的 `ModelRequest.continued`（loop 插了续写消息这一事实本身），取该消息最后一个 text 块；`continued` 不指向 assistant 时 `ValueError` |
 
 tool 消息的字符串内容改用消息级 `cache_control`（仅 Anthropic 路由）：litellm 把它挪到 tool_result 块上、内容仍是字符串，
 下一步这条消息不再带断点时字节不变。原来改成 `[{"type": "text", ...}]` 块，下一步又回到字符串，同一条

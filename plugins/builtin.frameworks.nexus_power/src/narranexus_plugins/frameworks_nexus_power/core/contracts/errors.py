@@ -21,9 +21,10 @@ that never learned it. ``OUTPUT_TRUNCATED`` is armed at most once per
 turn (see loop.py's ``_truncation_retried``): a model whose thinking
 still exhausts a doubled budget is not going to succeed on a third try,
 so the loop surfaces it as a real, terminal failure instead of retrying
-forever. A reply whose TEXT the cap severed is continued instead
-(modeling/output_cut.py); only a continuation cut again ends the same
-way, reported where the turn would otherwise close.
+forever. A reply whose TEXT the cap severed is continued instead, as
+often as it is cut (modeling/output_cut.py); a continuation that writes
+nothing is the empty case above, reported where the turn would
+otherwise close.
 ``IMAGE_INPUT_REJECTED`` is likewise one-shot and only when the rejected
 request actually carried an image: a text-only model is a deterministic
 400, not a flaky backend.

@@ -1504,3 +1504,12 @@ def test_scrub_json_strings_returns_clean_trees_unchanged():
     out = scrub_json_strings(dirty)
     assert out == {"a": ["x�"], "keep": {"c": "ok"}}
     assert out["keep"] is dirty["keep"]
+
+
+def test_continued_must_name_an_assistant_message():
+    """The exemption follows the loop's word, so a ``continued`` that does
+    not point at an assistant message fails loudly instead of exempting
+    whatever sits there."""
+    messages = [{"role": "user", "content": "task <"}, {"role": "user", "content": "go on"}]
+    with pytest.raises(ValueError, match="assistant"):
+        _anthropic_messages(messages, continued=0)

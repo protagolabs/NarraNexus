@@ -63,6 +63,7 @@ from narranexus_plugins.frameworks_nexus_power.core._nexus_power_impl.modeling.c
 )
 from narranexus_plugins.frameworks_nexus_power.core._nexus_power_impl.modeling.output_cut import (
     TRUNCATING_STOP_REASONS,
+    CutAction,
     judge_output_cut,
 )
 from narranexus_plugins.frameworks_nexus_power.core._nexus_power_impl.modeling.projector import (
@@ -115,7 +116,8 @@ class NexusPowerLoop:
         self._ledger = ledger
         self._closed = False
         self._continuation_turn = False  # prefill-rejection repair, armed at most once
-        self._continuing = False  # this step resumes text the output cap cut
+        self._continuing = False  # the next request asks for the rest of cut text
+        self._continuations = 0  # diagnostic only: reported on turn_done, never a cap
         self._unreported_cut = ""  # OUTPUT_TRUNCATED owed if the turn ends now
         self._turn_expressed = False     # any expressive call seen this turn
         # Any COMMITTED text on a step that ran with no expression tool.
@@ -248,34 +250,38 @@ class NexusPowerLoop:
                     return
 
                 # ---- OUTPUT CUT (modeling/output_cut.py) ---------------------
-                # Sits before DRAIN_STEERING: a replay or continuation defers
-                # a steering message by one model call (deferred, not lost).
+                # A replay defers a steering message by one model call; a
+                # continuation goes through DRAIN_STEERING like any step.
+                produced = bool(step_calls) or step_meta.get("had_text") == "1"
+                if not produced:
+                    # Its thinking is still buffered: the next step to fold would
+                    # carry it in its ``reasoning_content`` — a concatenation,
+                    # not the CoT that actually produced that step's output.
+                    ledger.discard_step()
                 cut = judge_output_cut(
                     a.model.profile, request,
-                    had_text=step_meta.get("had_text") == "1",
+                    text=step_meta.get("text", ""),
                     had_calls=bool(step_calls),
                     stop_reason=step_meta.get("stop_reason", ""),
                     output_tokens=int(step_meta.get("output_tokens") or 0),
                     budget_retried=self._truncation_retried,
-                    continuing=self._continuing,
                 )
                 # A boosted floor serves only the step it was armed for; left
                 # in place it pushes input + max_tokens past the wall.
                 self._truncation_floor_multiplier = 1
-                self._continuing = bool(cut and cut.action == "continue")
-                if cut and cut.action == "replay":
-                    self._truncation_retried = True
-                    self._truncation_floor_multiplier = cut.floor_multiplier
-                    # The empty step's thinking is still buffered; the replay
-                    # must not fold its own CoT onto the abandoned one.
-                    ledger.discard_step()
-                    continue
-                if self._continuing:
-                    continue  # the cut text is committed; _build_request asks for the rest
+                if not (cut and cut.action is CutAction.REPLAY):
+                    # A replay re-sends the same request, a continuation included.
+                    self._continuing = bool(cut and cut.action is CutAction.CONTINUE)
                 # A pending cut is settled only by a step that produced
                 # something; an empty step after it must not close cleanly.
-                if cut or step_calls or step_meta.get("had_text") == "1":
-                    self._unreported_cut = cut.message if cut else ""
+                if cut and cut.action is CutAction.EXHAUSTED:
+                    self._unreported_cut = cut.message
+                elif produced:
+                    self._unreported_cut = ""
+                if cut and cut.action is CutAction.REPLAY:
+                    self._truncation_retried = True
+                    self._truncation_floor_multiplier = cut.floor_multiplier
+                    continue
 
                 # ---- DISPATCH ---------------------------------------------
                 for call in step_calls:
@@ -395,6 +401,13 @@ class NexusPowerLoop:
                         )
                     continue
 
+                if self._continuing:
+                    # No steer arrived: ask for the rest of the cut text. A steer
+                    # that did arrive took the step above — the user redirects
+                    # mid-reply, as between tool steps, and the fragment stays.
+                    self._continuations += 1
+                    continue
+
                 # ---- WAIT_FOR_INPUT ---------------------------------------
                 # Opt-in: the agent called `wait_for_input` this step, asking to
                 # HOLD the turn open for new input instead of ending it. Reached
@@ -464,7 +477,10 @@ class NexusPowerLoop:
                 # (turn_done is the billing chain's sole source).
                 logger.warning("loop exited without closure; emitting turn_done")
                 await self._log(
-                    self._ledger.close_turn(EndReason.ERROR, model=self._a.params.model)
+                    self._ledger.close_turn(
+                        EndReason.ERROR, model=self._a.params.model,
+                        continuations=self._continuations,
+                    )
                 )
 
     # ------------------------------------------------------------------
@@ -525,6 +541,7 @@ class NexusPowerLoop:
         a, ledger = self._a, self._ledger
         extractors: dict[int, StreamingArgExtractor] = {}
         stream_meta: dict[int, tuple[str, str, bool]] = {}  # index -> (call_id, name, expressive)
+        step_text: list[str] = []  # this step's own text, for the OUTPUT CUT check
         stream = a.model.stream_step(request)
         async for model_event in stream:
             if a.cancel.requested():
@@ -577,12 +594,14 @@ class NexusPowerLoop:
                 # truncation.
                 if model_event.payload.get("text"):
                     step_meta["had_text"] = "1"
+                    step_text.append(str(model_event.payload["text"]))
             if kind == "done" and step_meta is not None:
                 step_meta["stop_reason"] = str(
                     model_event.payload.get("stop_reason", "")
                 )
                 usage = model_event.payload.get("usage")
                 step_meta["output_tokens"] = str(getattr(usage, "output_tokens", 0) or 0)
+                step_meta["text"] = "".join(step_text)
             events = ledger.record_model_event(model_event)
             if kind == "tool_use":
                 payload = model_event.payload
@@ -673,7 +692,9 @@ class NexusPowerLoop:
             logger.warning(f"cost estimation failed: {exc}")
             cost = None
         return await self._log(
-            self._ledger.close_turn(reason, model=model, cost_usd=cost)
+            self._ledger.close_turn(
+                reason, model=model, cost_usd=cost, continuations=self._continuations
+            )
         )
 
     def _turn_delivered(self) -> bool:
@@ -693,8 +714,6 @@ def call_denied_by_hook(call: ToolCall, notes: tuple[str, ...]):
         ok=False,
         error="denied by hook: " + ("; ".join(notes) or "vetoed"),
     )
-
-
 
 
 def _is_image_part(part: Any) -> bool:

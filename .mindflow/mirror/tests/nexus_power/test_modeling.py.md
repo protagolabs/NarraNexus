@@ -45,6 +45,7 @@ stub: false
   残句中间的完整标签仍转义、结尾残缺开头不动；块形态里非最后一个 text 块结尾的残缺开头照样转义；
   `test_a_trailing_opener_that_text_follows_is_escaped`：非 prefill 的最后一条对话消息后面跟着尾巴或说明消息，结尾 `<` 照样转义
   （豁免写宽了即红）；
+- `test_continued_must_name_an_assistant_message`：`continued` 指向的不是 assistant 消息 → `ValueError`；
 - `test_the_tool_marker_is_message_level_only_on_the_anthropic_route`：openai 路由 + breakpoints profile 的 tool 消息仍用块形态标记；
 - `test_anthropic_escape_touches_text_only`：含标签的 tool_call 参数、`reasoning_content`、thinking 块、图片原样上线，
   只有 assistant 的 text 块被转义；去掉那条消息后请求里没有任何转义，尾巴不带说明句；
