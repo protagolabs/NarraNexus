@@ -12,6 +12,8 @@ CoT never enters final_output on any driver.
 """
 from __future__ import annotations
 
+import pytest
+
 from narranexus_plugins.frameworks_nexus_power.core.contracts.events import (
     TYPE_ERROR,
     TYPE_TEXT_DELTA,
@@ -92,3 +94,48 @@ def test_type_error_fatal_false_is_passed_through():
     out = LegacyEventAdapter().translate(event)
     assert len(out) == 1
     assert out[0]["data"]["fatal"] is False
+
+
+@pytest.mark.asyncio
+async def test_turn_usage_survives_the_runner_and_executor_hops_into_platform_state():
+    """The cloud path, minus sockets: the runner's NDJSON line, the adapter's
+    line parser, the executor's HTTP frame and the remote driver's frame
+    reader, then the platform's ResponseProcessor. The disjoint buckets and
+    the loop's own price must arrive as sent (they feed cost_records)."""
+    import json
+
+    from narranexus.platform.agent_framework.loop.remote_driver import RemoteAgentLoopDriver
+    from narranexus.platform.agent_runtime.execution_state import ExecutionState
+    from narranexus.platform.agent_runtime.response_processor import ResponseProcessor
+    from narranexus_plugins.frameworks_nexus_power.adapter.nexus_agent import NexusAgent
+    from narranexus_plugins.frameworks_nexus_power.core._nexus_power_impl.session.event_log import (
+        ndjson_line,
+    )
+    from narranexus_plugins.frameworks_nexus_power.core._nexus_power_impl.session.turn_ledger import (
+        TurnLedger,
+    )
+    from narranexus_plugins.frameworks_nexus_power.core.contracts.events import EndReason, Usage
+    from narranexus_plugins.frameworks_nexus_power.core.contracts.model import ModelEvent
+
+    ledger = TurnLedger("t1")
+    ledger.record_model_event(ModelEvent(kind="done", payload={
+        "stop_reason": "end_turn",
+        "usage": Usage(input_tokens=50, output_tokens=7, cache_read_tokens=9_000,
+                       cache_creation_tokens=400),
+    }))
+    done = ledger.close_turn(EndReason.NO_MORE_ACTIONS, model="m", cost_usd=0.0123)
+
+    driver = RemoteAgentLoopDriver(framework="nexus_power", working_path="/tmp",
+                                   executor_url="http://exec:8020")
+    processor, state = ResponseProcessor(), ExecutionState()
+    for legacy in LegacyEventAdapter().translate(done):
+        runner_line = json.loads(ndjson_line({"event": legacy}))           # runner stdout
+        event = NexusAgent._line_to_event(runner_line)                     # executor side
+        frame = json.dumps({"event": event}, default=str).encode()         # executor HTTP
+        relayed = await driver._handle_frame(frame, None)                  # orchestrator
+        for processed in processor.process(relayed, state):
+            state = processor.apply_state_update(state, processed)
+
+    assert (state.input_tokens, state.output_tokens) == (50, 7)
+    assert (state.cache_read_tokens, state.cache_creation_tokens) == (9_000, 400)
+    assert state.total_cost_usd == pytest.approx(0.0123)

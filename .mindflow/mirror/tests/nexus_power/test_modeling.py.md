@@ -4,6 +4,19 @@ last_verified: 2026-12-02
 stub: false
 ---
 
+## 2026-12-02 — 命中率分母与负数告警
+
+`test_cache_hit_rate_divides_by_the_whole_prompt`（分母退回 input+read 即红）、
+`test_usage_extraction_warns_when_prompt_tokens_excludes_cache`（loguru sink 收 warning；干净输入不告警）。
+
+## 2026-12-02 — usage 走真 litellm 流式解析
+
+`test_real_litellm_usage_lands_in_disjoint_buckets`：两条路由各用 httpx MockTransport 回放一段 SSE，经
+`LitellmClient` → litellm 1.94 自己的解析器 → `_extract_usage`，断言桶互斥、`context_tokens` 为整段 prompt。
+不 mock litellm：错误正出在对 litellm 词汇的假设上。`test_proactive_compaction_reads_the_whole_prompt_not_its_uncached_share`
+用真 TurnLedger + ToolResultPruner 锁住压缩阈值看整段 prompt。旧夹具里「Anthropic 风格 prompt_tokens 不含缓存」
+的期望值已按 litellm 实际词汇改正。
+
 ## 2026-12-02 — Anthropic 线上的前缀复用用真 litellm 验
 
 `test_anthropic_wire_caches_the_history_and_keeps_the_tail_last`：真 projector（带可变尾巴）→ 真

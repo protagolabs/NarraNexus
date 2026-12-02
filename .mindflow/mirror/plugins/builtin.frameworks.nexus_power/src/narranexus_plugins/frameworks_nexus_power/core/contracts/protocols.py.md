@@ -4,6 +4,12 @@ last_verified: 2026-12-02
 stub: false
 ---
 
+## 2026-12-02 — `LedgerView.last_input_tokens` → `last_context_tokens`
+
+返回上一步整段 prompt（`Usage.context_tokens`，含缓存部分），不是 `Usage.input_tokens`（未缓存部分）。旧名与新语义
+对不上，正是这次 bug 的来源，所以直接改名（铁律 #2，不留兼容别名）；仓内读者 compaction / loop 输出钳制 /
+assembly 的 `context_status` 一并改，仓外无读者。
+
 ## 2026-12-02 — ContextProjector 的尾巴契约写进协议
 
 投影末尾连续的 `role: system` 段就是本步尾巴（计划、回复规则等每步重渲的状态），且只能是尾巴：缓存规划不在它上面

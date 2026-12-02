@@ -542,7 +542,7 @@ class NexusPowerLoop:
             # carries every earlier turn — so take whichever is larger.
             floor_multiplier=self._truncation_floor_multiplier,
             input_tokens_estimate=max(
-                self._ledger.last_input_tokens(), estimate_message_tokens(messages)
+                self._ledger.last_context_tokens(), estimate_message_tokens(messages)
             ),
         )
 

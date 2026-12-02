@@ -114,10 +114,15 @@ class Usage:
     and the cost-transparency surface.
     """
 
-    input_tokens: int = 0
+    input_tokens: int = 0  # uncached share only; the cache buckets are disjoint
     output_tokens: int = 0
     cache_read_tokens: int = 0
     cache_creation_tokens: int = 0
+
+    @property
+    def context_tokens(self) -> int:
+        """The whole prompt, cached or not — what fills the context window."""
+        return self.input_tokens + self.cache_read_tokens + self.cache_creation_tokens
 
     def __add__(self, other: "Usage") -> "Usage":
         if not isinstance(other, Usage):

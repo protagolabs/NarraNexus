@@ -1,8 +1,13 @@
 ---
 code_file: plugins/builtin.frameworks.nexus_power/src/narranexus_plugins/frameworks_nexus_power/core/_nexus_power_impl/session/turn_ledger.py
-last_verified: 2026-09-24
+last_verified: 2026-12-02
 stub: false
 ---
+
+## 2026-12-02 — 记录整段 prompt 而非未缓存部分
+
+`done` 事件把 `usage.context_tokens` 记下，经 `last_context_tokens()` 读出（原名 `last_input_tokens`，名字随语义改掉，不留别名）。原来记 `usage.input_tokens`（只含未命中缓存
+的部分），缓存打得越好，ToolResultPruner 的 75% 窗口阈值越晚（或永不）触发，loop 的输出钳制也低估输入。
 
 ## 2026-09-24 浏览器视觉输入
 

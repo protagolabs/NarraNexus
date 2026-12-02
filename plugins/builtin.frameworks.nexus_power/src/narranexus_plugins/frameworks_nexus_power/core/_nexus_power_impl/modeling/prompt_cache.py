@@ -73,7 +73,7 @@ def plan_cache(
 
 def cache_hit_metrics(total: Usage) -> dict[str, Any]:
     """Cache economics from real usage (consumed by cost transparency)."""
-    denominator = total.input_tokens + total.cache_read_tokens
+    denominator = total.context_tokens
     hit_rate = (total.cache_read_tokens / denominator) if denominator else 0.0
     return {
         "cache_read_tokens": total.cache_read_tokens,
