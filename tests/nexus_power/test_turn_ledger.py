@@ -110,7 +110,7 @@ def test_usage_accumulates_across_steps():
     ledger.record_model_event(_done(200, 20))
     total = ledger.total_usage()
     assert (total.input_tokens, total.output_tokens) == (300, 30)
-    assert ledger.last_input_tokens() == 200
+    assert ledger.last_context_tokens() == 200
 
     done = ledger.close_turn(EndReason.NO_MORE_ACTIONS, model="m1")
     assert done.type == TYPE_TURN_DONE

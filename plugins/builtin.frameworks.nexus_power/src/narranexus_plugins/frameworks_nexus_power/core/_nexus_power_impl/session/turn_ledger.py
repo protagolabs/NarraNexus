@@ -68,7 +68,7 @@ class TurnLedger:
         self._seq = (max((e.seq for e in self._entries), default=-1)) + 1
         self._open: dict[str, ToolCall] = {}
         self._usage = Usage()
-        self._last_input_tokens = 0
+        self._last_context_tokens = 0
         self._steps = 0
         # Projection state: provider messages appended this turn, plus the
         # seq -> message-index map compaction substitution keys off.
@@ -127,8 +127,8 @@ class TurnLedger:
             if not isinstance(usage, Usage):
                 usage = Usage(**dict(usage))
             self._usage = self._usage + usage
-            if usage.input_tokens:
-                self._last_input_tokens = usage.input_tokens
+            if usage.context_tokens:
+                self._last_context_tokens = usage.context_tokens
             self._fold_step_message()
             self._steps += 1
             return [
@@ -325,8 +325,8 @@ class TurnLedger:
     def total_usage(self) -> Usage:
         return self._usage
 
-    def last_input_tokens(self) -> int:
-        return self._last_input_tokens
+    def last_context_tokens(self) -> int:
+        return self._last_context_tokens
 
     def num_steps(self) -> int:
         return self._steps

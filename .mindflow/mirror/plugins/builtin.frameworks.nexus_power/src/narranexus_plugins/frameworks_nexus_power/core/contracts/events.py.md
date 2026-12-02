@@ -1,8 +1,14 @@
 ---
 code_file: plugins/builtin.frameworks.nexus_power/src/narranexus_plugins/frameworks_nexus_power/core/contracts/events.py
-last_verified: 2026-09-03
+last_verified: 2026-12-02
 stub: false
 ---
+
+## 2026-12-02 — `Usage.context_tokens`
+
+四个桶互斥：`input_tokens` 只是未命中缓存的那部分。占了多少上下文窗口要看整段 prompt =
+input + cache_read + cache_creation，即 `context_tokens`。压缩触发、输出钳制、缓存命中率分母都读它；
+拿 `input_tokens` 比窗口，缓存命中率越高压缩越晚（OpenAI 路由实测复现）。
 
 ## 2026-09-03（插件平台批 1）— 事件常量改从 `narranexus.contracts.agent_events` import
 

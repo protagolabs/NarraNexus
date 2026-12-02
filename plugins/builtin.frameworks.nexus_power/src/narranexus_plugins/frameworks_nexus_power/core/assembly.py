@@ -327,7 +327,7 @@ async def run_turn_events(
         total = ledger.total_usage()
         return {
             "steps": ledger.num_steps(),
-            "input_tokens_last_step": ledger.last_input_tokens(),
+            "context_tokens_last_step": ledger.last_context_tokens(),
             "context_window": profile.context_window,
             "total": total.as_legacy_dict(),
             **cache_hit_metrics(total),

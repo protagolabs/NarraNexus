@@ -1,8 +1,13 @@
 ---
 code_file: plugins/builtin.frameworks.nexus_power/src/narranexus_plugins/frameworks_nexus_power/core/assembly.py
-last_verified: 2026-09-08
+last_verified: 2026-12-02
 stub: false
 ---
+
+## 2026-12-02 — `context_status` 键名 `input_tokens_last_step` → `context_tokens_last_step`
+
+值来自 `ledger.last_context_tokens()`：上一步整段 prompt（含缓存部分），与同一输出里的 `context_window` 可直接比较。
+旧键名暗示「未缓存的输入」，与值不符。只有模型读这个工具输出，平台/前端无读者。
 
 ## 2026-09-08 — `mcp_spec_from_config`：两处 dict→spec 收成一个
 
