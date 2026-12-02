@@ -1,8 +1,14 @@
 ---
 code_file: plugins/builtin.frameworks.nexus_power/src/narranexus_plugins/frameworks_nexus_power/core/_nexus_power_impl/modeling/projector.py
-last_verified: 2026-09-24
+last_verified: 2026-12-02
 stub: false
 ---
+
+## 2026-12-02 — `conversation_end`：尾巴边界的唯一定义
+
+本类追加的每步尾巴是末尾连续的 system 段。「对话在哪结束、尾巴从哪开始」放在生产者旁边，由 `conversation_end`
+给出；[[prompt_cache]]（历史断点）、[[model_client]]（Anthropic 方言改角色）都调它，不各自手写这条约定。
+尾巴可能为空（静默 turn 没有计划/来源/回复工具时），此时返回值就是 `len(messages)`。
 
 ## 2026-09-24 浏览器视觉输入
 

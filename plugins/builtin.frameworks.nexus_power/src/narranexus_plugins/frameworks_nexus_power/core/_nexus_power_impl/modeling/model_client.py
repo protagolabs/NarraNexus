@@ -31,6 +31,9 @@ from narranexus_plugins.frameworks_nexus_power.core._nexus_power_impl.modeling.a
 from narranexus_plugins.frameworks_nexus_power.core._nexus_power_impl.modeling.profiles import (
     requested_max_tokens,
 )
+from narranexus_plugins.frameworks_nexus_power.core._nexus_power_impl.modeling.projector import (
+    conversation_end,
+)
 from narranexus_plugins.frameworks_nexus_power.core.contracts.model import (
     ModelEvent,
     ModelRequest,
@@ -210,19 +213,22 @@ class LiteLLMModelClient:
     # -- dialect application ------------------------------------------
 
     def _apply_cache_plan(self, request: ModelRequest) -> list[ProviderMessage]:
-        """Inject Anthropic-style cache_control at planned breakpoints."""
-        if (
-            self.profile.cache_style != "breakpoints"
-            or not request.cache_plan.breakpoint_indices
-        ):
+        """Anthropic dialect: keep the per-step tail in place, then inject
+        cache_control at planned breakpoints."""
+        if self.profile.cache_style != "breakpoints":
             return request.messages
-        marked = [dict(m) for m in request.messages]
+        marked = _tail_as_user([dict(m) for m in request.messages])
         for index in request.cache_plan.breakpoint_indices:
             if not 0 <= index < len(marked):
                 continue
             message = marked[index]
             content = message.get("content")
-            if isinstance(content, str):
+            if isinstance(content, str) and message.get("role") == "tool":
+                # litellm moves a message-level marker onto the tool_result
+                # block and keeps the string content, so this message's
+                # bytes match the next step's, where it is no longer marked.
+                message["cache_control"] = {"type": "ephemeral"}
+            elif isinstance(content, str):
                 message["content"] = [
                     {
                         "type": "text",
@@ -331,6 +337,33 @@ class AnthropicDirectClient:
             "LiteLLMModelClient unless a measured dialect failure says otherwise"
         )
         yield  # pragma: no cover - makes this an async generator
+
+
+def _tail_as_user(messages: list[ProviderMessage]) -> list[ProviderMessage]:
+    """Re-role the projector's per-step tail as a tagged user message.
+
+    The Anthropic Messages API has no in-conversation system role, so
+    litellm hoists EVERY system message into the top-level ``system``
+    field, ahead of all messages — on every anthropic-protocol endpoint,
+    whatever model it serves. The tail would land before the history:
+    each change to it (a plan update) shifts the cached prefix, no
+    breakpoint can cover the conversation, and the reply rule ends up as
+    far from the generation point as it can be. As a user message it stays
+    after the history; litellm merges it into a preceding user turn (the
+    user's own message at step 0), so a fixed tag, not the role, marks it
+    as platform text. An all-system list is the leading block, not a tail.
+    """
+    end = conversation_end(messages)
+    if end:
+        for message in messages[end:]:
+            content = message.get("content")
+            message["role"] = "user"
+            if isinstance(content, str):
+                message["content"] = f"{_TAIL_OPEN}\n{content}\n{_TAIL_CLOSE}"
+    return messages
+
+
+_TAIL_OPEN, _TAIL_CLOSE = "<system-reminder>", "</system-reminder>"
 
 
 def _arguments_joiner(joiners: dict[int, SurrogateJoiner], index: int) -> SurrogateJoiner:

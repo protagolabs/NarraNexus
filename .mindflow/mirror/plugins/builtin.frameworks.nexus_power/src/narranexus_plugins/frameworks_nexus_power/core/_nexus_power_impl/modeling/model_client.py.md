@@ -1,8 +1,31 @@
 ---
 code_file: plugins/builtin.frameworks.nexus_power/src/narranexus_plugins/frameworks_nexus_power/core/_nexus_power_impl/modeling/model_client.py
-last_verified: 2026-09-11
+last_verified: 2026-12-02
 stub: false
 ---
+
+## 2026-12-02 — Anthropic 方言：尾巴留在历史之后，断点字节稳定
+
+离线实测（litellm 1.94 `AnthropicConfig.transform_request`）：litellm 把**所有** `role: system` 消息搬进顶层
+`system` 字段、排在全部 messages 之前。projector 的每步尾巴原是末尾 system 消息，于是在线上落到历史之前，
+还带着第二枚断点——messages 里一个断点都没有，同一回合内每一步都按全价重读整段历史；计划一更新，
+连 system 段之后的前缀都变。回复规则也离生成点最远，和它放在尾巴的初衷相反。
+
+`_apply_cache_plan`（只在 `cache_style == "breakpoints"` 下生效）先经 `_tail_as_user` 把尾巴改成 user，再打断点。
+`cache_style` 由 [[profiles]] 按**协议**（provider 先匹配）决定，所以这对**所有 anthropic 协议端点**生效，不只是 Claude：
+NetMind 免费档卡片用 anthropic 协议跑 DeepSeek/Qwen/MiMo，同样走 litellm 的 anthropic 路由、同样被搬运。
+OpenAI 协议不改：尾巴本来就在最后，自动前缀缓存不受影响。
+
+尾巴的边界由 [[projector]] 的 `conversation_end` 定义（末尾连续 system 段），`plan_cache` 与这里共用，
+不各自手写。改成 user 后 litellm 会把它并进前一个 user 轮——第 0 步就是用户自己的消息，角色不再区分平台规则与
+用户原文，所以尾巴包在固定的 `<system-reminder>…</system-reminder>` 标签里（尾巴内容本身没有固定分隔符；
+claude_code 的 `append_reply_reminder` 用 `---` 分隔，是同一问题的先例）。标签只在这个方言加：OpenAI 协议下
+尾巴仍是独立的 system 消息，角色本身就是边界。
+
+tool 消息的字符串内容改用消息级 `cache_control`：litellm 把它挪到 tool_result 块上、内容仍是字符串，
+下一步这条消息不再带断点时字节不变。原来改成 `[{"type": "text", ...}]` 块，下一步又回到字符串，同一条
+历史在相邻两步的线上字节不同。由 `test_anthropic_wire_caches_the_history_and_keeps_the_tail_last` 锁定
+（真 litellm 变换，三步、中途改计划，断言第 N 步缓存前缀是第 N+1 步的字节前缀）。
 
 ## 2026-09-10（B-03）— `max_tokens` 取自 `requested_max_tokens`
 

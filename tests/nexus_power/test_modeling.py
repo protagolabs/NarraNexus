@@ -432,6 +432,122 @@ def test_cache_plan_breakpoints_only_for_breakpoint_dialects():
     assert plan_cache(messages, resolve_profile("deepseek", None)) == CachePlan()
 
 
+def test_history_breakpoint_skips_the_per_step_tail():
+    """The projector's per-step tail is a trailing system message; the
+    history breakpoint belongs on the last message BEFORE it."""
+    messages = [
+        {"role": "system", "content": "stable"},
+        {"role": "user", "content": "task"},
+        {"role": "assistant", "content": "ok"},
+        {"role": "system", "content": "plan + reply rule"},
+    ]
+    assert plan_cache(messages, resolve_profile("claude", "anthropic")).breakpoint_indices == (0, 2)
+
+
+def _anthropic_wire(messages, profile):
+    """What litellm (the pinned version, offline) puts on the Anthropic wire
+    for one NexusPower step: planned breakpoints applied by the real client,
+    then litellm's own Messages-API transformation."""
+    import copy
+
+    from litellm.llms.anthropic.chat.transformation import AnthropicConfig
+
+    request = ModelRequest(
+        messages=messages, tools=[], params=ModelParams(model="claude-x"),
+        cache_plan=plan_cache(messages, profile),
+    )
+    marked = LiteLLMModelClient(profile, client=None)._apply_cache_plan(request)
+    return AnthropicConfig().transform_request(
+        "claude-x", copy.deepcopy(marked), {"max_tokens": 64}, {}, {}
+    )
+
+
+def _prefix_blocks(body):
+    """The cached-prefix order Anthropic hashes (system, then messages),
+    one entry per content block; the breakpoint marker itself is not part
+    of the content, so it is reported separately."""
+    blocks, marked = [], []
+    entries = [("system", b) for b in body.get("system") or []] + [
+        (m["role"], b) for m in body["messages"] for b in m["content"]
+    ]
+    for role, block in entries:
+        # A tool message's marker rides its nested content (tool_result).
+        nested = block.get("content") if isinstance(block.get("content"), list) else []
+        if "cache_control" in block or any("cache_control" in n for n in nested):
+            marked.append(len(blocks))
+        bare = {k: v for k, v in block.items() if k != "cache_control"}
+        if nested:
+            bare["content"] = [{k: v for k, v in n.items() if k != "cache_control"} for n in nested]
+        blocks.append((role, json.dumps(bare)))
+    return blocks, marked
+
+
+def test_anthropic_wire_caches_the_history_and_keeps_the_tail_last():
+    """Step-to-step prefix reuse within a turn, checked on the real wire.
+
+    litellm hoists every ``role: system`` message into the top-level
+    ``system`` field. Left as a system message, the per-step tail landed
+    there (ahead of the whole history) and carried the second breakpoint,
+    so no breakpoint ever covered the conversation and every plan update
+    shifted the cached prefix. The history breakpoint must sit on the last
+    history block, the tail must stay at the generation point, and the
+    prefix step N cached must be a byte-prefix of step N+1 even when the
+    tail changes between them."""
+    from narranexus_plugins.frameworks_nexus_power.core._nexus_power_impl.modeling.projector import (
+        PassthroughProjector,
+    )
+
+    profile = resolve_profile("claude-x", "anthropic")
+    tail = {"text": "plan v1"}
+    history: list = []
+    ledger = type("L", (), {"provider_messages": lambda self: list(history)})()
+    projector = PassthroughProjector(
+        [{"role": "system", "content": "stable"}, {"role": "user", "content": "task"}],
+        lambda: tail["text"],
+    )
+
+    def advance(i):
+        history.extend([
+            {"role": "assistant", "content": None, "tool_calls": [{
+                "id": f"c{i}", "type": "function",
+                "function": {"name": "t", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": f"c{i}", "content": f"result {i}"},
+        ])
+
+    steps = []
+    for i in range(3):
+        if i:
+            advance(i)
+        if i == 2:
+            tail["text"] = "plan v2"  # the agent updated its plan
+        steps.append(_prefix_blocks(_anthropic_wire(projector.project(ledger, profile), profile)))
+
+    for (blocks, marked), (next_blocks, _) in zip(steps, steps[1:]):
+        role, last = blocks[-1]
+        # The tail is last, and tagged: at step 0 it merges into the user's
+        # own message, so the role no longer separates it from user text.
+        text = json.loads(last)["text"]
+        assert role == "user" and text.startswith("<system-reminder>\nplan v")
+        assert text.endswith("</system-reminder>")
+        history_end = len(blocks) - 2  # the block just before the tail
+        assert marked[-1] == history_end  # the history breakpoint covers it all
+        assert next_blocks[: history_end + 1] == blocks[: history_end + 1]
+
+
+def test_openai_route_keeps_the_tail_as_a_trailing_system_message():
+    """Automatic prefix caching needs nothing moved: the tail is already
+    last, so the dialect rewrite must stay Anthropic-only."""
+    profile = resolve_profile("gpt-4.1", "openai")
+    messages = [
+        {"role": "system", "content": "stable"},
+        {"role": "user", "content": "task"},
+        {"role": "system", "content": "plan"},
+    ]
+    request = ModelRequest(messages=messages, tools=[], params=ModelParams(model="gpt-4.1"),
+                           cache_plan=plan_cache(messages, profile))
+    assert LiteLLMModelClient(profile, client=None)._apply_cache_plan(request) == messages
+
+
 class _FakeLitellm:
     """Replays canned chunk dicts like LitellmClient would."""
 

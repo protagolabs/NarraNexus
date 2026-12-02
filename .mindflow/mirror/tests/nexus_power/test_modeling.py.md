@@ -1,8 +1,16 @@
 ---
 code_file: tests/nexus_power/test_modeling.py
-last_verified: 2026-09-11
+last_verified: 2026-12-02
 stub: false
 ---
+
+## 2026-12-02 — Anthropic 线上的前缀复用用真 litellm 验
+
+`test_anthropic_wire_caches_the_history_and_keeps_the_tail_last`：真 projector（带可变尾巴）→ 真
+`plan_cache` → 真 `_apply_cache_plan` → litellm 自己的 `AnthropicConfig.transform_request`（离线），跑三步、
+第三步前改计划。断言尾巴是线上最后一块（user）、历史断点落在尾巴前一块、第 N 步缓存前缀（去掉断点标记后）
+是第 N+1 步的字节前缀。故意不 mock litellm：bug 正出在 litellm 搬运 system 消息的行为上。另有
+`test_history_breakpoint_skips_the_per_step_tail`（纯函数）与 OpenAI 路由不改写的负例。
 
 ## 2026-09-10（B-03）— 思考地板、clamp 顺序、`floor_multiplier`
 

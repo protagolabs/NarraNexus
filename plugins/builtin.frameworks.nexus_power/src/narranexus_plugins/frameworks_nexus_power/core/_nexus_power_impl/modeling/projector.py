@@ -71,6 +71,20 @@ class PassthroughProjector:
         return _project_tool_images(projected)
 
 
+def conversation_end(messages: list[ProviderMessage]) -> int:
+    """Index just past the last non-system message (0 if there is none).
+
+    The per-step tail this projector appends is the trailing run of system
+    messages; it rides AFTER the conversation, not in it. Every reader of
+    that convention (cache planning, the Anthropic dialect, the loop's
+    continuation repair) goes through here.
+    """
+    end = len(messages)
+    while end and messages[end - 1].get("role") == "system":
+        end -= 1
+    return end
+
+
 def _project_tool_images(messages: list[ProviderMessage]) -> list[ProviderMessage]:
     """Put tool images in a user image message after the entire tool-result batch.
 
