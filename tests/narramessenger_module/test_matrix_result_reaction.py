@@ -243,7 +243,8 @@ def _platform_reply(text: str = "platform said this"):
 
 
 FATAL = "fatal"
-NON_FATAL = ["recoverable", "recovered", "recovered_after_reply"]
+# Read from the collector, so a severity added there is covered here too.
+NON_FATAL = list(RunCollection._NON_FATAL_SEVERITIES)
 
 
 def _error_event(severity: str = FATAL):
