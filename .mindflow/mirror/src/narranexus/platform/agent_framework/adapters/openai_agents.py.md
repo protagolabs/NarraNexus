@@ -1,8 +1,37 @@
 ---
 code_file: src/narranexus/platform/agent_framework/adapters/openai_agents.py
-last_verified: 2026-10-29
+last_verified: 2026-12-03
 stub: false
 ---
+
+## 2026-12-03 — Agents SDK 首轮容忍外层代码围栏（`_fence_tolerant_output_schema_cls`）
+
+dev 日志 2026-11-26..12-03：helper Agents SDK 首轮校验失败 9 次，9 次的阶梯重试全部解析成功；其中 5 次是
+完整对象后面多一个 ``` 围栏（pydantic `json_invalid: trailing characters`）。SDK 对回复原文直接校验、
+不认围栏，于是每次白付一整次阶梯调用。
+
+`_try_agents_sdk` 现在给 Agent 传 `_fence_tolerant_output_schema_cls()(output_type)`——`AgentOutputSchema`
+子类，请求（strict `json_schema` response_format）不变，只改回复校验：
+
+- 先照旧调 SDK 自己的 `validate_json`。
+- 失败后由 `_strip_outer_code_fence` 去掉**至多一行**开头围栏和/或结尾的一个 ```，连同外围空白。开头围栏行：
+  回复最前面可以有空白（含换行），然后是 ``` 或 ```json（json 大小写不敏感，前后可有空格 / 制表符），以 LF 或
+  CRLF 结束。剩余部分必须整段 `json.loads` 成功（一个完整 JSON 文档，前后无多余内容；嵌套深到 `json.loads`
+  抛 `RecursionError` 也算不成功），否则不做第二次校验。文档内部一字不动（字符串值里的 ``` 原样保留）。
+- 剩余部分是完整文档时才交给 SDK 的 `validate_json` 第二次校验（同一个 type adapter、同样 strict）。若这次
+  也失败（SDK 以同样内容再设一次 span error），抛出的是**第一次的原异常**，类型、消息、cause 与没有这个钩子
+  时相同，`llm_function` 的处理与以前一样（INFO 后落阶梯重试一次）。
+- 去围栏成功时每进程每个输出类型打一条 INFO，不含模型原文。
+
+刻意**不**恢复的形状（仍首轮失败、走原有的一次重试）：截断的回复（评审实测：30 实体回复被截断时，
+"取第一个平衡对象"会把它校验成 0 实体的空结果）、示例对象 + 答案、两个拼接对象、prose / `<think>` 包裹、
+`[对象]`、JSON 字符串包着的 JSON、围栏后面还有 prose。只用 SDK 公开接口（`validate_json` / `name()`），
+不读 `_is_wrapped` / `_strict_json_schema` / `_type_adapter`。类在首次调用时构建（`functools.cache`），
+`agents` 仍不在模块导入期加载。阶梯路径、两个 Claude helper 客户端及其日志、异常、修复提示均未改动。
+
+测试：`tests/agent_framework/test_helper_sdk_fenced_reply.py`。接受 / 拒绝的形状、strict、截断回复经 `llm_function`
+驱动真实 Agents SDK runner + 假 chat-completions 客户端，按调用次数判定（1 = 首轮接受，2 = 首轮失败后重试）；
+"失败抛原异常"和"非完整文档不做第二次校验"直接对 schema 钩子断言。
 
 ## 2026-10-29 — `build_helper_openai_client`：helper AsyncOpenAI 的唯一构建点
 
