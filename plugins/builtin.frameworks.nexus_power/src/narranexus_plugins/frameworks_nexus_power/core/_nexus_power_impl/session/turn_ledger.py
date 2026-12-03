@@ -317,7 +317,6 @@ class TurnLedger:
         *,
         model: str,
         structured_output: Any = None,
-        cost_usd: float | None = None,
         continuations: int = 0,
         empty_continuations: int = 0,
     ) -> LoopEvent:
@@ -336,7 +335,6 @@ class TurnLedger:
                 "model": model,
                 "num_steps": self._steps,
                 "structured_output": structured_output,
-                "cost_usd": cost_usd,
                 "continuations": continuations,
                 "empty_continuations": empty_continuations,
             },

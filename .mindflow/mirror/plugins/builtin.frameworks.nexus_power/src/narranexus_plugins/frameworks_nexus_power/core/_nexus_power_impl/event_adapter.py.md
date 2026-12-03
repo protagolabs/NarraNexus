@@ -1,8 +1,13 @@
 ---
 code_file: plugins/builtin.frameworks.nexus_power/src/narranexus_plugins/frameworks_nexus_power/core/_nexus_power_impl/event_adapter.py
-last_verified: 2026-09-11
+last_verified: 2026-12-02
 stub: false
 ---
+
+## 2026-12-02 — `response.done` 不带 `total_cost_usd`
+
+loop 不再定价（[[loop]] 同日条目），所以 turn_done→response.done 只给双词汇 usage、model、stop_reason、num_turns；平台的
+`record_cost` 拿不到框架报价，就按自己的价目表从 usage 算。
 
 ## 2026-09-11 — `output_truncated` 映成 `OUTPUT_BUDGET_EXHAUSTED_ERROR_TYPE`
 

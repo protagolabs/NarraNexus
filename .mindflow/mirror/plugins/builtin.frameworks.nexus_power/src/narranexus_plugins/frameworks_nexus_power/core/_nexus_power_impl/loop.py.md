@@ -4,6 +4,12 @@ last_verified: 2026-12-02
 stub: false
 ---
 
+## 2026-12-02 — `_close` 不再给 turn 定价
+
+`turn_done` 只带 usage 和 model，平台用自己的价目表算钱（与 codex 等不报价的框架同一条路）。原来这里按 runner 进程里的
+litellm 价目表算 `cost_usd`，平台又优先采用它；而 runner 钉的是 litellm 内置的价目表（executor 不联网拉表，见 [[runner]]），
+平台进程默认用联网拉到的那份（拉不到才回落内置表），于是 NexusPower 的账按另一张、更旧的表记（DeepSeek-V4-Pro $0.435/$0.87 对 $1.32/$3.96 每百万 token）。
+
 ## 2026-12-02 — 吐过文本后断掉的流：续写，不重放
 
 流已经吐出文本、随后中途断开（litellm `MidStreamFallbackError`）或卡住读超时，被 `StepRetry` 重试时，原来是丢掉这次尝试、从头

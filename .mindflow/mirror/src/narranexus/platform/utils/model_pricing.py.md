@@ -1,10 +1,15 @@
 ---
 code_file: src/narranexus/platform/utils/model_pricing.py
-last_verified: 2026-11-26
+last_verified: 2026-12-02
 stub: false
 ---
 
 # model_pricing.py — 每 token 美元定价的唯一解析点
+
+## 2026-12-02 — nexus_power 不再自己定价
+
+nexus_power 的 `price_usage` 已删除（[[model_client]] 同日条目）：NexusPower 的 turn 由平台 `record_cost` 用本模块定价，
+与其他框架同一张表。下面 2026-08-03 条目里「`price_usage` 留在 nexus_power」已不成立。
 
 ## 2026-08-03 — 收成仓库唯一的价格解析器（review #227）
 

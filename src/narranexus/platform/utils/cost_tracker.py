@@ -271,7 +271,9 @@ async def record_cost(
         model: Model identifier
         input_tokens: Input token count
         output_tokens: Output token count
-        sdk_cost_usd: SDK-calculated cost (used as fallback when model is unknown)
+        sdk_cost_usd: Cost reported by the framework itself (today only the
+            Claude SDK). When positive it is used INSTEAD of the price table;
+            None or 0 means the table prices the tokens.
         cache_read_tokens: Prompt-cache read tokens (defaults keep existing
             callers untouched; only agent_loop reports these today)
         cache_creation_tokens: Prompt-cache write tokens

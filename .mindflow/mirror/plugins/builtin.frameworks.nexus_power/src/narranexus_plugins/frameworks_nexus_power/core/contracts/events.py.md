@@ -4,6 +4,10 @@ last_verified: 2026-12-02
 stub: false
 ---
 
+## 2026-12-02 — `TurnDonePayload` 去掉 `cost_usd`
+
+turn 的钱由平台按 usage 算（[[loop]] 同日条目），turn_done（以及每回合 NDJSON 日志里的那一行）不再带 runner 侧的价格。
+
 ## 2026-12-02 — `continuations` 也计断流续写；新增 `empty_continuations`
 
 `turn_done.continuations` 现在是本 turn loop 决定续写的次数：输出上限切断的续写，加上流吐过文本后断掉、重试时的续写（[[loop]]）。

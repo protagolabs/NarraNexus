@@ -704,18 +704,15 @@ class NexusPowerLoop:
 
     async def _close(self, reason: EndReason) -> LoopEvent:
         self._closed = True
-        # Price the turn here: a self-driven loop must report its own
-        # cost or every turn shows $0 on the platform's cost surface
-        # (the claude CLI reports its own; nobody reports ours).
-        model = self._a.params.model
-        try:
-            cost = self._a.model.estimate_cost_usd(self._ledger.total_usage(), model)
-        except Exception as exc:  # noqa: BLE001 - pricing never breaks a turn
-            logger.warning(f"cost estimation failed: {exc}")
-            cost = None
+        # No price here: turn_done carries usage + model and the platform
+        # prices them with its own table, as it does for every framework that
+        # reports no cost. The runner's litellm table is the bundled one (no
+        # network fetch from the executor), so a price computed here would be
+        # a second, staler price source.
         return await self._log(
             self._ledger.close_turn(
-                reason, model=model, cost_usd=cost, continuations=self._continuations,
+                reason, model=self._a.params.model,
+                continuations=self._continuations,
                 empty_continuations=self._empty_continuations,
             )
         )

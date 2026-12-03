@@ -184,8 +184,9 @@ def test_litellm_failure_degrades_to_unknown_instead_of_raising(monkeypatch):
 # Both halves come from the 2026-08-03 review. nexus_power carried a second
 # implementation whose RULES matched this module line for line but whose id
 # handling did not, so one model id could be priced on one ledger and booked at
-# $0 on the other. These pin the merged behaviour so the split cannot come back
-# quietly.
+# $0 on the other. Since 2026-12-02 nexus_power prices nothing itself (the
+# platform prices its usage, tests/nexus_power/test_turn_cost_single_price_source),
+# so this module is the only resolver left.
 #
 # The RULE tests run against a fake table on purpose. Asserting against the real
 # litellm map made them report "upstream changed" as "the resolver is broken":
@@ -265,37 +266,6 @@ def test_the_real_upstream_table_is_actually_wired_up():
     assert price is not None
     assert price.input_per_token > 0
     assert price.output_per_token > 0
-
-
-def test_nexus_power_prices_through_this_module(fake_table):
-    """price_usage is arithmetic; resolution belongs to exactly one place.
-
-    Asserted behaviourally rather than by inspecting imports: the two used to
-    disagree on ids, and agreeing on THIS id is what the merge bought.
-    """
-    from narranexus_plugins.frameworks_nexus_power.core._nexus_power_impl.modeling.model_client import (  # noqa: E501
-        Usage,
-        price_usage,
-    )
-
-    usage = Usage(input_tokens=1000, output_tokens=100)
-    assert price_usage(usage, "vendor/model-x") == pytest.approx(
-        1000 * 3e-07 + 100 * 6e-07
-    )
-
-
-def test_an_unknown_model_is_unknown_on_both_ledgers(fake_table):
-    """The other direction of the same agreement."""
-    from narranexus_plugins.frameworks_nexus_power.core._nexus_power_impl.modeling.model_client import (  # noqa: E501
-        Usage,
-        price_usage,
-    )
-
-    assert price_for("nobody/knows-this") is None
-    assert (
-        price_usage(Usage(input_tokens=10, output_tokens=10), "nobody/knows-this")
-        is None
-    )
 
 
 def test_pricing_does_not_import_litellm_directly():

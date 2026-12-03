@@ -713,9 +713,6 @@ class _ScriptedModel:
         self.profile = ProviderProfile(name="fake", context_window=100_000)
         self.requests = []
 
-    def estimate_cost_usd(self, usage, model):
-        return 0.0
-
     async def stream_step(self, request):
         self.requests.append(request)
         for event in self._steps.pop(0):

@@ -243,9 +243,6 @@ class LiteLLMModelClient:
             kind="done", payload={"stop_reason": stop_reason, "usage": usage}
         )
 
-    def estimate_cost_usd(self, usage: Usage, model: str) -> float | None:
-        return price_usage(usage, model)
-
     # -- dialect application ------------------------------------------
 
     def _wire_messages(self, request: ModelRequest, route: Route) -> list[ProviderMessage]:
@@ -368,10 +365,6 @@ class AnthropicDirectClient:
 
     def __init__(self, profile: ProviderProfile) -> None:
         self.profile = profile
-
-    def estimate_cost_usd(self, usage: Usage, model: str) -> float | None:
-        """Pricing is provider-independent — same map as everyone else."""
-        return price_usage(usage, model)
 
     async def stream_step(self, request: ModelRequest) -> AsyncIterator[ModelEvent]:
         raise NotImplementedError(
@@ -672,43 +665,3 @@ def _extract_usage(raw: Any) -> Usage | None:
         cache_creation_tokens=cache_creation,
     )
 
-
-def price_usage(usage: Usage, model: str) -> float | None:
-    """Price a turn: buckets x the resolved per-token rates.
-
-    Price RESOLUTION lives in ``utils/model_pricing`` — the repo's single
-    resolver — and this function is only the arithmetic on top. It used to
-    carry its own ``_price_row`` whose rules matched that module line for line
-    (input/output rates, cache read and write falling back to the input rate,
-    unknown model -> None) but whose id handling did NOT: it folded case and
-    stripped route prefixes where the other did neither, so ``minimax/minimax-
-    m2.5`` was priced on this ledger and booked at $0 on the other. Two
-    implementations of one rule are how that happens; the tolerant id handling
-    was the correct half and moved into the resolver (2026-08-03 review).
-
-    Unknown model -> None, which the platform records as "no price available"
-    rather than a confidently wrong number.
-    """
-    from narranexus.platform.utils.model_pricing import price_for
-
-    price = price_for(model)
-    if price is None:
-        return None
-    # A cache bucket with no published rate is priced at the normal input rate,
-    # never at zero: an un-priced cache read is still a real, billed read.
-    cache_read_rate = (
-        price.cache_read_per_token
-        if price.cache_read_per_token is not None
-        else price.input_per_token
-    )
-    cache_write_rate = (
-        price.cache_write_per_token
-        if price.cache_write_per_token is not None
-        else price.input_per_token
-    )
-    return (
-        usage.input_tokens * price.input_per_token
-        + usage.output_tokens * price.output_per_token
-        + usage.cache_read_tokens * cache_read_rate
-        + usage.cache_creation_tokens * cache_write_rate
-    )

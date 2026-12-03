@@ -4,6 +4,11 @@ last_verified: 2026-12-02
 stub: false
 ---
 
+## 2026-12-02 — `price_usage` / `estimate_cost_usd` 删除
+
+本文件不再定价：loop 不在 turn_done 里报价，平台的 `record_cost` 按自己的价目表（[[model_pricing]] + `calculate_cost`，
+桶的算法与原 `price_usage` 一致）从 usage 算。下面旧条目里提到的 `price_usage` 已不存在。
+
 ## 2026-12-02 — 未缓存部分算出负数时告警
 
 `input_tokens` 仍按 0 截断，但 `prompt - cache_read - cache_creation < 0` 时打 warning：那说明某个 provider（或一次
