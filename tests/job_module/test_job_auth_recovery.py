@@ -63,6 +63,29 @@ def test_is_auth_failure_false_for_success_and_transient():
     assert not _is_auth_failure({"success": False, "error_type": "ConnectionError", "error": "boom"})
 
 
+@pytest.mark.parametrize("error", [
+    "Error code: 401 - {'error': {'message': 'Incorrect API key provided'}}",
+    "Error code: 401",
+    'API Error: 401 {"error":{"message":"bad key"}}',
+    "HTTP 401",
+])
+def test_is_auth_failure_reads_a_401_status_code(error):
+    assert _is_auth_failure({"success": False, "error_type": "RuntimeError", "error": error})
+
+
+@pytest.mark.parametrize("error", [
+    "Client error '409 Conflict' for url 'http://127.0.0.1:54012/v1/chat/completions'",
+    "usage limit reached|1774015401",
+    "tool output truncated after 1401 tokens",
+    "request req-a4011f failed validation",
+])
+def test_is_auth_failure_ignores_401_inside_a_longer_number(error):
+    """A port, an epoch timestamp, a token count or a request id that happens
+    to contain "401" is not a dead credential: matched as a bare substring it
+    paused the job and told the owner to reconfigure a working provider."""
+    assert not _is_auth_failure({"success": False, "error_type": "RuntimeError", "error": error})
+
+
 # ── Fix 1: auth failure pauses (recoverable), never terminal FAILED ────────────
 
 @pytest.mark.asyncio

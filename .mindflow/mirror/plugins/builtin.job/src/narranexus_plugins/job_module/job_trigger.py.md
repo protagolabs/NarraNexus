@@ -1,7 +1,15 @@
 ---
 code_file: plugins/builtin.job/src/narranexus_plugins/job_module/job_trigger.py
-last_verified: 2026-12-02
+last_verified: 2026-12-03
 ---
+
+## 2026-12-03 — `_is_auth_failure` 的 401 按状态码匹配
+
+`_AUTH_FAILURE_MARKERS` 去掉裸 `"401"`，改为 [[failure.py]] 的 `mentions_http_status(msg, 401)`。
+裸子串会把端口（54012）、epoch 时间戳（`…1774015401`）、token 数、请求 id 里碰巧出现的 401 当成凭据失效：
+job 被打成 `PAUSED_NO_QUOTA`(auth)，owner 收到「去重配 provider」的通知，而 provider 其实是好的。
+`Error code: 401`、`HTTP 401`、`API Error: 401 {...}` 照旧暂停。锁：`tests/job_module/test_job_auth_recovery.py`
+的 `test_is_auth_failure_reads_a_401_status_code` / `test_is_auth_failure_ignores_401_inside_a_longer_number`。
 
 ## 2026-12-02 — 报错的 run 不一定算失败：`_run_failed` / `_run_delivered`
 
@@ -38,7 +46,7 @@ last_verified: 2026-12-02
 
 ## 2026-10-29 — 执行器基础设施故障永不算凭据 / 额度问题
 
-`_is_auth_failure` 与 `_is_no_quota_failure` 在子串判断之前，先看 `error_type == EXECUTOR_INFRA_ERROR_TYPE`（`infra_transient`）→ 直接 False，走 COOLING 退避重试。**为什么**：infra 报错文案末尾带原始异常细节；执行器拒绝平台自己的 API token 会回 401，而 `_AUTH_FAILURE_MARKERS` 里有 `"401"` / `"unauthorized"`——不先看类型，每个云端定时 Job 都会被打成 `PAUSED_NO_QUOTA`(auth) 并给 owner 发「去充值 / 重配 provider」的通知，那是平台故障，owner 什么都改不了。结构化类型优先，与 step 3 `_fallback_skip_decision`「先判 infra」同一原则。真正的 `auth_expired` 与带 401 文本的非 infra 错误照样暂停（`tests/job_module/test_job_executor_infra_not_auth.py` 正反两组钉住）。
+`_is_auth_failure` 与 `_is_no_quota_failure` 在子串判断之前，先看 `error_type == EXECUTOR_INFRA_ERROR_TYPE`（`infra_transient`）→ 直接 False，走 COOLING 退避重试。**为什么**：infra 报错文案末尾带原始异常细节；执行器拒绝平台自己的 API token 会回 401，而 `_is_auth_failure` 认 `"unauthorized"` 与 401 状态码（`HTTP 401 Unauthorized` 两样都中）——不先看类型，每个云端定时 Job 都会被打成 `PAUSED_NO_QUOTA`(auth) 并给 owner 发「去充值 / 重配 provider」的通知，那是平台故障，owner 什么都改不了。结构化类型优先，与 step 3 `_fallback_skip_decision`「先判 infra」同一原则。真正的 `auth_expired` 与带 401 文本的非 infra 错误照样暂停（`tests/job_module/test_job_executor_infra_not_auth.py` 正反两组钉住）。
 
 ## 2026-09-10（review r3 M1）— 同一次调用内按执行主体 memo
 

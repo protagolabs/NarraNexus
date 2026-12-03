@@ -45,6 +45,7 @@ from loguru import logger
 from narranexus.platform.agent_framework.llm.failure import (
     classify_self_serviceable,
     is_auth_like_error,
+    mentions_http_status,
     redact_secrets,
 )
 from narranexus.platform.agent_framework.providers.model_identity import (
@@ -132,13 +133,20 @@ _TRANSIENT_MARKERS: tuple[str, ...] = (
     "overloaded", "server is busy", "temporarily unavailable",
     "service unavailable", "bad gateway", "gateway timeout",
     "connection reset", "connection error", "connection aborted",
-    "429", "502", "503", "504",
 )
+
+# Transient HTTP statuses, matched as whole status codes (never as bare digit
+# substrings: the provider URL's port, a token count or a timestamp in the
+# same text would otherwise read as a 504 — and TRANSIENT is checked before
+# AUTH, so a dead key behind port 50443 never paused).
+_TRANSIENT_STATUS_CODES: tuple[int, ...] = (429, 502, 503, 504)
 
 
 def _looks_transient(text: str) -> bool:
     low = (text or "").lower()
-    return any(m in low for m in _TRANSIENT_MARKERS)
+    return any(m in low for m in _TRANSIENT_MARKERS) or mentions_http_status(
+        text, *_TRANSIENT_STATUS_CODES
+    )
 
 
 def _is_out_of_credit(error_type: str, message: str) -> bool:

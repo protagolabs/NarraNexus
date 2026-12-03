@@ -1,6 +1,6 @@
 ---
 code_file: tests/nexus_power/test_provider_error_retry.py
-last_verified: 2026-12-02
+last_verified: 2026-12-03
 stub: false
 ---
 
@@ -28,8 +28,13 @@ provider 异常可分。
   「402 Payment Required」；httpx 传输下 openai 路由的 402 保留服务器自己的 phrase，按设计判余额耗尽（与 dev 不同，有意）；
   裸 `billing_error` 类型按设计判余额耗尽。
 - 每个 out-of-credit 标记都逐字写在测试里：默认路径下逐个命中，并且与 failure.py 两组标记集合完全一致——删掉一个标记会变红。
-- 假 provider 不在含 401/402/403/429/502/503/504 的端口上监听：端口进了错误文本，而熔断器的瞬时标记、job 的 401 标记、failure.py
-  的 403 组合是裸三位数子串，随机端口曾让 BUSINESS 行偶发变成 TRANSIENT（有测试喂坏端口验证会被拒）。
+- 假 provider 监听任意空闲回环端口（`_bind_loopback`）。端口会进错误文本，但曾按数字子串读状态码的四处规则（熔断器 TRANSIENT 码、
+  job 的 401、response_processor 的 401 组合、failure.py 的 403 组合）现在按整数状态码匹配（failure.py `mentions_http_status` /
+  `HttpStatus`）；`is_credential_error` 的 401/403 本来就有边界，`"402 payment"` 端口构不成——端口里的数字不再影响判定；#459 时「不在含状态数字的端口上监听」的规避已删除。
+  `test_a_status_digit_inside_the_provider_port_flips_no_platform_verdict` 用 `status_digit_port`（端口含 401 / 402 / 403 / 504
+  各一）起假 provider，400、`400-words`（正文带 401 / 403 组合的配对词 "invalid"、"permission denied"）、409 三种回答落 BUSINESS
+  且不算登录失效、不算 self-serviceable，401 回答落 AUTH，全程走 `classify_agent_error` + `record_failure`（修复前 50443 端口
+  曾让 BUSINESS 行变成 TRANSIENT）。
 - 流中途断开被重试（脚本化 model 抛真 `MidStreamFallbackError`）：断言消费方的 delta 序列没有重复（`Hello `、`world`）、第二个请求以
   片段 + 续写 user 轮结尾、ledger 一条消息。
 - 断流续写（resume 模式，两条路由）：第一个请求流出 `Hello `、`wor` 后 RST（`resume-reset`）或静默超过 1s 客户端超时

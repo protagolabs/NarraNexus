@@ -23,6 +23,8 @@ separate — classification must see the unmasked text.
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
+from functools import lru_cache
 from typing import Optional, Union
 
 from narranexus.platform.agent_framework.loop.executor_errors import EXECUTOR_INFRA_ERROR_NAMES
@@ -57,6 +59,49 @@ _CREDENTIAL_ERROR_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
 # A definite auth status takes precedence over outage wording in the body.
 # Preserve token boundaries so counts and request identifiers are not statuses.
 _CREDENTIAL_STATUS_PATTERN = re.compile(r"(?<![\w.])40[13](?![\w.])(?!\s*tokens?\b)", re.IGNORECASE)
+
+
+@lru_cache(maxsize=None)
+def _http_status_pattern(codes: tuple[int, ...]) -> re.Pattern[str]:
+    alternatives = "|".join(str(code) for code in codes)
+    return re.compile(
+        # Before: not glued to a word character or a dot ("req429", "v1.503"),
+        # not the tail of a comma-grouped number ("12,503") — except the
+        # "http_502" / "status_502" codes the platform's own clients build.
+        # After: an optional plural "s" ("three 503s"), then not glued to a
+        # word character and not a decimal ("503.4"); a sentence-final
+        # "HTTP 503." still counts.
+        rf"(?:(?<![\w.])(?<!\d,)|(?<=http_)|(?<=status_))"
+        rf"(?:{alternatives})s?(?!\w|\.\d)",
+        # ASCII word characters only: a CJK character next to the code
+        # ("\u8fd4\u56de503") is a boundary, not part of an identifier.
+        re.IGNORECASE | re.ASCII,
+    )
+
+
+def mentions_http_status(text: Optional[str], *codes: int) -> bool:
+    """True when ``text`` names one of ``codes`` as an HTTP status: the
+    number standing on its own, as the provider SDKs render it ("Error code:
+    429", "'503 Service Unavailable'", "status 502", "API Error: 504 {...}").
+
+    The same digits inside a longer number or identifier — a URL port
+    (50443), a byte size, a unix timestamp, a dated model id, a request id —
+    are not a status. Status digits matched as bare substrings filed such
+    text by whichever code it happened to contain.
+    """
+    if not text or not codes:
+        return False
+    return _http_status_pattern(codes).search(text) is not None
+
+
+@dataclass(frozen=True)
+class HttpStatus:
+    """An AND-group part (see ``Marker``) that matches ``code`` as a whole
+    HTTP status (``mentions_http_status``), not as a digit substring."""
+
+    code: int
+
+
 _PROVIDER_OUTAGE_PATTERN = re.compile(
     r"\b(?:temporarily unavailable|service unavailable|timed out|gateway timeout|bad gateway)\b",
     re.IGNORECASE,
@@ -215,7 +260,9 @@ _CONTEXT_WINDOW_MARKERS: tuple[str, ...] = (
 # both mislabels the turn fatal AND makes the circuit breaker skip it (see
 # agent_circuit_breaker.record_failure), so a real provider fault needing
 # breaker protection could be masked. Hence the deliberately narrow phrasing.
-Marker = Union[str, tuple[str, ...]]
+# A status code inside a group is an ``HttpStatus`` part, never a digit
+# substring: "403" is also inside ports (54031), token counts and ids.
+Marker = Union[str, tuple[Union[str, HttpStatus], ...]]
 
 # Out-of-credit wording that some provider ALSO uses for a transient limit:
 # OpenAI says "You exceeded your current quota, please check your plan and
@@ -299,11 +346,11 @@ _INVALID_CREDENTIALS_MARKERS: tuple[Marker, ...] = (
     # Generic 403 shapes: the status code must co-occur with credential/permission
     # vocabulary. Pairing "403" with a bare "token" is NOT enough — "generated 403
     # tokens before the stream ended" satisfies it (caught in test).
-    ("403", "forbidden"),
-    ("403", "invalid token"),
-    ("403", "invalid api"),
-    ("403", "credential"),
-    ("403", "permission denied"),
+    (HttpStatus(403), "forbidden"),
+    (HttpStatus(403), "invalid token"),
+    (HttpStatus(403), "invalid api"),
+    (HttpStatus(403), "credential"),
+    (HttpStatus(403), "permission denied"),
 )
 
 # (reason, markers) in priority order — checked top-to-bottom.
@@ -321,11 +368,15 @@ _SELF_SERVICEABLE_MARKERS: tuple[tuple[str, tuple[Marker, ...]], ...] = (
 )
 
 
-def _marker_hit(marker: Marker, hay: str) -> bool:
+def marker_hit(marker: Marker, hay: str) -> bool:
     """True if ``marker`` matches ``hay``: a plain substring, or an AND-group
-    (tuple) whose every substring is present."""
+    (tuple) whose every part is present — a substring, or an ``HttpStatus``
+    named as a whole status code."""
     if isinstance(marker, tuple):
-        return all(part in hay for part in marker)
+        return all(
+            mentions_http_status(hay, part.code) if isinstance(part, HttpStatus) else part in hay
+            for part in marker
+        )
     return marker in hay
 
 
@@ -344,7 +395,7 @@ def is_out_of_credit_message(
     """
     hay = (text or "").lower()
     return any(
-        _marker_hit(m, hay)
+        marker_hit(m, hay)
         for m in (*_FREE_TIER_BUDGET_MARKERS, *_INSUFFICIENT_BALANCE_MARKERS)
         if m not in ignore
     )
@@ -375,14 +426,14 @@ def classify_self_serviceable(
         # Scoped to OUT_OF_CREDIT_REASONS on purpose: a context-window error is
         # not made a budget error by the word "budget" appearing in its body.
         if typed in OUT_OF_CREDIT_REASONS and any(
-            _marker_hit(m, hay) for m in _FREE_TIER_BUDGET_MARKERS
+            marker_hit(m, hay) for m in _FREE_TIER_BUDGET_MARKERS
         ):
             return SELF_SERVICEABLE_REASON_FREE_TIER_EXHAUSTED
         return typed
     if not hay.strip():
         return None
     for reason, markers in _SELF_SERVICEABLE_MARKERS:
-        if any(_marker_hit(m, hay) for m in markers):
+        if any(marker_hit(m, hay) for m in markers):
             return reason
     return None
 

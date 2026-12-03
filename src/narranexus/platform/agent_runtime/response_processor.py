@@ -44,7 +44,10 @@ from narranexus.contracts.agent_events import (
     TYPE_RUN_ITEM_STREAM_EVENT,
 )
 from narranexus.platform.agent_framework.llm.failure import (
+    HttpStatus,
+    Marker,
     classify_self_serviceable,
+    marker_hit,
     self_serviceable_user_message,
 )
 from ._thinking_batcher import _ThinkingBatcher
@@ -120,11 +123,13 @@ _AUTH_FAILURE_PHRASES: tuple[str, ...] = (
 # the inline CLI error text now rides error_message verbatim (2026-09-03)
 # that haystack is wider — a rate-limit turn was one digit away from being
 # declared a dead login (fatal, fallback skipped). Same narrowing discipline
-# as ``llm/failure.py``'s 403 markers: every part of a group must co-occur.
-_AUTH_FAILURE_AND_GROUPS: tuple[tuple[str, ...], ...] = (
-    ("401", "unauthorized"),
-    ("401", "authentication"),
-    ("401", "invalid"),
+# as ``llm/failure.py``'s 403 markers: every part of a group must co-occur,
+# and the 401 must be a whole status code (``HttpStatus``) — a port such as
+# 50401 next to an "invalid parameter" 400 is not a dead login.
+_AUTH_FAILURE_AND_GROUPS: tuple[Marker, ...] = (
+    (HttpStatus(401), "unauthorized"),
+    (HttpStatus(401), "authentication"),
+    (HttpStatus(401), "invalid"),
 )
 
 
@@ -142,7 +147,7 @@ def _is_auth_failure(error_type: str, error_message: str) -> bool:
     em = (error_message or "").lower()
     if any(frag in em for frag in _AUTH_FAILURE_PHRASES):
         return True
-    return any(all(part in em for part in group) for group in _AUTH_FAILURE_AND_GROUPS)
+    return any(marker_hit(group, em) for group in _AUTH_FAILURE_AND_GROUPS)
 
 
 # ``AUTH_EXPIRED_ERROR_TYPE`` (imported from schema above) is the
