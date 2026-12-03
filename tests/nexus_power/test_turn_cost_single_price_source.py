@@ -365,3 +365,66 @@ async def test_control_framework_without_a_cost_is_priced_from_usage(
     assert row["total_cost_usd"] == pytest.approx(
         1_000 * 5e-06 + 200 * 2.5e-05
     )
+
+
+# -------------------------------------------------------------------------
+# The platform's gap-filling layers: the gateway price snapshot and
+# litellm's bundled map, both priced on the platform side.
+# -------------------------------------------------------------------------
+
+GATEWAY_DEFAULT = "deepseek-ai/DeepSeek-V4.1-Flash"
+
+# The platform process's view of litellm's bundled map: it still carries the
+# retired id the remote map has dropped.
+_PLATFORM_BUNDLED = {
+    "claude-retired-model": {
+        "input_cost_per_token": 1.5e-05,
+        "output_cost_per_token": 7.5e-05,
+        "cache_read_input_token_cost": 1.5e-06,
+        "cache_creation_input_token_cost": 1.875e-05,
+    },
+}
+
+
+@pytest.fixture
+def platform_tables(platform_table, monkeypatch):
+    monkeypatch.setattr(
+        model_pricing, "_load_bundled_table", lambda: dict(_PLATFORM_BUNDLED)
+    )
+    yield
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("topology", ["in_process", "cloud"])
+async def test_retired_model_is_priced_from_the_platform_bundled_map(
+    platform_tables, db, topology
+):
+    """A model only litellm's bundled map still prices is priced by the
+    platform (its own bundled map, cache reads included), not booked at $0
+    and not taken from the runner's figure."""
+    legacy = await _nexus_power_done(RETIRED)
+    if topology == "cloud":
+        legacy = await _relay_cloud(legacy)
+    row = await _record(db, legacy, f"agent_retired_{topology}")
+    expected = 1_000 * 1.5e-05 + 200 * 7.5e-05 + 50_000 * 1.5e-06
+    assert row["total_cost_usd"] == pytest.approx(expected)
+    assert row["total_cost_usd"] > 0
+    assert row["total_cost_usd"] != pytest.approx(
+        RunnerPricedModel().estimate_cost_usd(USAGE, RETIRED)
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("topology", ["in_process", "cloud"])
+async def test_gateway_default_model_is_priced_from_the_gateway_snapshot(
+    platform_tables, db, topology
+):
+    """DeepSeek-V4.1-Flash is unknown to litellm; the gateway's own rate
+    ($0.30 / $1.20 / cache read $0.006 per 1M) prices the turn."""
+    legacy = await _nexus_power_done(GATEWAY_DEFAULT)
+    if topology == "cloud":
+        legacy = await _relay_cloud(legacy)
+    row = await _record(db, legacy, f"agent_gw_{topology}")
+    expected = 1_000 * 0.3e-06 + 200 * 1.2e-06 + 50_000 * 0.006e-06
+    assert row["total_cost_usd"] == pytest.approx(expected)
+    assert row["model"] == GATEWAY_DEFAULT
