@@ -88,6 +88,27 @@ class LitellmClient:
         """
         return getattr(cls._litellm(), "model_cost", None) or {}
 
+    @classmethod
+    def bundled_model_cost_map(cls) -> Any:
+        """The price table packaged with the installed litellm, raw.
+
+        ``model_cost_map()`` is the REMOTE map litellm fetches at import,
+        which drops retired model ids that the packaged copy still prices.
+        This reads the packaged file only — no network — and parses it on
+        every call, so callers memoise.
+
+        ``GetModelCostMap.load_local_model_cost_map`` is a litellm-internal
+        API and returns the file as packaged: aliases are not expanded and
+        non-model keys (``sample_spec``, ``fallback_generalizations`` in
+        1.94) are present. An upgrade can move or reshape it, so whatever it
+        returns is passed through unjudged; the caller decides what is usable
+        and a failure there degrades to "no bundled prices", never an error.
+        """
+        cls._litellm()
+        from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
+
+        return GetModelCostMap.load_local_model_cost_map()
+
     @staticmethod
     def _litellm() -> Any:
         """Lazy import + one-time quietening (idempotent)."""

@@ -1,10 +1,39 @@
 ---
 code_file: src/narranexus/platform/utils/model_pricing.py
-last_verified: 2026-12-02
+last_verified: 2026-12-03
 stub: false
 ---
 
 # model_pricing.py — 每 token 美元定价的唯一解析点
+
+## 2026-12-03 — remote 表之下加两层补缺：网关价目快照 + litellm bundled 表
+
+**问题**：免费网关在售约 90 个模型，其中 41 个 litellm remote 表不认识（包括平台默认的
+`deepseek-ai/DeepSeek-V4.1-Flash`、`Qwen/Qwen3.5-Omni-Flash`），`cost_records` 一律记 $0。
+另外，平台自己给 NexusPower 定价之后（下面 12-02 条目），只有 bundled 表还有的退役 id
+（如 `claude-sonnet-4-20250514`）在 remote 表加载成功时也记 $0。
+
+**顺序**：`_LOCAL_OVERRIDES` → litellm remote 表 → 网关快照（[[_gateway_prices]]）→ litellm bundled 表 → None。
+- 每一层用**同一组写法**查：原样（精确、忽略大小写）→ CLI 别名的具体 id → 逐段剥路由前缀。归一化只有这一条路径。
+- 只有上面所有层的所有写法都没命中，才查下一层。所以 bundled 里精确写成网关 id 的旧价，抢不过 remote 表剥前缀后的命中；
+  remote 表已有价格的模型（包括网关价 / bundled 价和它不一致的那几个）结果完全不变。
+- 已有例外（本次之前就如此）：litellm 在 import 时拉 remote 表失败，会自己退回 bundled 表，此时 `litellm` 层**就是** bundled 表；
+  bundled 价比快照先命中，包括 bundled 价过时的 4 个网关模型（DeepSeek-V4-Pro、DeepSeek-V4-Flash、gpt-5.6-luna、gpt-5.6-terra）。
+- litellm 表里的非模型键（`sample_spec` 模板、`fallback_generalizations` 别名规则）在所有层都不会被当成价格返回。
+- `source` 取值：`override`，或层名 `litellm` / `gateway_snapshot` / `litellm_bundled`，命中别名或剥前缀时带 `(alias)` / `(route)` 后缀。
+
+**网关快照**：由 `scripts/dev/sync_gateway_prices.py` 从 deploy 仓 `models.json` 生成，不手改。不读 `defaults`
+（那是网关给未列模型的计费兜底，不是价格，设计规则 2）。`models.json` 没有 cache-write 价，快照也不编：
+`calculate_cost` 对 cache-write token 按 input 价计，和 litellm 条目缺 `cache_creation_input_token_cost` 时同一条规则。
+快照不依赖 litellm：litellm 导入失败时网关模型照样有价。
+**陈旧是已知取舍**：网关刷新价目后，快照要等下一次 app 侧重新生成才跟上；滞后的价格仍比 $0 接近真实。
+
+**bundled 表**：走 [[litellm_client]] 的 `bundled_model_cost_map()`（读包内文件，不联网），只在前面全部未命中时懒加载一次，
+只保留模型行的四个价格字段。座位原样返回 litellm 内部 API 读到的东西，形状由本模块判断：不是 dict 就打一次 WARNING、
+这一层停用（升级 litellm 改了格式不会悄悄失效）。bundled 价可能比厂商现价旧。
+
+**未知模型仍然可见**：每个进程每个 id 一次 WARNING（文案改为先重新生成快照、仍缺再加 `_LOCAL_OVERRIDES`）。
+唯一的状态是进程内「已警告 id」集合，每个不同的未知 id 一条短字符串，重启清空；不加计数器，不接指标 / 告警 / health。
 
 ## 2026-12-02 — nexus_power 不再自己定价
 
@@ -110,4 +139,5 @@ Anthropic 形状的账单需要的。铁律 #9 的考虑：litellm 只当**数�
 （铁律 #15，平台不干涉用户选模型）。
 
 Tests：`tests/utils/test_model_pricing.py`（解析 / 别名 / 未知不猜 / 警告去重 /
-cache 分档计价 / 无 cache 定价时回退到 input 价而非 0 / litellm 失效降级）。
+cache 分档计价 / 无 cache 定价时回退到 input 价而非 0 / litellm 失效降级 / 补缺层的顺序与取值 /
+静态检查本模块和快照都不裸 import litellm）；`tests/utils/test_gateway_price_snapshot.py`（快照与生成器）。
