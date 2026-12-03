@@ -269,7 +269,6 @@ class TurnDonePayload(TypedDict):
     model: str
     num_steps: int
     structured_output: Any  # per TurnOptions.output_schema; None otherwise
-    cost_usd: float | None  # priced by the model client; None = unknown price
     # Times the loop decided to continue: text the output cap cut, and text
     # a broken stream had emitted before a retry. Diagnostic, never a cap.
     continuations: int

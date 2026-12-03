@@ -9,7 +9,7 @@ stub: false
 `test_turn_usage_survives_the_runner_and_executor_hops_into_platform_state`：turn_done 经 LegacyEventAdapter →
 runner 的 `ndjson_line` → `NexusAgent._line_to_event` → executor 的 `json.dumps({"event": …})` →
 `RemoteAgentLoopDriver._handle_frame` → `ResponseProcessor` → `ExecutionState`（cost_records 的来源），断言四个
-互斥桶和 loop 自报的 total_cost_usd 原样到达。只省掉了 socket；是云端拓扑的边界回归护栏，不是某个修复的红绿测试。
+互斥桶原样到达、`total_cost_usd` 为 0（2026-12-02 起 loop 不报价，平台按 usage 定价）。只省掉了 socket；是云端拓扑的边界回归护栏，不是某个修复的红绿测试。
 
 ## 2026-09-10（B-05/#127）— TYPE_ERROR 的 `fatal` 透传
 

@@ -4,6 +4,10 @@ last_verified: 2026-12-02
 stub: false
 ---
 
+## 2026-12-02 — `ModelClient` 去掉 `estimate_cost_usd`
+
+模型客户端只管流式调用；定价归平台（[[loop]] 同日条目）。
+
 ## 2026-12-02 — RetryPolicy docstring 改成现状
 
 生产装配绑的是 `StepRetry`（assembly 在没给 retry 座位时默认它），`NoRetry` 只是「第一错即收工」的备选；

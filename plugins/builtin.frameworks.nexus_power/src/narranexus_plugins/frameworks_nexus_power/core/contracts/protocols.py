@@ -49,22 +49,13 @@ class ModelClient(Protocol):
     Default implementation wraps the repo-wide litellm entry point; a
     bypass client is written only when passthrough measurably fails for
     a dialect. Stream failures raise raw exceptions — classification is
-    ``ErrorClassifier``'s job (separation of concerns).
+    ``ErrorClassifier``'s job (separation of concerns). No pricing: the
+    loop reports usage and the platform prices it with its own table.
     """
 
     profile: ProviderProfile
 
     def stream_step(self, request: ModelRequest) -> AsyncIterator[ModelEvent]: ...
-
-    def estimate_cost_usd(self, usage: Usage, model: str) -> float | None:
-        """Turn cost in USD, or None when the model's price is unknown.
-
-        The claude CLI reports its own cost; a self-driven loop must
-        price its own tokens, or every NexusPower turn shows $0 on the
-        cost surface. Implementations should use a maintained price
-        source rather than a hand-kept table.
-        """
-        ...
 
 
 @runtime_checkable

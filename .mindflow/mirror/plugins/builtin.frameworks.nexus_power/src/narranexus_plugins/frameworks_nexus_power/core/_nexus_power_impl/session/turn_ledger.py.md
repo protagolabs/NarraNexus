@@ -4,6 +4,10 @@ last_verified: 2026-12-02
 stub: false
 ---
 
+## 2026-12-02 — `close_turn` 不收 `cost_usd`
+
+turn_done 不再带价格（[[loop]] 同日条目）。
+
 ## 2026-12-02 — `discard_step` 交回被丢的文本与 CoT；`keep_fragment`
 
 `discard_step` 清空的东西和以前完全一样（文本、CoT、调用、`_open` 里的调用），只是把被丢的 `(text, thinking)` 返回——loop

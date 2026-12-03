@@ -1,6 +1,6 @@
 ---
 code_file: src/narranexus/platform/utils/cost_tracker.py
-last_verified: 2026-11-26
+last_verified: 2026-12-02
 stub: false
 ---
 
@@ -179,7 +179,7 @@ The agent runtime calls multiple LLM APIs (Claude via the Anthropic SDK, OpenAI 
 
 **Called by:** `agent_framework/llm/api/` (Claude SDK wrapper, OpenAI wrapper, Gemini wrapper, embedding client) — each records its token usage via `record_cost()` after a successful API call.
 
-**Reads from:** [[model_pricing]] — `price_for(model)` resolves per-TOKEN USD rates (and the prompt-cache tiers) from litellm's maintained table. `agent_loop` rows still use the SDK's own `sdk_cost_usd` directly and skip pricing entirely.
+**Reads from:** [[model_pricing]] — `price_for(model)` resolves per-TOKEN USD rates (and the prompt-cache tiers) from litellm's maintained table. An `agent_loop` row uses a framework-reported `sdk_cost_usd` instead of the table when one is positive — today only Claude Code reports one; NexusPower (since 2026-12-02) and codex report usage only and are priced from the table.
 
 **Writes to:** the `cost_records` table via the ambient `db_client`.
 

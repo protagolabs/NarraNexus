@@ -60,9 +60,6 @@ class SlowStreamModel:
         self._deltas = deltas
         self.closed_early = False
 
-    def estimate_cost_usd(self, usage, model):
-        return None
-
     async def stream_step(self, request):
         try:
             for i in range(self._deltas):

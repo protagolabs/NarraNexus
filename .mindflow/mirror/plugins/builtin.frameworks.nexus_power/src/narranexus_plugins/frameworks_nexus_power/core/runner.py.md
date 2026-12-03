@@ -1,8 +1,13 @@
 ---
 code_file: plugins/builtin.frameworks.nexus_power/src/narranexus_plugins/frameworks_nexus_power/core/runner.py
-last_verified: 2026-09-11
+last_verified: 2026-12-02
 stub: false
 ---
+
+## 2026-12-02 — `LITELLM_LOCAL_MODEL_COST_MAP` 照旧钉住，但 runner 不再用它定价
+
+钉住是为了 import litellm 时不从 executor 往 GitHub 拉表（冷启动路径、加固容器出网），这条理由不变。runner 自己已不定价
+（[[loop]] 同日条目），turn 的钱由平台按上报的 usage 算。
 
 ## 2026-09-08 — 改用 `boot_turn_plugins()`（只读 boot）
 

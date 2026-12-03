@@ -42,9 +42,6 @@ class _FakeModel:
         self.profile = profile or ProviderProfile(name="fake", context_window=1000)
         self.requests = []
 
-    def estimate_cost_usd(self, usage, model):
-        return 0.0
-
     async def stream_step(self, request):
         self.requests.append(request)
         for ev in self._steps.pop(0):

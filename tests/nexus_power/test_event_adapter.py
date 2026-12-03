@@ -100,8 +100,9 @@ def test_type_error_fatal_false_is_passed_through():
 async def test_turn_usage_survives_the_runner_and_executor_hops_into_platform_state():
     """The cloud path, minus sockets: the runner's NDJSON line, the adapter's
     line parser, the executor's HTTP frame and the remote driver's frame
-    reader, then the platform's ResponseProcessor. The disjoint buckets and
-    the loop's own price must arrive as sent (they feed cost_records)."""
+    reader, then the platform's ResponseProcessor. The disjoint buckets must
+    arrive as sent (the platform prices them into cost_records), and no
+    runner-side price rides along."""
     import json
 
     from narranexus.platform.agent_framework.loop.remote_driver import RemoteAgentLoopDriver
@@ -123,7 +124,7 @@ async def test_turn_usage_survives_the_runner_and_executor_hops_into_platform_st
         "usage": Usage(input_tokens=50, output_tokens=7, cache_read_tokens=9_000,
                        cache_creation_tokens=400),
     }))
-    done = ledger.close_turn(EndReason.NO_MORE_ACTIONS, model="m", cost_usd=0.0123)
+    done = ledger.close_turn(EndReason.NO_MORE_ACTIONS, model="m")
 
     driver = RemoteAgentLoopDriver(framework="nexus_power", working_path="/tmp",
                                    executor_url="http://exec:8020")
@@ -138,4 +139,4 @@ async def test_turn_usage_survives_the_runner_and_executor_hops_into_platform_st
 
     assert (state.input_tokens, state.output_tokens) == (50, 7)
     assert (state.cache_read_tokens, state.cache_creation_tokens) == (9_000, 400)
-    assert state.total_cost_usd == pytest.approx(0.0123)
+    assert state.total_cost_usd == 0

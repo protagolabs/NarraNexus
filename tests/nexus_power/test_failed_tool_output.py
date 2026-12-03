@@ -111,9 +111,6 @@ class _ScriptedModel:
             ],
         ]
 
-    def estimate_cost_usd(self, usage, model):
-        return 0.0
-
     async def stream_step(self, request):
         self.requests.append(request)
         for event in self._steps.pop(0):
