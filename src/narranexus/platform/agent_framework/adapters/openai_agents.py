@@ -10,11 +10,12 @@ Supports two modes:
    return <think> blocks and ignore response_format)
 """
 
+import functools
 import hashlib
 import json
 import re
 from contextvars import ContextVar
-from typing import AsyncGenerator, Callable, Optional, Type
+from typing import Any, AsyncGenerator, Callable, Optional, Type
 
 from loguru import logger
 
@@ -165,6 +166,97 @@ def _first_balanced_json(text: str) -> Optional[str]:
                 except json.JSONDecodeError:
                     continue  # balanced but invalid → try the next opener
     return None
+
+
+# ── Agents SDK first pass: tolerate one surrounding code fence ───────────
+#
+# The Agents SDK validates the model's reply text as-is. Some models wrap an
+# otherwise complete, schema-valid reply in a markdown fence (dev logs
+# 2026-11-26..12-03: 5 of 9 first-pass failures were a complete object plus a
+# trailing ```), and each such reply paid a second full helper call on the
+# chat-completion ladder. Only that wrapper is removed here: at most one
+# leading fence line and one trailing fence, and only when what is left
+# parses as ONE complete JSON document. Nothing inside the document is
+# touched, and nothing else (prose, <think>, a smaller object found inside a
+# truncated reply, array or string wrappers) is recovered: those still fail
+# the first pass and take the existing single ladder retry.
+
+_LEADING_FENCE = re.compile(r"\A\s*```[ \t]*(?:json)?[ \t]*\r?\n", re.IGNORECASE)
+_TRAILING_FENCE = re.compile(r"```\s*\Z")
+
+# Output-type names whose fence removal has been logged by this process.
+_fence_removal_logged: set[str] = set()
+
+
+def _strip_outer_code_fence(text: str) -> Optional[str]:
+    """The reply without its surrounding code fence, or None.
+
+    None unless a fence was actually removed AND the remainder parses as one
+    complete JSON document (``json.loads`` of the whole remainder; a remainder
+    nested too deeply for ``json.loads`` counts as not parsing). The leading
+    fence line may be preceded by whitespace and may end in LF or CRLF.
+    """
+    body = text
+    leading = _LEADING_FENCE.match(body)
+    if leading:
+        body = body[leading.end():]
+    trailing = _TRAILING_FENCE.search(body)
+    if trailing:
+        body = body[:trailing.start()]
+    if not leading and not trailing:
+        return None
+    body = body.strip()
+    if not body:
+        return None
+    try:
+        json.loads(body)
+    except (ValueError, RecursionError):
+        return None
+    return body
+
+
+@functools.cache
+def _fence_tolerant_output_schema_cls() -> type:
+    """``AgentOutputSchema`` whose validation also accepts a fenced reply.
+
+    Uses only the SDK's public surface: every validation is
+    ``AgentOutputSchema.validate_json`` itself, so the type adapter, strict
+    mode, wrapping and span error tracing are the SDK's own. The validator
+    runs a second time only when a fence was removed and the remainder is one
+    complete JSON document; if that also fails (the SDK then sets the same
+    span error again), the ORIGINAL exception is raised, so a failure has the
+    same type, message and cause as without this hook. Built on
+    first use: importing ``agents`` at module import costs ~0.8s in every
+    process that loads this adapter.
+    """
+    from agents import AgentOutputSchema
+    from agents.exceptions import ModelBehaviorError
+
+    class _FenceTolerantOutputSchema(AgentOutputSchema):
+        def validate_json(self, json_str: str) -> Any:
+            try:
+                return super().validate_json(json_str)
+            except ModelBehaviorError as exc:
+                original = exc
+            body = _strip_outer_code_fence(json_str)
+            if body is not None:
+                try:
+                    result = super().validate_json(body)
+                except ModelBehaviorError:
+                    pass
+                else:
+                    name = self.name()
+                    if name not in _fence_removal_logged:
+                        _fence_removal_logged.add(name)
+                        logger.info(
+                            f"[StructuredOutput] accepted a reply for {name} "
+                            f"after removing its surrounding code fence "
+                            f"(logged once per process per output type)"
+                        )
+                    return result
+            raise original
+
+    return _FenceTolerantOutputSchema
 
 
 def json_repair_note(reason: str) -> str:
@@ -633,7 +725,7 @@ class OpenAIAgentsSDK:
         agent = Agent(
             name="LLMFunction",
             instructions=instructions,
-            output_type=output_type,
+            output_type=_fence_tolerant_output_schema_cls()(output_type),
             model=OpenAIChatCompletionsModel(
                 model=model_name,
                 openai_client=client,
