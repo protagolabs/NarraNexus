@@ -195,18 +195,13 @@ class LiteLLMModelClient:
                 f"[nexus_power] thinking off not sent: model {params.model!r} is measured "
                 f"to refuse it on the {route} route (profiles._THINKING_OFF_REFUSED)"
             )
-        off = (
-            None if (
-                params.thinking != "off" or self._thinking_off_refused or measured_refusal
-            ) else _THINKING_OFF[route]
+        send_off = (
+            params.thinking == "off" and not self._thinking_off_refused and not measured_refusal
         )
-        if off is None:
-            stream = open_stream(extra)
-        else:
-            stream = self._thinking_off_stream(
-                open_stream, _with_thinking_off(extra, off), fallback=extra,
-                model=params.model, route=route,
-            )
+        stream = self._thinking_off_stream(
+            open_stream, _with_thinking_off(extra, _THINKING_OFF[route]), fallback=extra,
+            model=params.model, route=route,
+        ) if send_off else open_stream(extra)
         # Every provider text surface is made strictly UTF-8 encodable here,
         # at the source, so both run modes (subprocess and in-process
         # executor) get the same guarantee without an outlet-layer scrub.
@@ -317,11 +312,19 @@ class LiteLLMModelClient:
         this covers the rest. On such a refusal the step is re-sent once
         as ``fallback`` — the extras without the disable parameter, i.e. the
         request this turn sent before the setting was honoured. Nothing has
-        streamed yet, so the replay is invisible. If that one is accepted,
-        the parameter was the cause: the rest of this turn sends
-        ``fallback`` directly (one refusal per turn, logged). If it fails
-        too, the parameter was not the cause: its error is raised and the
-        next step asks for "off" again.
+        streamed yet, so the replay is invisible. If it fails too, the
+        parameter was not the cause: its error is raised and the next step
+        asks for "off" again.
+
+        Re-sending and locking the turn are separate calls. Only when the
+        refusal NAMES the request's reasoning (``_names_the_parameter``) and
+        the re-send is accepted does the rest of the turn send ``fallback``
+        directly (one refusal per turn, logged as a warning). An accepted
+        re-send after a refusal that names neither is not taken as proof —
+        it may have been a flaky upstream — so it is logged at debug and the
+        next step asks for "off" again. The cost of that choice: an endpoint
+        that rejects the parameter in words naming neither pays one 400 per
+        STEP, not per turn.
 
         Errors the loop repairs (overflow, prefill, image) and provider
         answers worth waiting on (rate limits, 5xx) are never re-sent here,
@@ -329,23 +332,32 @@ class LiteLLMModelClient:
         ``except`` block so its error does not chain the refusal as its
         context, which the classifier walks."""
         stream = open_stream(sent)
-        refusal: BaseException | None = None
+        keys = tuple(_THINKING_OFF[route])
+        refusal: LoopError | None = None
         try:
             first = await anext(stream)
         except StopAsyncIteration:
             return
         except Exception as exc:  # noqa: BLE001 - re-raised unless refused as written
-            if not _refused_as_written(self._errors.classify(exc), exc, tuple(_THINKING_OFF[route])):
+            error = self._errors.classify(exc)
+            if not _refused_as_written(error, exc, keys):
                 raise
-            refusal = exc
+            refusal = error
         if refusal is not None:
             stream = open_stream(fallback)
             first = await anext(stream, None)
-            self._thinking_off_refused = True
-            logger.warning(
-                f"[nexus_power] the {route} route refused thinking off for model "
-                f"{model!r}; this turn runs with the provider's default: {refusal}"
-            )
+            if _names_the_parameter(refusal.message, keys, model):
+                self._thinking_off_refused = True
+                logger.warning(
+                    f"[nexus_power] the {route} route refused thinking off for model "
+                    f"{model!r}; this turn runs with the provider's default: {refusal.message}"
+                )
+            else:
+                logger.debug(
+                    f"[nexus_power] {route} request for {model!r} was rejected with thinking "
+                    f"off and accepted without it; the rejection does not name the parameter, "
+                    f"so the next step asks for off again: {refusal.message}"
+                )
             if first is None:
                 return
         yield first
@@ -532,6 +544,26 @@ def _refused_as_written(error: LoopError, exc: BaseException, sent: tuple[str, .
 
 # CPython's wording for a call that names a parameter the callee lacks.
 _UNEXPECTED_KEYWORD = "got an unexpected keyword argument"
+
+
+def _names_the_parameter(message: str, keys: tuple[str, ...], model: str) -> bool:
+    """Whether a refusal's text names what we asked for: a key we sent, or
+    the word "reasoning" (case-insensitive). Deliberately loose — the
+    measured refusals share no phrase ("Reasoning is mandatory for this
+    endpoint and cannot be disabled", "does not support reasoning effort
+    'none'"), and matching vendor wording would turn a real refusal into a
+    400 on every step.
+
+    The model id is removed from the text first (whole, then its last path
+    segment): errors often just echo it — a litellm proxy appends "Received
+    Model Group=<id>" — and an id such as ``x-ai/grok-4.20-reasoning`` would
+    otherwise read as evidence."""
+    lowered = message.lower()
+    model = model.lower()
+    for echo in (model, model.rsplit("/", 1)[-1]):
+        if echo:
+            lowered = lowered.replace(echo, "")
+    return any(word in lowered for word in (*keys, "reasoning"))
 
 
 def _with_thinking_off(extra: dict[str, Any], off: dict[str, Any]) -> dict[str, Any]:

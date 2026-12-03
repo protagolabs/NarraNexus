@@ -120,6 +120,17 @@ def _midstream_refusal(anthropic: bool) -> bytes:
             b"transfer-encoding: chunked\r\nconnection: close\r\n\r\n" + chunks + b"0\r\n\r\n")
 
 
+# 400s while the body carries the disable parameter, a reply without it.
+# ``flaky`` names neither the parameter nor reasoning (an upstream hiccup);
+# the other two are the refusals measured through the dev gateway.
+_WORDED_REFUSALS = {
+    "flaky": "messages.0.content: field required",
+    "mandatory": "Reasoning is mandatory for this endpoint and cannot be disabled.",
+    "noeffort": "claude-opus-5-5 does not support reasoning effort \"none\"; "
+                "use low, medium, high, xhigh or max",
+}
+
+
 # Rejections the loop repairs itself, in each provider's wording.
 _LOOP_REPAIRED = {
     "overflow": "prompt is too long: 210000 tokens > 200000 maximum",
@@ -135,6 +146,10 @@ def _answer(conn: socket.socket) -> None:
                   key, a reply otherwise (a route that cannot disable thinking);
     ``denied``  — the same refusal, then 403 without the parameter;
     ``reject``  — 400 for an unrelated reason, every time;
+    ``worded-reject`` — a 400 naming the parameter, every time;
+    ``echo`` / ``echo-tail`` / ``echo-refusal`` — while the body carries a
+                  thinking key, a 400 echoing the model id, whole or without its
+                  vendor segment (unrelated) / whole (a real refusal);
     ``midstream``— a delta, then an in-stream invalid-request error;
     ``overflow`` / ``prefill`` / ``image`` — a 400 the loop repairs itself."""
     try:
@@ -146,10 +161,21 @@ def _answer(conn: socket.socket) -> None:
         body = json.loads(raw)
         _BODIES.setdefault(mode, []).append(body)
         carries = any(key in body for key in _THINKING_KEYS)
-        if mode in ("refuse", "denied") and carries:
+        if mode in ("echo", "echo-tail", "echo-refusal") and carries:
+            model_group = body.get("model", "")
+            if mode == "echo-tail":  # an upstream that names the model without its vendor
+                model_group = model_group.rsplit("/", 1)[-1]
+            text = ("No deployments matched the request." if mode != "echo-refusal"
+                    else "Reasoning is mandatory for this endpoint and cannot be disabled.")
+            conn.sendall(_error(400, f"{text} Received Model Group={model_group}", anthropic))
+        elif mode in _WORDED_REFUSALS and carries:
+            conn.sendall(_error(400, _WORDED_REFUSALS[mode], anthropic))
+        elif mode in ("refuse", "denied") and carries:
             conn.sendall(_error(400, _REFUSALS["anthropic" if anthropic else "openai"], anthropic))
         elif mode == "denied":
             conn.sendall(_error(403, "Not allowed", anthropic, kind="permission_error"))
+        elif mode == "worded-reject":
+            conn.sendall(_error(400, "thinking / reasoning_effort: unexpected field in this request", anthropic))
         elif mode == "reject":
             conn.sendall(_error(400, "messages.0.content: field required", anthropic))
         elif mode == "midstream":
@@ -636,3 +662,124 @@ async def test_a_measured_refusal_is_logged_once_per_turn(provider_port, thinkin
     _BODIES.pop("ok", None)
     assert len(lines) == logged
     assert all("x-ai/grok-4.7" in line and "openai route" in line for line in lines)
+
+
+# ---- re-send vs. locking the turn ------------------------------------------
+
+def _capture(level: str):
+    lines: list[str] = []
+    return lines, logger.add(lambda m: lines.append(str(m)), level=level,
+                             filter=lambda r: r["name"].endswith("model_client"))
+
+
+@pytest.mark.parametrize("route", ["anthropic", "openai"])
+async def test_an_accepted_resend_after_an_unworded_400_does_not_lock_the_turn(provider_port, route):
+    # Re-sent once (the fallback still guards the step), but a rejection that
+    # names neither the parameter nor reasoning is no proof the parameter was
+    # the cause: no refusal warning, and the next step asks for "off" again.
+    _BODIES.pop("flaky", None)
+    lines, sink = _capture("WARNING")
+    try:
+        client = _client(_DEEPSEEK, route)
+        kinds = await _step(client, provider_port, "flaky", route, _DEEPSEEK, "off")
+        assert kinds[-1] == "done"
+        first, retried = _BODIES.pop("flaky")
+        key, _ = _OFF_ON_THE_WIRE[route]
+        assert key in first and key not in retried
+        await _step(client, provider_port, "flaky", route, _DEEPSEEK, "off")
+        assert key in _BODIES.pop("flaky")[0]
+    finally:
+        logger.remove(sink)
+    assert not any("refused thinking off" in line for line in lines)
+
+
+@pytest.mark.parametrize("route", ["anthropic", "openai"])
+@pytest.mark.parametrize("mode", ["mandatory", "noeffort"])
+async def test_a_refusal_naming_reasoning_locks_the_turn(provider_port, route, mode):
+    _BODIES.pop(mode, None)
+    lines, sink = _capture("WARNING")
+    try:
+        client = _client(_DEEPSEEK, route)
+        await _step(client, provider_port, mode, route, _DEEPSEEK, "off")
+        assert len(_BODIES.pop(mode)) == 2
+        await _step(client, provider_port, mode, route, _DEEPSEEK, "off")
+        [later] = _BODIES.pop(mode)
+    finally:
+        logger.remove(sink)
+    assert not any(k in later for k in _THINKING_KEYS)
+    assert sum("refused thinking off" in line for line in lines) == 1
+
+
+def test_the_measured_refusal_table_is_well_formed():
+    # The table is keyed by the exact lower-cased platform id; a key that is
+    # not lower-case, or a route outside the two wire protocols, can never
+    # match and would silently leave the model on the per-turn fallback.
+    from narranexus_plugins.frameworks_nexus_power.core._nexus_power_impl.modeling.profiles import (
+        _THINKING_OFF_REFUSED,
+    )
+    assert _THINKING_OFF_REFUSED
+    for model_id, routes in _THINKING_OFF_REFUSED.items():
+        assert model_id == model_id.lower()
+        assert routes and routes <= {"anthropic", "openai"}
+        for route in routes:
+            assert route in resolve_profile(model_id, route).thinking_off_refused_on
+        for route in {"anthropic", "openai"} - routes:
+            assert route not in resolve_profile(model_id, route).thinking_off_refused_on
+
+
+@pytest.mark.parametrize("route", ["anthropic", "openai"])
+async def test_a_worded_rejection_that_also_fails_without_the_parameter_does_not_lock(
+    provider_port, route
+):
+    # The text names the parameter, but the re-send without it fails the
+    # same way: the parameter was not the cause, so the turn is not locked.
+    _BODIES.pop("worded-reject", None)
+    client = _client(_DEEPSEEK, route)
+    with pytest.raises(Exception):
+        await _step(client, provider_port, "worded-reject", route, _DEEPSEEK, "off")
+    assert len(_BODIES.pop("worded-reject")) == 2
+    with pytest.raises(Exception):
+        await _step(client, provider_port, "worded-reject", route, _DEEPSEEK, "off")
+    key, _ = _OFF_ON_THE_WIRE[route]
+    assert key in _BODIES.pop("worded-reject")[0]
+
+
+_ECHOED_IDS = ["x-ai/grok-4.20-0309-reasoning", "Qwen/Qwen3-Next-80B-A3B-Thinking"]
+
+
+@pytest.mark.parametrize("route", ["anthropic", "openai"])
+@pytest.mark.parametrize("model", _ECHOED_IDS)
+@pytest.mark.parametrize("mode", ["echo", "echo-tail"])
+async def test_an_echoed_model_id_is_no_evidence(provider_port, route, model, mode):
+    # The error only echoes the id ("Received Model Group=<id>"), whole or
+    # without its vendor segment; the id contains "reasoning" / "thinking",
+    # which must not lock the turn.
+    _BODIES.pop(mode, None)
+    lines, sink = _capture("WARNING")
+    try:
+        client = _client(model, route)
+        await _step(client, provider_port, mode, route, model, "off")
+        assert len(_BODIES.pop(mode)) == 2
+        await _step(client, provider_port, mode, route, model, "off")
+        key, _ = _OFF_ON_THE_WIRE[route]
+        assert key in _BODIES.pop(mode)[0]
+    finally:
+        logger.remove(sink)
+    assert not any("refused thinking off" in line for line in lines)
+
+
+@pytest.mark.parametrize("route", ["anthropic", "openai"])
+@pytest.mark.parametrize("model", _ECHOED_IDS)
+async def test_a_real_refusal_still_locks_when_the_id_is_echoed(provider_port, route, model):
+    _BODIES.pop("echo-refusal", None)
+    lines, sink = _capture("WARNING")
+    try:
+        client = _client(model, route)
+        await _step(client, provider_port, "echo-refusal", route, model, "off")
+        assert len(_BODIES.pop("echo-refusal")) == 2
+        await _step(client, provider_port, "echo-refusal", route, model, "off")
+        [later] = _BODIES.pop("echo-refusal")
+    finally:
+        logger.remove(sink)
+    assert not any(k in later for k in _THINKING_KEYS)
+    assert sum("refused thinking off" in line for line in lines) == 1

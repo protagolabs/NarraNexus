@@ -34,7 +34,7 @@ import os
 import signal
 import sys
 import uuid
-from typing import Any, AsyncGenerator, get_args
+from typing import Any, AsyncGenerator, NamedTuple, cast, get_args
 
 from loguru import logger
 
@@ -334,14 +334,14 @@ class NexusAgent:
         extra_env: dict[str, str] | None,
         kwargs: dict[str, Any],
     ) -> dict[str, Any]:
-        protocol, model, api_key, base_url, auth_type, thinking = _resolve_provider()
-        if auth_type in SUBSCRIPTION_AUTH_TYPES:
+        provider = _resolve_provider()
+        if provider.auth_type in SUBSCRIPTION_AUTH_TYPES:
             raise ValueError(
                 "nexus_power drives the provider API directly and cannot use "
                 "subscription OAuth credentials; keep this agent on the "
                 "claude_code framework or configure an API-key provider"
             )
-        if not model:
+        if not provider.model:
             raise ValueError(
                 "nexus_power has no model configured for this turn — bind an "
                 "anthropic- or openai-protocol provider to the agent slot"
@@ -352,25 +352,25 @@ class NexusAgent:
         # channel reply tools (lark_cli & co.) are part of the surface too.
         expressive = tuple(kwargs.get("expressive_tools") or ())
         llm_extra: dict[str, Any] = {}
-        if protocol == "anthropic" and auth_type == "bearer_token" and api_key:
+        if provider.protocol == "anthropic" and provider.auth_type == "bearer_token" and provider.api_key:
             # Anthropic-protocol gateways expecting Authorization: Bearer
             # (litellm's anthropic route sends x-api-key; add the header).
-            llm_extra["extra_headers"] = {"Authorization": f"Bearer {api_key}"}
+            llm_extra["extra_headers"] = {"Authorization": f"Bearer {provider.api_key}"}
         # Platform-origin binding: forward the broker identity token so our
         # gateway can prove the call originates on-platform. ONLY to our own
         # gateway (never a BYOK third party). The token lives on the config the
         # resolver picked (claude for anthropic, codex for openai).
         _identity_token = (
-            claude_config.identity_token if protocol == "anthropic"
+            claude_config.identity_token if provider.protocol == "anthropic"
             else codex_config.identity_token
         )
-        if _identity_token and _is_own_gateway_url(base_url):
+        if _identity_token and _is_own_gateway_url(provider.base_url):
             _headers = dict(llm_extra.get("extra_headers") or {})
             _headers["X-NarraNexus-Identity-Token"] = _identity_token
             llm_extra["extra_headers"] = _headers
         _merge_llm_extra(
             llm_extra,
-            _request_identity_params(protocol, base_url, kwargs.get("agent_id")),
+            _request_identity_params(provider.protocol, provider.base_url, kwargs.get("agent_id")),
         )
         # Per-turn fast-mode profile. Arrives as the in-process model or as
         # its model_dump() dict off the executor wire — normalize once here.
@@ -383,7 +383,9 @@ class NexusAgent:
         prompt_mode = profile.prompt_mode if profile is not None else "full"
         if profile is not None and profile.reasoning_effort:
             # litellm passthrough: rides ModelParams.extra straight into
-            # acompletion kwargs — the gateway's reasoning knob.
+            # acompletion kwargs — the gateway's reasoning knob. This fast-mode
+            # profile is the ONLY writer of the key: NexusPower does not read
+            # the slot's ``reasoning_effort`` (``_resolve_provider``).
             llm_extra["reasoning_effort"] = profile.reasoning_effort
         options: dict[str, Any] = {
             "cwd": self.working_path,
@@ -394,12 +396,12 @@ class NexusAgent:
             # roots this turn may additionally read. Absent → unchanged
             # workspace-only confinement.
             "extra_accessible_roots": tuple(kwargs.get("extra_accessible_roots") or ()),
-            "model": model,
-            "provider": protocol,
-            "api_key": api_key,
-            "base_url": base_url,
+            "model": provider.model,
+            "provider": provider.protocol,
+            "api_key": provider.api_key,
+            "base_url": provider.base_url,
             "llm_extra": llm_extra,
-            "thinking": thinking,
+            "thinking": provider.thinking,
             "mcp_servers": mcp_servers,
             "disallowed_tools": tuple(kwargs.get("disallowed_tools") or ()),
             "deferred_tools": tuple(kwargs.get("deferred_tools") or ()),
@@ -617,9 +619,19 @@ class NexusAgent:
         return None
 
 
-def _resolve_provider() -> tuple[str, str, str, str, str, str]:
-    """Pick this turn's provider config:
-    (protocol, model, key, base_url, auth, thinking).
+class _ResolvedProvider(NamedTuple):
+    """This turn's provider settings, read off the config the resolver filled."""
+
+    protocol: str
+    model: str
+    api_key: str
+    base_url: str
+    auth_type: str
+    thinking: ThinkingSetting
+
+
+def _resolve_provider() -> _ResolvedProvider:
+    """Pick this turn's provider config.
 
     NexusPower is protocol-agnostic by construction — it drives the
     provider API itself rather than shelling out to a CLI, so it works
@@ -628,38 +640,47 @@ def _resolve_provider() -> tuple[str, str, str, str, str, str]:
     whichever one carries a model: anthropic first (the platform's
     default family), then openai. The slot's thinking switch is read off
     that SAME config: both carry it, and only the chosen one is this turn's.
+
+    The slot's ``reasoning_effort`` (carried by both configs too) is NOT
+    read: NexusPower sends no effort of the user's choosing, and the slot's
+    effort select has no effect on it. Wiring it needs decisions this code
+    does not make: the effort vocabulary per dialect (incl. "max"), its
+    priority against fast mode's effort, and that litellm turns an effort
+    into an ENABLED thinking budget on the anthropic route.
     """
     if claude_config.model:
-        return (
-            "anthropic",
-            claude_config.model,
-            claude_config.api_key or "",
-            claude_config.base_url or "",
-            claude_config.auth_type or "api_key",
-            _neutral_thinking(claude_config.thinking),
+        return _ResolvedProvider(
+            protocol="anthropic",
+            model=claude_config.model,
+            api_key=claude_config.api_key or "",
+            base_url=claude_config.base_url or "",
+            auth_type=claude_config.auth_type or "api_key",
+            thinking=_neutral_thinking(claude_config.thinking),
         )
     if codex_config.model:
         # codex_config is the platform's carrier for "the agent slot on an
         # openai-protocol provider" — shared with codex_cli, never with
         # the helper slot (that is openai_config).
-        return (
-            "openai",
-            codex_config.model,
-            codex_config.api_key or "",
-            codex_config.base_url or "",
-            codex_config.auth_type or "api_key",
-            _neutral_thinking(codex_config.thinking),
+        return _ResolvedProvider(
+            protocol="openai",
+            model=codex_config.model,
+            api_key=codex_config.api_key or "",
+            base_url=codex_config.base_url or "",
+            auth_type=codex_config.auth_type or "api_key",
+            thinking=_neutral_thinking(codex_config.thinking),
         )
-    return ("anthropic", "", "", "", "api_key", "")
+    return _ResolvedProvider(
+        protocol="anthropic", model="", api_key="", base_url="", auth_type="api_key", thinking=""
+    )
 
 
-def _neutral_thinking(value: str) -> str:
+def _neutral_thinking(value: str) -> ThinkingSetting:
     """The slot's thinking switch in the neutral vocabulary
     (``ThinkingSetting``). An unknown value is auto, with a log line — the
     same reading the claude adapter gives it, and never a failed turn (the
     wire contract would reject it)."""
     if value in get_args(ThinkingSetting):
-        return value
+        return cast(ThinkingSetting, value)
     logger.warning(f"[nexus_power] unknown neutral thinking value {value!r}; treating as auto")
     return ""
 

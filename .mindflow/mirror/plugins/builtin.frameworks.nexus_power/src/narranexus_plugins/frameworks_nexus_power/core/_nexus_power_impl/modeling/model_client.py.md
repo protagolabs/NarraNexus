@@ -21,15 +21,22 @@ stub: false
 - **"off" 时 `_THINKING_KEYS` 里的键全部让位**：快速模式往 extras 放的 `reasoning_effort="low"` 若留在 `thinking: disabled` 旁边，
   litellm 会在 anthropic 路由上对目录内 Claude 模型把它映射成**开启**的 thinking 预算（Opus 4.6 还会留下 `output_config.effort`）。
   用户的 off 优先；槽位不是 off 时快速模式原样不动。
+- 是否发关闭参数是一个正向布尔 `send_off`（槽位为 off、本 turn 未锁定、profile 未标实测必拒）。
 - **实测必拒的模型不发**：`profile.thinking_off_refused_on` 含本 route 时不带参数（由 [[profiles]] 的 `_THINKING_OFF_REFUSED`
   按实测数据给出），省掉每 turn 一次 400 + 重发；每 turn 打一条 info（model + route），运维能看到用户的 off 为什么没兑现。
 - **兜底（`_thinking_off_stream`）**：表外的模型若拒绝，`_refused_as_written` 认两种形状：分类为 INVALID_REQUEST（400/422/404、
   litellm 的 UnsupportedParamsError）；或分类为 SERVER_ERROR / UNKNOWN 且链上有点名**我们发出的那个键**的
   `got an unexpected keyword argument 'thinking'`（或 `'reasoning_effort'`）TypeError——litellm 1.94 把 anthropic 协议卡上的裸 OpenAI 目录 id（`gpt-5.1`、`o3`）交给 OpenAI SDK，后者在发请求前就拒绝
   `thinking`，被包成可重试的 InternalServerError。其他分类（限流、overflow 等 loop 自己处理的）链下挂着什么都不重发；别的 TypeError
-  （包括点名别的关键字的，可能是我们或 litellm 自己的 bug，或来自处理一个 provider 已经计费的响应）也不重发。命中时这一步不带参数重发一次（即修复前的请求）；只在拿到第一个 chunk 之前判断，
-  已有输出流出后的错误一律原样抛出。重发被接受 → 本 turn 余下各步直接发不带参数的请求（每 turn 一次拒绝，打 warning）；重发也失败
-  → 抛重发的错误，下一步照旧带 off。重发放在 `except` 块之外，免得它的错误把拒绝挂成 `__context__`（分类器沿链读最内层状态码）。
+  （包括点名别的关键字的，可能是我们或 litellm 自己的 bug，或来自处理一个 provider 已经计费的响应）也不重发。命中时这一步不带参数重发一次（即修复前的请求）；只在拿到第一个 chunk 之前判断，已有输出流出后的错误一律原样抛出。
+  **重发与锁定 turn 是两个判断**：重发被接受后，只有第一次的错误文本点名了我们发的键（`thinking` / `reasoning_effort`）或含
+  `reasoning`（不分大小写，`_names_the_parameter`；故意宽松，不匹配厂商措辞——实测的两种拒绝措辞毫无共同短语；匹配前先从文本里删掉
+  model id（整串和最后一段），因为错误常常只是回显 id——litellm proxy 会附「Received Model Group=<id>」——而 `x-ai/grok-4.20-reasoning`
+  这类 id 不能算证据）时，才锁定本 turn
+  （余下各步直接发不带参数的请求，打一条 warning）；否则只打 debug，下一步照旧带 off——偶发的上游抖动不会把 off 锁掉一整个 turn，
+  也不会留下误导性的「该路由拒绝 thinking off」日志。没锁定时同一 turn 内的请求可能在默认思考与 off 之间交替（例如 keep profile 的模型，
+  后一个 off 请求会带着前面步骤的 reasoning_content；端点若以点名 reasoning 的措辞拒绝，本 turn 就锁定、照常继续）。代价：用两者都不提的措辞拒绝该参数的端点，每 **step** 付一次 400，而不是每 turn。
+  重发也失败 → 抛重发的错误，下一步照旧带 off。重发放在 `except` 块之外，免得它的错误把拒绝挂成 `__context__`（分类器沿链读最内层状态码）。
   分类器由 [[assembly]] 注入，与 loop 用的是同一个实例；状态存在 client 实例上，一个 client 服务一个 turn。
 - 不改 `output_budget` 的思考地板：路由若静默忽略了参数，降地板会重现空产出事故。
 

@@ -113,6 +113,10 @@ _PROFILES: tuple[ProviderProfile, ...] = (
 #     endpoint and cannot be disabled";
 #   claude-opus-5-5, openai route: 400 "does not support reasoning effort
 #     'none'; use low, medium, high, xhigh or max".
+# The keys are the ids VERBATIM as the dev gateway's ``/v1/models`` listed
+# them that day, and the probe sent each as the slot's model, so they reached
+# ``resolve_profile`` in exactly this form (the free-tier slot stores the
+# gateway id, e.g. ``deepseek-ai/DeepSeek-V4-Pro``).
 _THINKING_OFF_REFUSED: dict[str, frozenset[str]] = {
     "x-ai/grok-4.5": frozenset({"anthropic", "openai"}),
     "x-ai/grok-4.7": frozenset({"anthropic", "openai"}),
