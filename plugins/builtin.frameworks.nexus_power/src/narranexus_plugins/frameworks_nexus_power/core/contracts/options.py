@@ -34,6 +34,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from narranexus_plugins.frameworks_nexus_power.core.contracts.model import ThinkingSetting
+
 
 class SubagentSpec(BaseModel):
     """One predefined subagent (mirrors a claude sdk ``agents`` entry).
@@ -99,7 +101,7 @@ class TurnOptions(BaseModel):
     provider: str | None = None
     api_key: str = ""
     base_url: str = ""
-    thinking: bool = False
+    thinking: ThinkingSetting = ""  # the agent slot's switch, see ModelParams
     llm_extra: dict[str, Any] = Field(default_factory=dict)
     # ^ passthrough params for the model call (litellm kwargs — e.g.
     #   extra_headers for bearer-token providers). Dialect content only;

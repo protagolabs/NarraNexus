@@ -1,8 +1,28 @@
 ---
 code_file: plugins/builtin.frameworks.nexus_power/src/narranexus_plugins/frameworks_nexus_power/adapter/nexus_agent.py
-last_verified: 2026-09-11
+last_verified: 2026-12-03
 stub: false
 ---
+
+## 2026-12-03 — `_ResolvedProvider`；槽位的 `reasoning_effort` 明确不读
+
+`_resolve_provider` 返回 `_ResolvedProvider`（NamedTuple：protocol / model / api_key / base_url / auth_type / thinking），
+调用点按名字取，不再靠六个同类型位置对齐；`_neutral_thinking` 返回 `ThinkingSetting`。
+
+**NexusPower 不读槽位的 `reasoning_effort`**：两份 config 都带着它（resolver 与 thinking 成对写入），但本文件只取 thinking；
+`llm_extra["reasoning_effort"]` 的唯一写入方是快速模式的 `turn_profile`。所以 agent 模型设置里的 reasoning effort 下拉框对
+NexusPower agent 没有效果。没接的原因是接线需要先定三件事：每个方言的 effort 词汇（含 "max"）、与快速模式 effort 的优先级、
+anthropic 路由上 litellm 会把 effort 映射成开启的 thinking 预算。
+
+## 2026-12-02 — payload 的 `thinking` 取自本 turn 选中的那份 config
+
+原来写的是 `claude_config.thinking == "enabled"`：槽位从不存 "enabled"（值域是 `""`/`"on"`/`"off"`），openai 协议时也错读了 claude 那份，
+结果还没人读。现在 `_resolve_provider` 多返回一项 thinking，取自它选中的同一份 config（anthropic → `claude_config`，openai →
+`codex_config`；两者都由 resolver 填）。未知值经 `_neutral_thinking` 按 auto 处理并打 log（与 claude 适配器的读法一致），不让 turn 失败。
+
+云端链路：resolver 把槽位值写进 `ClaudeConfig/CodexConfig.thinking` → `serialize_provider_configs`（`dataclasses.asdict`）随
+`/agent-loop` 请求体到 executor → `apply_provider_configs` 重设 ContextVar → 本文件写进 payload → runner 子进程 `TurnOptions` → `ModelParams`。
+`tests/nexus_power/test_thinking_setting.py::test_the_slot_setting_crosses_the_executor_wire` 走真 runner 子进程，断言 provider 收到的字节。
 
 ## 2026-09-11 — 按协议发 per-agent 请求标识（`_request_identity_params`）
 

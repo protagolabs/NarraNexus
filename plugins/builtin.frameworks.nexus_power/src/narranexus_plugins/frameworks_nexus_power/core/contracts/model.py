@@ -26,6 +26,8 @@ ProviderMessage = dict[str, Any]
 #: subprocess transport); lives on the ProviderMessage contract so neither side
 #: reaches into the other's package for it.
 from narranexus.platform.schema.steer_schema import STEER_ID_KEY  # noqa: E402 — the platform owns the key; re-exported for the loop
+#: The slot's thinking vocabulary; the platform owns it, like the key above.
+from narranexus.platform.schema.provider_schema import ThinkingSetting  # noqa: E402
 
 
 @dataclass(frozen=True)
@@ -60,6 +62,13 @@ class ProviderProfile:
     # catalog rows are sourced True and on what evidence.
     thinks_by_default: bool = False
     supports_arg_delta: bool = False   # streamed tool-argument fragments
+    # Wire routes ("anthropic" / "openai") on which THIS MODEL was measured to
+    # refuse every thinking-off parameter, so the model client does not send
+    # one there (the slot's "off" cannot be honoured; the request is the one
+    # sent for "on"). Model-specific and measured only — see
+    # ``_THINKING_OFF_REFUSED`` in profiles.py; unlisted models get the
+    # per-turn fail-safe in the model client instead.
+    thinking_off_refused_on: frozenset[str] = frozenset()
     max_breakpoints: int = 4           # Anthropic-style cache_control budget
     context_window: int = 128_000      # tokens; compaction thresholds key off this
     max_output_tokens: int = 8_192
@@ -97,7 +106,10 @@ class ModelParams:
     provider: str | None = None
     api_key: str = ""
     base_url: str = ""
-    thinking: bool = False
+    # The agent slot's neutral thinking switch, as the user set it. The
+    # model client turns "off" into the route's own disable parameter;
+    # "on" and "" send none (the provider's default applies).
+    thinking: ThinkingSetting = ""
     extra: dict[str, Any] = field(default_factory=dict)
 
 

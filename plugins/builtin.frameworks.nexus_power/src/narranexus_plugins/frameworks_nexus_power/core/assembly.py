@@ -414,14 +414,15 @@ async def run_turn_events(
             return "\n\n".join(p for p in parts if p)
 
         projector_seat = dataclasses.replace(seat, base_messages=base_messages, tail=_tail)
+        errors = DefaultErrorClassifier()
         assembly = LoopAssembly(
-            model=LiteLLMModelClient(profile, LitellmClient()),
+            model=LiteLLMModelClient(profile, LitellmClient(), errors=errors),
             tools=dispatcher,
             projector=ep.resolve_one(ep.PROJECTOR, projector_seat),
             log=log or NullEventLogWriter(),
             cancel=cancel,
             expression=expression,
-            errors=DefaultErrorClassifier(),
+            errors=errors,
             compaction=ep.resolve_one(ep.COMPACTION, seat),
             stop=ep.resolve_one(ep.STOP, seat),
             params=params,

@@ -1,6 +1,6 @@
 ---
 code_file: plugins/builtin.frameworks.nexus_power/src/narranexus_plugins/frameworks_nexus_power/core/_nexus_power_impl/modeling/model_client.py
-last_verified: 2026-12-02
+last_verified: 2026-12-03
 stub: false
 ---
 
@@ -8,6 +8,46 @@ stub: false
 
 本文件不再定价：loop 不在 turn_done 里报价，平台的 `record_cost` 按自己的价目表（[[model_pricing]] + `calculate_cost`，
 桶的算法与原 `price_usage` 一致）从 usage 算。下面旧条目里提到的 `price_usage` 已不存在。
+
+## 2026-12-02 — 尊重 agent 槽位的 thinking 开关（只映射 "off"）
+
+`ModelParams.thinking`（槽位的中性值 `""`/`"on"`/`"off"`，[[model]]）在这里落成线上参数，按**线上协议**（`_wire_protocol` 的 route）
+而不是按模型取词：`_THINKING_OFF` 里 anthropic 路由是 `thinking: {"type": "disabled"}`，openai 路由是 `reasoning_effort: "none"`——
+这是两个协议自己的词汇。只映射 "off"；"on" 与 auto 什么都不发，沿用 provider 默认，行为与修复前相同。
+
+- **`allowed_openai_params` 是让参数真正上线的关键**（`_with_thinking_off`）：`LitellmClient` 开着 `drop_params`，litellm 1.94 对
+  目录里没标 reasoning 能力的 model id（两条路由上的 `deepseek-ai/*` 都是）会静默删掉 `thinking` / `reasoning_effort`，按发出的字节实测。
+  已有的 `allowed_openai_params` 条目保留。
+- **"off" 时 `_THINKING_KEYS` 里的键全部让位**：快速模式往 extras 放的 `reasoning_effort="low"` 若留在 `thinking: disabled` 旁边，
+  litellm 会在 anthropic 路由上对目录内 Claude 模型把它映射成**开启**的 thinking 预算（Opus 4.6 还会留下 `output_config.effort`）。
+  用户的 off 优先；槽位不是 off 时快速模式原样不动。
+- 是否发关闭参数是一个正向布尔 `send_off`（槽位为 off、本 turn 未锁定、profile 未标实测必拒）。
+- **实测必拒的模型不发**：`profile.thinking_off_refused_on` 含本 route 时不带参数（由 [[profiles]] 的 `_THINKING_OFF_REFUSED`
+  按实测数据给出），省掉每 turn 一次 400 + 重发；每 turn 打一条 info（model + route），运维能看到用户的 off 为什么没兑现。
+- **兜底（`_thinking_off_stream`）**：表外的模型若拒绝，`_refused_as_written` 认两种形状：分类为 INVALID_REQUEST（400/422/404、
+  litellm 的 UnsupportedParamsError）；或分类为 SERVER_ERROR / UNKNOWN 且链上有点名**我们发出的那个键**的
+  `got an unexpected keyword argument 'thinking'`（或 `'reasoning_effort'`）TypeError——litellm 1.94 把 anthropic 协议卡上的裸 OpenAI 目录 id（`gpt-5.1`、`o3`）交给 OpenAI SDK，后者在发请求前就拒绝
+  `thinking`，被包成可重试的 InternalServerError。其他分类（限流、overflow 等 loop 自己处理的）链下挂着什么都不重发；别的 TypeError
+  （包括点名别的关键字的，可能是我们或 litellm 自己的 bug，或来自处理一个 provider 已经计费的响应）也不重发。命中时这一步不带参数重发一次（即修复前的请求）；只在拿到第一个 chunk 之前判断，已有输出流出后的错误一律原样抛出。
+  **重发与锁定 turn 是两个判断**：重发被接受后，只有第一次的错误文本点名了我们发的键（`thinking` / `reasoning_effort`）或含
+  `reasoning`（不分大小写，`_names_the_parameter`；故意宽松，不匹配厂商措辞——实测的两种拒绝措辞毫无共同短语；匹配前先从文本里删掉
+  model id（整串和最后一段），因为错误常常只是回显 id——litellm proxy 会附「Received Model Group=<id>」——而 `x-ai/grok-4.20-reasoning`
+  这类 id 不能算证据）时，才锁定本 turn
+  （余下各步直接发不带参数的请求，打一条 warning）；否则只打 debug，下一步照旧带 off——偶发的上游抖动不会把 off 锁掉一整个 turn，
+  也不会留下误导性的「该路由拒绝 thinking off」日志。没锁定时同一 turn 内的请求可能在默认思考与 off 之间交替（例如 keep profile 的模型，
+  后一个 off 请求会带着前面步骤的 reasoning_content；端点若以点名 reasoning 的措辞拒绝，本 turn 就锁定、照常继续）。代价：用两者都不提的措辞拒绝该参数的端点，每 **step** 付一次 400，而不是每 turn。
+  重发也失败 → 抛重发的错误，下一步照旧带 off。重发放在 `except` 块之外，免得它的错误把拒绝挂成 `__context__`（分类器沿链读最内层状态码）。
+  分类器由 [[assembly]] 注入，与 loop 用的是同一个实例；状态存在 client 实例上，一个 client 服务一个 turn。
+- 不改 `output_budget` 的思考地板：路由若静默忽略了参数，降地板会重现空产出事故。
+
+2026-12-03 经 dev 免费档网关（llm-gateway → litellm proxy → NetMind）按 executor 的发法实测（每格一次请求）：没有任何 5xx；
+拒绝全是 400（会重发）。两条路由都拒：grok-4.5、grok-4.7；只在 openai 路由拒：claude-opus-5-5（anthropic 路由上 `disabled`
+经该网关没被拒）——这三个进了 profiles 的表。DeepSeek V4-Pro 两条路由 off 后推理 token 为 0（auto 时有）。openai 路由上
+claude-opus-5、sonnet-4-6、sonnet-5、gemini-3.1-pro-preview 接受 `"none"` 但仍回推理（关不掉，也不报错）。anthropic 路由上网关
+不回推理内容，非 Claude 上游是否真关从响应看不出来。
+
+测试 `tests/nexus_power/test_thinking_setting.py`：真 litellm 打原始 socket 假 provider，断言**收到的字节**（自家 dict 的单测正是被静默丢弃骗过的那种假绿）；
+litellm 从 socket 造不出来的形状（输出后的 INVALID_REQUEST、限流下挂 TypeError）用脚本化的 transport 替身、真 litellm 异常类钉住。
 
 ## 2026-12-02 — 未缓存部分算出负数时告警
 
