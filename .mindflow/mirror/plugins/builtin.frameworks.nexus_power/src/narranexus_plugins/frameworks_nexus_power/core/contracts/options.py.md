@@ -1,8 +1,13 @@
 ---
 code_file: plugins/builtin.frameworks.nexus_power/src/narranexus_plugins/frameworks_nexus_power/core/contracts/options.py
-last_verified: 2026-09-03
+last_verified: 2026-12-02
 stub: false
 ---
+
+## 2026-12-02 — `thinking` 改为槽位的中性三值
+
+`TurnOptions.thinking` 由 `bool` 改为 `ThinkingSetting`（默认 `""`），原样进 `ModelParams.thinking`（[[model]]）。写入方是
+`nexus_agent._build_request_payload`，它保证只写合法值，所以 pydantic 校验不会因脏的槽位值让 turn 失败。
 
 ## 2026-09-03（批 2a.5）— `deferred_tools`
 

@@ -95,6 +95,30 @@ _PROFILES: tuple[ProviderProfile, ...] = (
 )
 
 
+# Models that refuse EVERY thinking-off parameter on a route, by platform
+# model id -> the routes measured to refuse. Matching is EXACT on the
+# lower-cased id the slot carries, i.e. the gateway / NetMind form
+# (``x-ai/grok-4.7``); a bare direct-provider id (``grok-4.7`` on a BYOK
+# xAI card) is not in the table and goes through the per-turn fail-safe.
+# A refusal costs a 400 and a re-send on every turn (model_client
+# ``_thinking_off_stream``), so a measured "always" is data here and the
+# parameter is never sent. Rows are measurements only — never a guess from
+# a family name: grok-4.3 and grok-4.20-reasoning accepted it, and Opus 5.5's
+# ``thinking: disabled`` on the anthropic route was not refused through the
+# dev gateway (vendor docs list a 400 for it; the gateway may drop the
+# field), so neither is listed. Measured 2026-12-03 through the dev free-tier
+# gateway (llm-gateway, NetMind upstream), litellm 1.94 as the executor
+# sends it, one request per cell:
+#   grok-4.5 / grok-4.7, both routes: 400 "Reasoning is mandatory for this
+#     endpoint and cannot be disabled";
+#   claude-opus-5-5, openai route: 400 "does not support reasoning effort
+#     'none'; use low, medium, high, xhigh or max".
+_THINKING_OFF_REFUSED: dict[str, frozenset[str]] = {
+    "x-ai/grok-4.5": frozenset({"anthropic", "openai"}),
+    "x-ai/grok-4.7": frozenset({"anthropic", "openai"}),
+    "anthropic/claude-opus-5-5": frozenset({"openai"}),
+}
+
 # Room left for the request framing the estimate cannot see (tool
 # schemas, system preamble, the provider's own bookkeeping).
 _HEADROOM_MARGIN_TOKENS = 4_096
@@ -212,9 +236,12 @@ def resolve_profile(model: str, provider: str | None = None) -> ProviderProfile:
     The two halves have different keys and mixing them is a bug: an
     anthropic-protocol endpoint really does take cache_control
     breakpoints whatever it is serving, but how many tokens that model
-    will emit is nothing to do with the protocol it speaks.
+    will emit is nothing to do with the protocol it speaks. The measured
+    thinking-off refusals (``_THINKING_OFF_REFUSED``) are per model too.
     """
-    return _with_model_limits(_dialect_profile(model, provider), model)
+    profile = _with_model_limits(_dialect_profile(model, provider), model)
+    refused_on = _THINKING_OFF_REFUSED.get((model or "").lower())
+    return replace(profile, thinking_off_refused_on=refused_on) if refused_on else profile
 
 
 def _dialect_profile(model: str, provider: str | None) -> ProviderProfile:

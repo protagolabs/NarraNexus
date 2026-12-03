@@ -60,7 +60,7 @@ async def test_pushed_injection_reaches_the_next_model_request_in_process(monkey
     fake = _FakeModel()
     import narranexus_plugins.frameworks_nexus_power.core._nexus_power_impl.modeling.model_client as mc_mod
     import narranexus.platform.agent_framework.llm.litellm_client as lc_mod
-    monkeypatch.setattr(mc_mod, "LiteLLMModelClient", lambda profile, client: fake)
+    monkeypatch.setattr(mc_mod, "LiteLLMModelClient", lambda profile, client, **_: fake)
     monkeypatch.setattr(lc_mod, "LitellmClient", lambda *a, **k: object())
 
     channel = SteerChannel()
@@ -114,7 +114,7 @@ async def test_consumed_signal_flows_back_to_on_consumed_in_process(monkeypatch)
     fake = _FakeModel()
     import narranexus_plugins.frameworks_nexus_power.core._nexus_power_impl.modeling.model_client as mc_mod
     import narranexus.platform.agent_framework.llm.litellm_client as lc_mod
-    monkeypatch.setattr(mc_mod, "LiteLLMModelClient", lambda profile, client: fake)
+    monkeypatch.setattr(mc_mod, "LiteLLMModelClient", lambda profile, client, **_: fake)
     monkeypatch.setattr(lc_mod, "LitellmClient", lambda *a, **k: object())
 
     channel = SteerChannel()

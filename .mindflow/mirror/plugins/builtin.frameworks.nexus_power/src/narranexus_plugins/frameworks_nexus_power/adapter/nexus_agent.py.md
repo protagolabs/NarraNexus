@@ -1,8 +1,18 @@
 ---
 code_file: plugins/builtin.frameworks.nexus_power/src/narranexus_plugins/frameworks_nexus_power/adapter/nexus_agent.py
-last_verified: 2026-09-11
+last_verified: 2026-12-02
 stub: false
 ---
+
+## 2026-12-02 — payload 的 `thinking` 取自本 turn 选中的那份 config
+
+原来写的是 `claude_config.thinking == "enabled"`：槽位从不存 "enabled"（值域是 `""`/`"on"`/`"off"`），openai 协议时也错读了 claude 那份，
+结果还没人读。现在 `_resolve_provider` 多返回一项 thinking，取自它选中的同一份 config（anthropic → `claude_config`，openai →
+`codex_config`；两者都由 resolver 填）。未知值经 `_neutral_thinking` 按 auto 处理并打 log（与 claude 适配器的读法一致），不让 turn 失败。
+
+云端链路：resolver 把槽位值写进 `ClaudeConfig/CodexConfig.thinking` → `serialize_provider_configs`（`dataclasses.asdict`）随
+`/agent-loop` 请求体到 executor → `apply_provider_configs` 重设 ContextVar → 本文件写进 payload → runner 子进程 `TurnOptions` → `ModelParams`。
+`tests/nexus_power/test_thinking_setting.py::test_the_slot_setting_crosses_the_executor_wire` 走真 runner 子进程，断言 provider 收到的字节。
 
 ## 2026-09-11 — 按协议发 per-agent 请求标识（`_request_identity_params`）
 

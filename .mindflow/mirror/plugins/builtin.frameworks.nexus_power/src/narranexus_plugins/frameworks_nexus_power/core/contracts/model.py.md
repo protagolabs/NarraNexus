@@ -1,8 +1,18 @@
 ---
 code_file: plugins/builtin.frameworks.nexus_power/src/narranexus_plugins/frameworks_nexus_power/core/contracts/model.py
-last_verified: 2026-12-02
+last_verified: 2026-12-03
 stub: false
 ---
+
+## 2026-12-03 — `ProviderProfile.thinking_off_refused_on`
+
+`frozenset[str]`，默认空：这个模型在哪些线上 route（"anthropic" / "openai"）上实测拒绝一切 thinking-off 参数。per-model 事实，
+只由 [[profiles]] 的 `_THINKING_OFF_REFUSED` 填；[[model_client]] 据此不发注定 400 的参数。
+
+## 2026-12-02 — `ModelParams.thinking` 改为槽位的中性三值
+
+由 `bool = False`（无人读取）改为 `ThinkingSetting = ""`（`""`/`"on"`/`"off"`，类型别名从 `provider_schema` 引入，与 `SlotConfig.thinking`
+同一份词汇）。消费方是 [[model_client]]：只有 "off" 落成线上参数。
 
 ## 2026-12-02 — `ModelRequest.continued`
 

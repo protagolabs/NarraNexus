@@ -21,12 +21,17 @@ from __future__ import annotations
 import json
 import re
 import uuid
-from typing import Any, AsyncIterator, Literal
+from typing import Any, AsyncIterator, Callable, Literal
 from urllib.parse import urlparse
 
 from loguru import logger
 
+from narranexus_plugins.frameworks_nexus_power.core.contracts.errors import ErrorType, LoopError
+from narranexus_plugins.frameworks_nexus_power.core.contracts.protocols import ErrorClassifier
 from narranexus_plugins.frameworks_nexus_power.core.contracts.events import Usage
+from narranexus_plugins.frameworks_nexus_power.core._nexus_power_impl.session.error_classifier import (
+    DefaultErrorClassifier,
+)
 from narranexus_plugins.frameworks_nexus_power.core._nexus_power_impl.modeling.arg_stream import (
     SurrogateJoiner,
     scrub_json_strings,
@@ -77,6 +82,23 @@ _OWN_GATEWAY_HOSTS = ("llm-gateway", "litellm", "127.0.0.1", "localhost")
 # The wire protocol a request speaks; see ``_wire_protocol``.
 Route = Literal["anthropic", "openai"]
 
+# How each wire protocol says "do not think": the PROTOCOL's vocabulary,
+# not any model's — the Anthropic Messages API's ``thinking`` object and
+# the OpenAI Chat Completions API's ``reasoning_effort``. Only the slot's
+# "off" is mapped. "on" and auto send nothing, so the provider's default
+# applies. A model measured to refuse it on a route is not sent it there
+# (``ProviderProfile.thinking_off_refused_on``); any other refusal is
+# handled per turn by ``_thinking_off_stream``.
+_THINKING_OFF: dict[Route, dict[str, Any]] = {
+    "anthropic": {"thinking": {"type": "disabled"}},
+    "openai": {"reasoning_effort": "none"},
+}
+# Every extra that asks for thinking on either route. With "off" all of
+# them give way: a fast-mode ``reasoning_effort`` left beside
+# ``thinking: disabled`` is mapped by litellm onto an ENABLED thinking
+# budget on the anthropic route.
+_THINKING_KEYS = ("thinking", "reasoning_effort")
+
 # The Anthropic dialect wraps the per-step tail in this tag (see
 # ``_anthropic_messages``). In the text of every non-system message and
 # in the tail's own text, the ``<`` of every opener a model
@@ -117,9 +139,18 @@ def _is_own_gateway(base_url: str) -> bool:
 class LiteLLMModelClient:
     """Every provider goes through litellm first (dialects are data)."""
 
-    def __init__(self, profile: ProviderProfile, client: Any) -> None:
+    def __init__(
+        self, profile: ProviderProfile, client: Any, *, errors: ErrorClassifier | None = None
+    ) -> None:
         self.profile = profile
         self._client = client  # LitellmClient-shaped (injectable for tests)
+        # The loop's classifier (assembly passes its own), so "refused as
+        # written" below is judged by the same rules the loop retries by.
+        self._errors = errors or DefaultErrorClassifier()
+        # Set once this turn's provider refused the thinking-off parameter
+        # (``_thinking_off_stream``); one client serves one turn.
+        self._thinking_off_refused = False
+        self._measured_refusal_logged = False
 
     async def stream_step(self, request: ModelRequest) -> AsyncIterator[ModelEvent]:
         params = request.params
@@ -145,14 +176,37 @@ class LiteLLMModelClient:
         usage = Usage()
         stop_reason = ""
 
-        stream = self._client.stream_chat(
-            model=self._litellm_model(params.model, params.base_url, route),
-            messages=messages,
-            tools=tools or None,
-            api_key=params.api_key or None,
-            base_url=params.base_url or None,
-            extra=extra,
+        def open_stream(sent: dict[str, Any]) -> AsyncIterator[dict[str, Any]]:
+            return self._client.stream_chat(
+                model=self._litellm_model(params.model, params.base_url, route),
+                messages=messages,
+                tools=tools or None,
+                api_key=params.api_key or None,
+                base_url=params.base_url or None,
+                extra=sent,
+            )
+
+        measured_refusal = route in self.profile.thinking_off_refused_on
+        if params.thinking == "off" and measured_refusal and not self._measured_refusal_logged:
+            # Once per turn (one client serves one turn): why this user's
+            # "off" was not honoured is otherwise invisible.
+            self._measured_refusal_logged = True
+            logger.info(
+                f"[nexus_power] thinking off not sent: model {params.model!r} is measured "
+                f"to refuse it on the {route} route (profiles._THINKING_OFF_REFUSED)"
+            )
+        off = (
+            None if (
+                params.thinking != "off" or self._thinking_off_refused or measured_refusal
+            ) else _THINKING_OFF[route]
         )
+        if off is None:
+            stream = open_stream(extra)
+        else:
+            stream = self._thinking_off_stream(
+                open_stream, _with_thinking_off(extra, off), fallback=extra,
+                model=params.model, route=route,
+            )
         # Every provider text surface is made strictly UTF-8 encodable here,
         # at the source, so both run modes (subprocess and in-process
         # executor) get the same guarantee without an outlet-layer scrub.
@@ -242,6 +296,61 @@ class LiteLLMModelClient:
         yield ModelEvent(
             kind="done", payload={"stop_reason": stop_reason, "usage": usage}
         )
+
+    async def _thinking_off_stream(
+        self,
+        open_stream: Callable[[dict[str, Any]], AsyncIterator[dict[str, Any]]],
+        sent: dict[str, Any],
+        *,
+        fallback: dict[str, Any],
+        model: str,
+        route: Route,
+    ) -> AsyncIterator[dict[str, Any]]:
+        """The step's chunks, asking for thinking off; today's request if
+        the provider refuses that.
+
+        Not every model behind a route can turn thinking off (some vendors
+        require thinking, some effort scales have no "none"; BYOK endpoints
+        are unmeasured), and litellm itself refuses the keyword for some ids
+        it hands to another SDK (``_refused_as_written``). Models MEASURED to
+        refuse are not sent the parameter at all (``thinking_off_refused_on``);
+        this covers the rest. On such a refusal the step is re-sent once
+        as ``fallback`` — the extras without the disable parameter, i.e. the
+        request this turn sent before the setting was honoured. Nothing has
+        streamed yet, so the replay is invisible. If that one is accepted,
+        the parameter was the cause: the rest of this turn sends
+        ``fallback`` directly (one refusal per turn, logged). If it fails
+        too, the parameter was not the cause: its error is raised and the
+        next step asks for "off" again.
+
+        Errors the loop repairs (overflow, prefill, image) and provider
+        answers worth waiting on (rate limits, 5xx) are never re-sent here,
+        so the loop's backoff stays the only retry. The re-send runs OUTSIDE the
+        ``except`` block so its error does not chain the refusal as its
+        context, which the classifier walks."""
+        stream = open_stream(sent)
+        refusal: BaseException | None = None
+        try:
+            first = await anext(stream)
+        except StopAsyncIteration:
+            return
+        except Exception as exc:  # noqa: BLE001 - re-raised unless refused as written
+            if not _refused_as_written(self._errors.classify(exc), exc, tuple(_THINKING_OFF[route])):
+                raise
+            refusal = exc
+        if refusal is not None:
+            stream = open_stream(fallback)
+            first = await anext(stream, None)
+            self._thinking_off_refused = True
+            logger.warning(
+                f"[nexus_power] the {route} route refused thinking off for model "
+                f"{model!r}; this turn runs with the provider's default: {refusal}"
+            )
+            if first is None:
+                return
+        yield first
+        async for chunk in stream:
+            yield chunk
 
     # -- dialect application ------------------------------------------
 
@@ -387,6 +496,59 @@ def _wire_protocol(provider: str | None) -> Route:
     its request goes out over the OpenAI wire.
     """
     return "openai" if (provider or "").lower() == "openai" else "anthropic"
+
+
+def _refused_as_written(error: LoopError, exc: BaseException, sent: tuple[str, ...]) -> bool:
+    """Whether ``exc`` (classified as ``error``) refuses the request AS
+    WRITTEN — deterministic, so the same request without the thinking-off
+    parameter (whose keys are ``sent``) is worth one try.
+
+    Two shapes. The provider's invalid-request answer: INVALID_REQUEST
+    (400/422/404, litellm's UnsupportedParamsError). And a call a client
+    SDK refused before anything was sent: litellm 1.94 hands an
+    anthropic-protocol card serving a bare OpenAI catalog id (``gpt-5.1``,
+    ``o3``) to the OpenAI SDK, whose ``create()`` raises ``TypeError: ...
+    got an unexpected keyword argument 'thinking'``, wrapped as a retryable
+    InternalServerError. That shape is recognised only under a
+    SERVER_ERROR / UNKNOWN classification and only when the TypeError names
+    a key we sent: any other category (a rate limit, an overflow the loop
+    compacts) keeps its own handling whatever is chained beneath it, and any
+    other TypeError — another keyword included — may be a bug in our code or
+    litellm's, or come from handling a response the provider already billed."""
+    if error.error_type is ErrorType.INVALID_REQUEST:
+        return True
+    if error.error_type not in (ErrorType.SERVER_ERROR, ErrorType.UNKNOWN):
+        return False
+    signatures = tuple(f"{_UNEXPECTED_KEYWORD} '{key}'" for key in sent)
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        if isinstance(current, TypeError) and any(sig in str(current) for sig in signatures):
+            return True
+        seen.add(id(current))
+        current = current.__cause__ or current.__context__
+    return False
+
+
+# CPython's wording for a call that names a parameter the callee lacks.
+_UNEXPECTED_KEYWORD = "got an unexpected keyword argument"
+
+
+def _with_thinking_off(extra: dict[str, Any], off: dict[str, Any]) -> dict[str, Any]:
+    """``extra`` asking for thinking off: every thinking key replaced by
+    ``off``, and ``off``'s keys listed in ``allowed_openai_params``.
+
+    The listing is what makes the parameter reach the provider at all:
+    with ``drop_params`` on (``LitellmClient``), litellm 1.94 silently
+    removes ``thinking`` / ``reasoning_effort`` for every model id its
+    catalog does not mark as reasoning-capable — ``deepseek-ai/*`` on either
+    route among them (measured on the bytes sent). ``allowed_openai_params``
+    is litellm's per-call opt-out; it keeps any entries already there."""
+    sent = {k: v for k, v in extra.items() if k not in _THINKING_KEYS}
+    sent.update(off)
+    allowed = list(extra.get("allowed_openai_params") or ())
+    sent["allowed_openai_params"] = [*allowed, *(k for k in off if k not in allowed)]
+    return sent
 
 
 def _anthropic_messages(

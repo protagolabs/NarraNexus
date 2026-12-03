@@ -1,8 +1,13 @@
 ---
 code_file: plugins/builtin.frameworks.nexus_power/src/narranexus_plugins/frameworks_nexus_power/core/assembly.py
-last_verified: 2026-12-02
+last_verified: 2026-12-03
 stub: false
 ---
+
+## 2026-12-03 — model client 与 loop 共用一个错误分类器
+
+`build` 里只建一个 `DefaultErrorClassifier`，同时交给 `LoopAssembly.errors` 和 `LiteLLMModelClient(errors=…)`。model client 判断
+「thinking-off 参数被拒」时用的分类规则与 loop 决定重试/修复时用的是同一套，不再各自 new 一个。
 
 ## 2026-12-02 — 默认 StepRetry 拿到本 turn 的 cancel
 

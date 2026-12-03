@@ -59,7 +59,7 @@ def _install_capturing_loop(monkeypatch) -> dict:
     import narranexus.platform.agent_framework.llm.litellm_client as lc_mod
 
     monkeypatch.setattr(loop_mod, "NexusPowerLoop", _CapturingLoop)
-    monkeypatch.setattr(mc_mod, "LiteLLMModelClient", lambda profile, client: object())
+    monkeypatch.setattr(mc_mod, "LiteLLMModelClient", lambda profile, client, **_: object())
     monkeypatch.setattr(lc_mod, "LitellmClient", lambda *a, **k: object())
     return captured
 

@@ -1,8 +1,18 @@
 ---
 code_file: plugins/builtin.frameworks.nexus_power/src/narranexus_plugins/frameworks_nexus_power/core/_nexus_power_impl/modeling/profiles.py
-last_verified: 2026-09-11
+last_verified: 2026-12-03
 stub: false
 ---
+
+## 2026-12-03 — `_THINKING_OFF_REFUSED`：实测必拒 thinking-off 的模型
+
+平台 model id（小写）→ 实测拒绝的 route 集合，`resolve_profile` 叠到 `ProviderProfile.thinking_off_refused_on`（[[model]]），
+[[model_client]] 在这些 route 上不发关闭参数（槽位的 off 在那里兑现不了，请求与 "on" 相同；每 turn 打一条 info 说明原因）。
+按小写后的平台 model id **精确**匹配，即网关 / NetMind 形式（`x-ai/grok-4.7`）；直连厂商的裸 id（BYOK 的 `grok-4.7`）不在表里，
+走每 turn 兜底。只收实测，不按家族名推：同家族的 grok-4.3、grok-4.20-reasoning 接受；Opus 5.5 的 `thinking: disabled` 在
+anthropic 路由上经 dev 网关**没被拒**（厂商文档写的是 400，可能是网关把字段丢了），所以也不收。数据：2026-12-03 经 dev 免费档网关（NetMind 上游），litellm 1.94
+按 executor 的发法每格一次请求——grok-4.5 / grok-4.7 两条路由 400「Reasoning is mandatory … cannot be disabled」；claude-opus-5-5
+openai 路由 400「does not support reasoning effort "none"」。表外模型走 model_client 的每 turn 兜底。
 
 ## 2026-09-11 — 自填 id 按名字只借安全的事实
 

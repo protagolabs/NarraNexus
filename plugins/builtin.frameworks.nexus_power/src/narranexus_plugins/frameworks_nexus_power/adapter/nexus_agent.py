@@ -34,7 +34,7 @@ import os
 import signal
 import sys
 import uuid
-from typing import Any, AsyncGenerator
+from typing import Any, AsyncGenerator, get_args
 
 from loguru import logger
 
@@ -48,7 +48,10 @@ from narranexus.platform.agent_framework.providers.model_catalog import (
 )
 from narranexus.platform.agent_framework.loop.cancellation_view import CancellationView
 from narranexus.platform.schema.turn_profile import TurnProfile
-from narranexus.platform.schema.provider_schema import SUBSCRIPTION_AUTH_TYPES
+from narranexus.platform.schema.provider_schema import (
+    SUBSCRIPTION_AUTH_TYPES,
+    ThinkingSetting,
+)
 from narranexus.contracts.agent_events import (
     DATA_TYPE_DONE,
     TYPE_RAW_RESPONSE_EVENT,
@@ -331,7 +334,7 @@ class NexusAgent:
         extra_env: dict[str, str] | None,
         kwargs: dict[str, Any],
     ) -> dict[str, Any]:
-        protocol, model, api_key, base_url, auth_type = _resolve_provider()
+        protocol, model, api_key, base_url, auth_type, thinking = _resolve_provider()
         if auth_type in SUBSCRIPTION_AUTH_TYPES:
             raise ValueError(
                 "nexus_power drives the provider API directly and cannot use "
@@ -396,7 +399,7 @@ class NexusAgent:
             "api_key": api_key,
             "base_url": base_url,
             "llm_extra": llm_extra,
-            "thinking": bool(getattr(claude_config, "thinking", "") == "enabled"),
+            "thinking": thinking,
             "mcp_servers": mcp_servers,
             "disallowed_tools": tuple(kwargs.get("disallowed_tools") or ()),
             "deferred_tools": tuple(kwargs.get("deferred_tools") or ()),
@@ -614,15 +617,17 @@ class NexusAgent:
         return None
 
 
-def _resolve_provider() -> tuple[str, str, str, str, str]:
-    """Pick this turn's provider config: (protocol, model, key, base_url, auth).
+def _resolve_provider() -> tuple[str, str, str, str, str, str]:
+    """Pick this turn's provider config:
+    (protocol, model, key, base_url, auth, thinking).
 
     NexusPower is protocol-agnostic by construction — it drives the
     provider API itself rather than shelling out to a CLI, so it works
     with either of the platform's two provider families. The resolver
     populates the config matching the bound provider, so we simply take
     whichever one carries a model: anthropic first (the platform's
-    default family), then openai.
+    default family), then openai. The slot's thinking switch is read off
+    that SAME config: both carry it, and only the chosen one is this turn's.
     """
     if claude_config.model:
         return (
@@ -631,6 +636,7 @@ def _resolve_provider() -> tuple[str, str, str, str, str]:
             claude_config.api_key or "",
             claude_config.base_url or "",
             claude_config.auth_type or "api_key",
+            _neutral_thinking(claude_config.thinking),
         )
     if codex_config.model:
         # codex_config is the platform's carrier for "the agent slot on an
@@ -642,8 +648,20 @@ def _resolve_provider() -> tuple[str, str, str, str, str]:
             codex_config.api_key or "",
             codex_config.base_url or "",
             codex_config.auth_type or "api_key",
+            _neutral_thinking(codex_config.thinking),
         )
-    return ("anthropic", "", "", "", "api_key")
+    return ("anthropic", "", "", "", "api_key", "")
+
+
+def _neutral_thinking(value: str) -> str:
+    """The slot's thinking switch in the neutral vocabulary
+    (``ThinkingSetting``). An unknown value is auto, with a log line — the
+    same reading the claude adapter gives it, and never a failed turn (the
+    wire contract would reject it)."""
+    if value in get_args(ThinkingSetting):
+        return value
+    logger.warning(f"[nexus_power] unknown neutral thinking value {value!r}; treating as auto")
+    return ""
 
 
 def _merge_llm_extra(llm_extra: dict[str, Any], params: dict[str, Any]) -> None:
