@@ -42,6 +42,9 @@ from narranexus_plugins.job_module.job_trigger import _is_no_quota_failure
 from narranexus.platform.agent_framework.llm.litellm_client import LitellmClient
 from narranexus.platform.agent_runtime.execution_state import ExecutionState
 from narranexus.platform.agent_runtime.response_processor import ResponseProcessor
+from narranexus.platform.agent_runtime.response_processor import (
+    _is_auth_failure as _response_auth_failure,
+)
 from narranexus_plugins.frameworks_nexus_power.core.assembly import LoopAssembly
 from narranexus_plugins.frameworks_nexus_power.core.contracts.errors import ErrorType
 from narranexus_plugins.frameworks_nexus_power.core.contracts.events import (
@@ -103,6 +106,11 @@ _HTTP_MODES: dict[str, tuple[int, dict[str, str], str, str]] = {
     "503": (503, {}, "api_error", "Service unavailable"),
     "408": (408, {}, "timeout", "Request timeout"),
     "400": (400, {}, "invalid_request_error", "messages.0.content: field required"),
+    # A permanent 400 whose body carries the words the 401 / 403 AND-groups
+    # pair with ("invalid", "permission denied"): only the status code may
+    # tell it from a credential failure.
+    "400-words": (400, {}, "invalid_request_error",
+                  "permission denied for field `tools`: invalid parameter"),
     "401": (401, {}, "authentication_error", "invalid x-api-key"),
     "402": (402, {}, "account_error", "Upgrade your plan to continue"),
     "413": (413, {}, "request_too_large", "Request exceeds the maximum allowed number of bytes."),
@@ -359,48 +367,10 @@ def _serve_resume(conn: socket.socket, mode: str, anthropic: bool, body: bytes) 
     _reset(conn)
 
 
-# The provider URL — port included — ends up in every rendered error text,
-# and some platform markers are bare 3-digit substrings: the breaker's
-# transient markers "429" / "502" / "503" / "504" (circuit_breaker
-# ``_TRANSIENT_MARKERS``), the job module's auth marker "401"
-# (job_trigger ``_AUTH_FAILURE_MARKERS``) and the "403" half of failure.py's
-# invalid-credential AND-groups; "402" rides along for the "402 payment"
-# marker. A random port containing one of them flips a verdict (port 50443 made
-# a BUSINESS row TRANSIENT), so the fake provider never listens on one.
-_VERDICT_FLIPPING_NUMBERS: tuple[str, ...] = ("401", "402", "403", "429", "502", "503", "504")
-
-
 def _bind_loopback() -> socket.socket:
     listener = socket.socket()
     listener.bind(("127.0.0.1", 0))
     return listener
-
-
-def _bind_neutral_listener(bind=_bind_loopback) -> socket.socket:
-    while True:
-        listener = bind()
-        port = str(listener.getsockname()[1])
-        if not any(number in port for number in _VERDICT_FLIPPING_NUMBERS):
-            return listener
-        listener.close()
-
-
-def test_the_fake_provider_never_listens_on_a_verdict_flipping_port():
-    class _Socket:
-        def __init__(self, port):
-            self.port, self.closed = port, False
-
-        def getsockname(self):
-            return ("127.0.0.1", self.port)
-
-        def close(self):
-            self.closed = True
-
-    offered = [_Socket(50443), _Socket(42901), _Socket(35029), _Socket(41234)]
-    queue = list(offered)
-    chosen = _bind_neutral_listener(bind=lambda: queue.pop(0))
-    assert chosen.port == 41234
-    assert [s.closed for s in offered] == [True, True, True, False]
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -418,9 +388,7 @@ def _default_litellm_transport():
     litellm.in_memory_llm_clients_cache.flush_cache()
 
 
-@pytest.fixture(scope="module")
-def provider_port():
-    listener = _bind_neutral_listener()
+def _serve_fake_provider(listener: socket.socket) -> int:
     listener.listen(32)
 
     def serve() -> None:
@@ -433,7 +401,48 @@ def provider_port():
             threading.Thread(target=_answer, args=(conn,), daemon=True).start()
 
     threading.Thread(target=serve, daemon=True).start()
-    yield listener.getsockname()[1]
+    return listener.getsockname()[1]
+
+
+@pytest.fixture(scope="module")
+def provider_port():
+    listener = _bind_loopback()
+    yield _serve_fake_provider(listener)
+    listener.close()
+
+
+def _bind_status_digit_port(digits: str) -> socket.socket:
+    """A loopback listener on a port that contains ``digits``, from a fixed
+    candidate list (the first free one wins). Fails, never skips, when every
+    candidate is taken."""
+    candidates = [
+        int(f"{prefix}{digits}{suffix}")
+        for prefix in ("", "1", "2", "3", "4")
+        for suffix in ("", *map(str, range(10)), *map(str, range(10, 100)))
+    ]
+    for port in candidates:
+        if not 1024 < port < 65536:
+            continue
+        listener = socket.socket()
+        try:
+            listener.bind(("127.0.0.1", port))
+        except OSError:
+            listener.close()
+            continue
+        return listener
+    pytest.fail(f"no free loopback port containing {digits!r}")
+
+
+# The provider URL — port included — ends up in every rendered error text.
+# Every platform rule that reads a status code out of that text matches it as
+# a whole number (failure.py ``mentions_http_status`` / ``HttpStatus``), so the
+# fake provider may listen on any port. These ports carry each status the
+# platform's rules name; 50443 (a "504") flipped a BUSINESS row TRANSIENT
+# before those rules stopped matching digit substrings.
+@pytest.fixture(scope="module", params=["401", "402", "403", "504"])
+def status_digit_port(request):
+    listener = _bind_status_digit_port(request.param)
+    yield _serve_fake_provider(listener)
     listener.close()
 
 
@@ -603,6 +612,48 @@ async def test_platform_callers_read_the_turn_failure_the_same_way(
     assert _is_no_quota_failure(
         {"success": False, "error_type": legacy, "error": message}
     ) is paused
+
+
+# (mode, breaker category): permanent client errors — "400-words" carries
+# the words of both the 401 and the 403 AND-groups — and one dead credential.
+_DIGIT_PORT_VERDICTS = [
+    ("400", ErrorCategory.BUSINESS),
+    ("400-words", ErrorCategory.BUSINESS),
+    ("409", ErrorCategory.BUSINESS),
+    ("401", ErrorCategory.AUTH),
+]
+
+
+@pytest.mark.parametrize("mode, category", _DIGIT_PORT_VERDICTS)
+@pytest.mark.parametrize("route", ROUTES)
+async def test_a_status_digit_inside_the_provider_port_flips_no_platform_verdict(
+    status_digit_port, db_client, route, mode, category,
+):
+    """The PR #459 incident, end to end: a fake provider listening on a port
+    that contains a status number (50443 in the original run) answers with a
+    non-transient error. The rendered text carries the port; the platform
+    must still file the failure by what the provider said, not by the digits
+    inside the port (the "504" used to read as a gateway timeout, a "401" next
+    to "invalid" as a dead login)."""
+    from narranexus.platform.agent_framework.loop.circuit_breaker import record_failure
+    from narranexus.platform.repository.agent_circuit_breaker_repository import (
+        AgentCircuitBreakerRepository,
+    )
+
+    error = DefaultErrorClassifier().classify(
+        await _provider_error(status_digit_port, route, mode)
+    )
+    legacy, message = error.legacy_error_type(), error.message
+    assert f":{status_digit_port}/" in message, message
+    assert classify_agent_error(legacy, message) is category
+    if category is ErrorCategory.BUSINESS:
+        assert not _response_auth_failure(legacy, message)
+        assert classify_self_serviceable(legacy, message) is None
+
+    agent_id = f"ag_digit_port_{route}_{mode}"
+    await record_failure(agent_id, legacy, message, db=db_client)
+    row = await AgentCircuitBreakerRepository(db_client).get(agent_id)
+    assert row.failure_category == category.value
 
 
 @pytest.mark.parametrize("route", ROUTES)

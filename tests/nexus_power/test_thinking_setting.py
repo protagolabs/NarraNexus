@@ -61,7 +61,7 @@ from tests.nexus_power.test_provider_error_retry import (
     _ANTHROPIC_PREFIX,
     _OPENAI_DELTA,
     _anthropic_finish,
-    _bind_neutral_listener,
+    _bind_loopback,
     _openai_finish,
     _read_request,
 )
@@ -190,7 +190,7 @@ def _answer(conn: socket.socket) -> None:
 
 @pytest.fixture(scope="module")
 def provider_port():
-    listener = _bind_neutral_listener()
+    listener = _bind_loopback()
     listener.listen(32)
 
     def serve() -> None:

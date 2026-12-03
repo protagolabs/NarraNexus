@@ -102,6 +102,7 @@ from narranexus.platform.services.service_audit import ServiceAuditor
 # real-time layer already treats as self-serviceable.
 from narranexus.platform.agent_framework.llm.failure import (
     classify_self_serviceable,
+    mentions_http_status,
     OUT_OF_CREDIT_REASONS,
     SELF_SERVICEABLE_REASON_CONTEXT_WINDOW,
     SELF_SERVICEABLE_REASON_MODEL_NOT_FOUND,
@@ -222,7 +223,6 @@ _AUTH_FAILURE_MARKERS = (
     "not logged in",
     "expired token",
     "unauthorized",
-    "401",
 )
 
 
@@ -237,14 +237,17 @@ def _is_auth_failure(result: Dict[str, Any]) -> bool:
         # Platform-side executor failure: the owner cannot fix it by
         # re-authenticating, so it must back off and retry (COOLING), not pause
         # with a "reconfigure your provider" notice. Checked before the
-        # "401"/"unauthorized" substring markers, which the infra message's raw
-        # detail can contain (an executor rejecting the platform's own API
+        # "unauthorized" marker and the 401 status match below, which the
+        # infra message's raw detail can satisfy (an executor rejecting the platform's own API
         # token answers 401 — pre-review 2026-10-29).
         return False
     if et and et in _AUTH_FAILURE_ERROR_TYPES:
         return True
     msg = (result.get("error") or "").lower()
-    return any(m in msg for m in _AUTH_FAILURE_MARKERS)
+    # A 401 counts as a status code, not as the digits "401" anywhere: a
+    # port, an epoch timestamp or a token count containing them paused the
+    # job and told the owner to reconfigure a working provider.
+    return any(m in msg for m in _AUTH_FAILURE_MARKERS) or mentions_http_status(msg, 401)
 
 
 # Prefix of ``last_error`` on a run that delivered and then hit a non-fatal

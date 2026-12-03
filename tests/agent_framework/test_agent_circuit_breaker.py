@@ -1280,3 +1280,164 @@ def test_every_turn_entry_passes_the_breaker_gate():
     assert found == {rel: g + u for rel, (g, u, _why) in _TURN_CONSTRUCTORS.items()}
     for rel, (_g, ungated, why) in _TURN_CONSTRUCTORS.items():
         assert (ungated > 0) == (why is not None), rel
+
+
+# ── 2026-12-03: transient status codes are matched as codes ─────────────────
+#
+# The transient rule used to test "429" / "502" / "503" / "504" as bare
+# substrings, so any message carrying those digits inside a longer number —
+# a provider URL on port 50443, a token count, a timestamp, a dated model id —
+# was filed TRANSIENT. TRANSIENT is checked before AUTH, so a dead key behind
+# such a URL never paused.
+
+# Real shapes whose only transient evidence is the status code (the error type
+# is not in the transient type set). They must stay TRANSIENT.
+_CODE_ONLY_TRANSIENT_SHAPES = [
+    "Error code: 429",
+    "Error code: 503 - {'error': {'message': 'upstream error'}}",
+    'API Error: 502 {"error":{"message":"upstream connect error"}}',
+    "429, message='', url='https://api.example.com/v1/chat/completions'",
+    '{"error": {"code": 429, "message": "slow down"}}',
+    "status 502",
+    "upstream 429",
+    "NetMind 503",
+    "Anthropic returned 502 after 3 retries",
+    "HTTP 504",
+    "the provider answered HTTP 503.",
+]
+
+
+@pytest.mark.parametrize("message", _CODE_ONLY_TRANSIENT_SHAPES)
+def test_a_status_code_alone_still_classifies_transient(message):
+    assert classify_agent_error("SomeError", message) == ErrorCategory.TRANSIENT
+
+
+# Failures that are NOT transient but carry the digits inside a longer number
+# or identifier. Each one classified TRANSIENT before the fix.
+_EMBEDDED_DIGIT_CASES = [
+    ("HTTPStatusError",
+     "Client error '409 Conflict' for url 'http://127.0.0.1:50443/409/v1/chat/completions'",
+     ErrorCategory.BUSINESS),
+    ("BadRequestError", "payload of 15030 bytes rejected", ErrorCategory.BUSINESS),
+    ("ValueError", "tool output truncated after 1504 tokens", ErrorCategory.BUSINESS),
+    ("RuntimeError", "run started at 1764504123 never finished", ErrorCategory.BUSINESS),
+    ("BadRequestError", "model 'claude-3-5-sonnet-20240429' does not support tools",
+     ErrorCategory.BUSINESS),
+    ("KeyError", "'call_5029ab'", ErrorCategory.BUSINESS),
+    ("ValueError", "temperature 1.429 is out of range", ErrorCategory.BUSINESS),
+    ("ValueError", "prompt is 12,503 characters long", ErrorCategory.BUSINESS),
+    # The serious direction: a dead credential behind a provider URL whose
+    # port contains "504" must be AUTH (pauses), not TRANSIENT (never pauses).
+    ("HTTPStatusError",
+     "Client error '401 Unauthorized' for url 'http://127.0.0.1:50443/v1/chat/completions'",
+     ErrorCategory.AUTH),
+]
+
+
+@pytest.mark.parametrize("error_type, message, expected", _EMBEDDED_DIGIT_CASES)
+def test_digits_inside_a_longer_number_do_not_make_a_failure_transient(
+    error_type, message, expected
+):
+    assert classify_agent_error(error_type, message) == expected
+
+
+def test_a_budget_429_behind_a_digit_port_is_still_quota():
+    """The out-of-credit rule runs first and is untouched by the change."""
+    budget = (
+        "Budget has been exceeded! Current cost: 10.52, Max budget: 10.0 "
+        "(http://127.0.0.1:50443/v1)"
+    )
+    assert classify_agent_error("RateLimitError", budget) == ErrorCategory.QUOTA
+    assert classify_agent_error("unknown", f"429 Too Many Requests: {budget}") == ErrorCategory.QUOTA
+
+
+def test_exemptions_do_not_depend_on_the_transient_status_rule():
+    port = " (http://127.0.0.1:50443/v1)"
+    assert breaker_exemption("ContextWindowExceededError", "too long" + port) == "self-serviceable"
+    assert breaker_exemption(EXECUTOR_INFRA_ERROR_TYPE, "executor OOM" + port) == (
+        "executor-infra (platform-side)"
+    )
+    assert breaker_exemption("HTTPStatusError", "Error code: 503" + port) is None
+
+
+@pytest.mark.asyncio
+async def test_a_dead_key_behind_a_digit_port_pauses(db_client):
+    """End to end through ``record_failure``: three 401s from a provider on
+    port 50443 walk the AUTH ladder to PAUSED. Before the fix the "504" inside
+    the port filed them TRANSIENT, which only ever cools."""
+    repo = AgentCircuitBreakerRepository(db_client)
+    aid = "ag_port_auth"
+    message = "Client error '401 Unauthorized' for url 'http://127.0.0.1:50443/v1/chat/completions'"
+    for _ in range(AUTH_QUOTA_PAUSE_THRESHOLD):
+        await record_failure(aid, "HTTPStatusError", message, db=db_client)
+    row = await repo.get(aid)
+    assert row.failure_category == ErrorCategory.AUTH.value
+    assert row.cb_status == CbStatus.PAUSED.value
+    assert row.paused_reason == PausedReason.AUTH.value
+
+
+@pytest.mark.asyncio
+async def test_a_business_failure_behind_a_digit_port_streaks_as_business(db_client, monkeypatch):
+    """The sustained-streak alert goes to the platform for BUSINESS and to the
+    owner for TRANSIENT; a port must not reroute our own failure to the owner."""
+    calls = {"transient": [], "internal": []}
+
+    async def fake_transient(**kw):
+        calls["transient"].append(kw)
+
+    async def fake_internal(**kw):
+        calls["internal"].append(kw)
+
+    monkeypatch.setattr(cb, "alert_agent_transient_streak", fake_transient)
+    monkeypatch.setattr(cb, "audit_agent_internal_streak", fake_internal)
+
+    message = "Client error '409 Conflict' for url 'http://127.0.0.1:50443/v1/chat/completions'"
+    for _ in range(cb.SUSTAINED_FAILURE_ALERT_THRESHOLD):
+        await record_failure("ag_port_biz", "HTTPStatusError", message, db=db_client)
+
+    row = await AgentCircuitBreakerRepository(db_client).get("ag_port_biz")
+    assert row.failure_category == ErrorCategory.BUSINESS.value
+    assert row.cb_status == CbStatus.COOLING.value
+    assert len(calls["internal"]) == 1
+    assert calls["transient"] == []
+
+
+# The 401 / 403 AND-groups (response_processor ``_AUTH_FAILURE_AND_GROUPS``,
+# failure.py ``_INVALID_CREDENTIALS_MARKERS``) also read the status as a whole
+# code. Once the transient rule stopped matching "504" inside port 50401,
+# these 400s reached those groups and were filed AUTH (pause + "reconfigure").
+_PORT_400_MESSAGES = [
+    "Client error '400 Bad Request' for url "
+    "'http://127.0.0.1:50401/v1/chat/completions' invalid parameter",
+    "Error code: 400 - {'error': {'message': 'bad field', 'type': 'invalid_request_error'}} "
+    "(http://127.0.0.1:50401/v1)",
+    "Client error '400 Bad Request' for url 'http://127.0.0.1:54031/v1' "
+    "permission denied for field tools",
+]
+
+
+@pytest.mark.parametrize("message", _PORT_400_MESSAGES)
+def test_a_400_behind_a_401_or_403_port_is_business(message):
+    assert classify_agent_error("HTTPStatusError", message) == ErrorCategory.BUSINESS
+    assert breaker_exemption("HTTPStatusError", message) is None
+
+
+# Real dead-credential shapes: openai / anthropic SDK, plain status lines,
+# httpx raise_for_status, aiohttp ClientResponseError, litellm's wrapper, and
+# the platform's own http_{status} code. They stay AUTH.
+_REAL_AUTH_SHAPES = [
+    "Error code: 401 - {'error': {'message': 'Invalid API key', 'type': 'invalid_request_error'}}",
+    "401 Unauthorized",
+    "403 Forbidden",
+    "Client error '401 Unauthorized' for url 'https://api.example.com/v1/chat/completions'",
+    "401, message='Unauthorized', url='https://api.example.com/v1/messages'",
+    "litellm.AuthenticationError: AuthenticationError: OpenAIException - invalid x-api-key "
+    "Error code: 401",
+    "http_401: request rejected, invalid session",
+    "Error code: 403 - permission denied for this key",
+]
+
+
+@pytest.mark.parametrize("message", _REAL_AUTH_SHAPES)
+def test_real_401_and_403_shapes_stay_auth(message):
+    assert classify_agent_error("HTTPStatusError", message) == ErrorCategory.AUTH

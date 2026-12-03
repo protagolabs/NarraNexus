@@ -1,8 +1,16 @@
 ---
 code_file: src/narranexus/platform/agent_runtime/response_processor.py
-last_verified: 2026-09-11
+last_verified: 2026-12-03
 stub: false
 ---
+
+## 2026-12-03 — `_AUTH_FAILURE_AND_GROUPS` 的 401 必须是独立状态码
+
+三组 `("401", 词)` 改为 `(HttpStatus(401), 词)`，由 [[failure.py]] 的 `marker_hit` 匹配：词照旧是子串，401 走
+`mentions_http_status`。原来 401 是数字子串，端口 50401 加上一个 400 的 "invalid parameter" 就被判成登录失效
+（turn 致命、跳过兜底、提示重新登录；熔断器判 AUTH，3 次后暂停）。熔断器 TRANSIENT 改按整数状态码后，这类报文
+不再先停在 TRANSIENT，这条宽组就露出来了，所以同批收紧。真实 401 形态（`Error code: 401 - {... Invalid API key}`、
+`401 Unauthorized`、httpx / aiohttp / litellm 文本、`http_401`）判定不变。
 
 ## 2026-09-09 — `ErrorMessage.self_serviceable` 出线
 

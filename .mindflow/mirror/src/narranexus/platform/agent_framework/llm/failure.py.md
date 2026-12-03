@@ -1,8 +1,31 @@
 ---
 code_file: src/narranexus/platform/agent_framework/llm/failure.py
-last_verified: 2026-12-02
+last_verified: 2026-12-03
 stub: false
 ---
+
+## 2026-12-03 — `mentions_http_status` 与 AND 组里的 `HttpStatus`
+
+新增公开谓词 `mentions_http_status(text, *codes)`，回答「这段文本是否把某个码当 HTTP 状态说出来」。
+数字前不能贴着 ASCII 单词字符（字母、数字、下划线）或点、也不能是逗号分组数字的尾巴；数字后（允许一个复数 s）不能贴着
+ASCII 单词字符、也不能是小数——所以端口 50443、`1504 tokens`、时间戳、`claude-...-20240429`、`req-a4290f`、`1.429`、
+`12,503` 都不算；`Error code: 429`、`'503 Service Unavailable'`、`status_code=504`、句末 `HTTP 503.`、复数 `503s`、
+平台自己拼的 `http_502` / `status_503`、紧挨中文的「返回503」算（`re.ASCII`：中文字符算边界）。
+
+AND 组（`Marker` 元组）里的状态码改为 `HttpStatus(code)` 部件，由公开的 `marker_hit` 统一匹配：字符串部件仍是子串，
+`HttpStatus` 部件走 `mentions_http_status`。本文件 `_INVALID_CREDENTIALS_MARKERS` 的五个 `("403", 词)` 组、
+[[response_processor.py]] `_AUTH_FAILURE_AND_GROUPS` 的三个 `("401", 词)` 组都换成了这种写法；组里的词和命中后的
+reason / 类别不变。原因：端口或 id 里带 401/403 的 400 报文会落进这些宽组被判成凭据失效——端口同时含 504 等时（`... :50401/v1 ...
+invalid parameter`）原先被 TRANSIENT 先截住，熔断器修复后才露出；`:54031`、Lark 错误码 `1000040351` 这类在 dev 上就已误判。
+现在它们落 BUSINESS / 不算 self-serviceable。`"402 payment"` 保持字面短语：
+它要求 402 后面紧跟 " payment"，URL 里的端口后面跟的是 `/` 或引号，构不成它。
+
+其他消费方：[[circuit_breaker.py]] 的 TRANSIENT 码（429/502/503/504）、[[job_trigger.py]] `_is_auth_failure` 的 401。
+`_CREDENTIAL_STATUS_PATTERN`（`is_credential_error` 的 401/403）仍是另一套边界，本次不动。相对本谓词它：数字后紧跟 `.`
+不算（`HTTP 401.` 不中）、复数 `401s` 不算、不认 `http_401` / `status_401`、数字后跟 "token(s)" 不算（`401 token invalid`
+不中）、不排除逗号分组尾巴（`12,401` 中）、不带 `re.ASCII`（紧挨中文的 401 不中）。
+锁：`test_llm_failure.py` 的 `test_a_rendered_status_code_is_mentioned` /
+`test_digits_inside_a_longer_number_or_identifier_are_not_a_status` / `test_status_groups_need_a_whole_status_code`。
 
 ## 2026-12-02 — `is_out_of_credit_message`：out-of-credit 措辞的唯一出口
 

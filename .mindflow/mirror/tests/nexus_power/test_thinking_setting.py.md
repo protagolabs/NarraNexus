@@ -8,7 +8,7 @@ stub: false
 
 为什么断言字节：缺陷的一半是 litellm（`drop_params`）对目录外 model id 静默删掉 `thinking` / `reasoning_effort`，对自家
 请求 dict 的单测会绿着而 provider 什么都没收到。所以一律用原始 socket 假 provider（复用 [[test_provider_error_retry]] 的
-中性端口绑定、请求读取和 SSE 帧——随机端口含 401/429/502 等数字会让熔断判定翻转），让生产的 `LiteLLMModelClient` +
+回环端口绑定、请求读取和 SSE 帧；平台按整数状态码读报文，随机端口不再影响判定），让生产的 `LiteLLMModelClient` +
 `LitellmClient` 打过去，断言收到的请求体。
 
 - off：两条路由各自的关闭参数（anthropic `thinking.type=disabled`，openai `reasoning_effort=none`），含 `deepseek-ai/DeepSeek-V4-Pro`
