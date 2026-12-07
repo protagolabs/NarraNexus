@@ -82,12 +82,11 @@ def _completion(content: str):
 
 @pytest.fixture(autouse=True)
 def _isolated(monkeypatch):
-    """Fresh capability caches, no trace export, fresh fence-log memory."""
+    """Fresh capability caches, no trace export."""
     from agents.tracing import get_trace_provider
 
     monkeypatch.setattr(mod, "_response_format_capability", {})
     monkeypatch.setattr(mod, "_structured_output_blocklist", set())
-    monkeypatch.setattr(mod, "_fence_removal_logged", set())
     provider = get_trace_provider()
     previous = getattr(provider, "_manual_disabled", None)
     provider.set_disabled(True)
@@ -118,7 +117,7 @@ async def _run(monkeypatch, output_type, *replies: str):
 
 
 def _fence_logs(lines: list[str]) -> list[str]:
-    return [ln for ln in lines if "code fence" in ln]
+    return [ln for ln in lines if "fence_stripped" in ln]
 
 
 # ── accepted on the first pass ─────────────────────────────────────────────
@@ -142,7 +141,7 @@ async def test_fenced_complete_reply_is_accepted_in_one_call(monkeypatch, wrap):
     assert parsed == NarrativeUpdateOutput.model_validate_json(clean, strict=True)
 
 
-async def test_unfenced_trailing_fence_used_to_cost_two_calls_guard(monkeypatch):
+def test_unfenced_trailing_fence_used_to_cost_two_calls_guard():
     """Control for the test above: the captured raw shape really is invalid to
     the plain strict validator the SDK uses."""
     raw = _dumps(_batch(2)) + "\n```"
@@ -168,18 +167,34 @@ async def test_inner_fences_in_a_string_value_survive_byte_for_byte(monkeypatch)
     assert plain.summary == fenced.summary == _FENCE_INSIDE["summary"]
 
 
-async def test_fence_removal_logged_once_per_output_type_without_model_text(
-    monkeypatch, log_lines,
+@pytest.mark.parametrize(
+    ("wrap", "fences"),
+    [
+        pytest.param(lambda s: s + "\n```", "trailing", id="trailing"),
+        pytest.param(lambda s: "```json\n" + s, "leading", id="leading"),
+        pytest.param(lambda s: "```json\n" + s + "\n```", "both", id="both"),
+    ],
+)
+async def test_every_fence_recovery_logs_one_line_without_model_text(
+    monkeypatch, log_lines, wrap, fences,
 ):
+    """No per-process dedupe: N recoveries give N countable INFO lines, each
+    naming the output type and which fences were removed, none carrying any
+    of the model's reply text."""
     clean = _dumps(_NARRATIVE)
     for _ in range(3):
-        await _run(monkeypatch, NarrativeUpdateOutput, clean + "\n```")
-    await _run(monkeypatch, SummaryOutput, _dumps({"summary": "s"}) + "\n```")
+        await _run(monkeypatch, NarrativeUpdateOutput, wrap(clean))
     lines = _fence_logs(log_lines)
-    assert len(lines) == 2
-    assert any("NarrativeUpdateOutput" in ln for ln in lines)
-    assert any("SummaryOutput" in ln for ln in lines)
-    assert all("Trip planning" not in ln and "hotel" not in ln for ln in lines)
+    assert len(lines) == 3
+    expected = (
+        f"[StructuredOutput] fence_stripped "
+        f"output_type=NarrativeUpdateOutput fences={fences}"
+    )
+    assert all(ln.rstrip().endswith(expected) for ln in lines)
+    assert all(
+        "Trip planning" not in ln and "hotel" not in ln and "Dana" not in ln
+        for ln in lines
+    )
 
 
 # ── strictness is the SDK's own, fenced or not ─────────────────────────────
@@ -240,6 +255,9 @@ _GOOD_SUMMARY = _dumps({"summary": "the answer"})
         pytest.param("   \n ", id="whitespace"),
         pytest.param("```", id="only-fence"),
         pytest.param("```json\n```", id="only-fences"),
+        # A leading fence is removed only on its own line (documented scope).
+        pytest.param("```json " + _GOOD_SUMMARY + "\n```", id="leading-fence-same-line"),
+        pytest.param('```json {"summary": "the answer"}```', id="single-line-fence"),
     ],
 )
 async def test_non_fence_shapes_still_fail_the_first_pass(monkeypatch, first):

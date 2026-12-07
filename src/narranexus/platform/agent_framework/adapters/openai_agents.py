@@ -180,21 +180,30 @@ def _first_balanced_json(text: str) -> Optional[str]:
 # touched, and nothing else (prose, <think>, a smaller object found inside a
 # truncated reply, array or string wrappers) is recovered: those still fail
 # the first pass and take the existing single ladder retry.
+#
+# A leading fence is handled only on its own line (```json then a newline); a
+# leading fence that shares its line with the JSON is not removed. The
+# trailing fence may share the last line with the JSON.
+#
+# This is deliberately NOT the ladder's ``_extract_json_from_llm_output``
+# (above), which deletes every ``` and then searches for a JSON span. The two
+# strategies differ on purpose: moving the lenient one onto the SDK first pass
+# would let a truncated reply validate through a smaller object found inside
+# it (e.g. a cut-off entity list accepted as an empty result).
 
 _LEADING_FENCE = re.compile(r"\A\s*```[ \t]*(?:json)?[ \t]*\r?\n", re.IGNORECASE)
 _TRAILING_FENCE = re.compile(r"```\s*\Z")
 
-# Output-type names whose fence removal has been logged by this process.
-_fence_removal_logged: set[str] = set()
 
+def _strip_outer_code_fence(text: str) -> Optional[tuple[str, str]]:
+    """``(remainder, fences)`` for a fenced reply, or None.
 
-def _strip_outer_code_fence(text: str) -> Optional[str]:
-    """The reply without its surrounding code fence, or None.
-
-    None unless a fence was actually removed AND the remainder parses as one
-    complete JSON document (``json.loads`` of the whole remainder; a remainder
-    nested too deeply for ``json.loads`` counts as not parsing). The leading
-    fence line may be preceded by whitespace and may end in LF or CRLF.
+    ``fences`` names what was removed: ``"leading"``, ``"trailing"`` or
+    ``"both"``. None unless a fence was actually removed AND the remainder
+    parses as one complete JSON document (``json.loads`` of the whole
+    remainder; a remainder nested too deeply for ``json.loads`` counts as not
+    parsing). The leading fence line may be preceded by whitespace and may end
+    in LF or CRLF.
     """
     body = text
     leading = _LEADING_FENCE.match(body)
@@ -212,7 +221,8 @@ def _strip_outer_code_fence(text: str) -> Optional[str]:
         json.loads(body)
     except (ValueError, RecursionError):
         return None
-    return body
+    fences = "both" if leading and trailing else ("leading" if leading else "trailing")
+    return body, fences
 
 
 @functools.cache
@@ -225,7 +235,13 @@ def _fence_tolerant_output_schema_cls() -> type:
     runs a second time only when a fence was removed and the remainder is one
     complete JSON document; if that also fails (the SDK then sets the same
     span error again), the ORIGINAL exception is raised, so a failure has the
-    same type, message and cause as without this hook. Built on
+    same type, message and cause as without this hook. When the second
+    validation SUCCEEDS, the span error the SDK attached on the first failed
+    validation ("Invalid JSON provided") stays on the span -- the SDK has no
+    public API to clear it -- so a recovered call still looks failed in
+    exported traces. Every recovery logs one INFO line (marker
+    ``fence_stripped``, output type, which fences) with no model text, so the
+    recovery rate stays countable in long-lived processes. Built on
     first use: importing ``agents`` at module import costs ~0.8s in every
     process that loads this adapter.
     """
@@ -238,21 +254,18 @@ def _fence_tolerant_output_schema_cls() -> type:
                 return super().validate_json(json_str)
             except ModelBehaviorError as exc:
                 original = exc
-            body = _strip_outer_code_fence(json_str)
-            if body is not None:
+            stripped = _strip_outer_code_fence(json_str)
+            if stripped is not None:
+                body, fences = stripped
                 try:
                     result = super().validate_json(body)
                 except ModelBehaviorError:
                     pass
                 else:
-                    name = self.name()
-                    if name not in _fence_removal_logged:
-                        _fence_removal_logged.add(name)
-                        logger.info(
-                            f"[StructuredOutput] accepted a reply for {name} "
-                            f"after removing its surrounding code fence "
-                            f"(logged once per process per output type)"
-                        )
+                    logger.info(
+                        f"[StructuredOutput] fence_stripped "
+                        f"output_type={self.name()} fences={fences}"
+                    )
                     return result
             raise original
 
