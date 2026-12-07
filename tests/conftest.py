@@ -40,6 +40,12 @@ import pytest_asyncio
 # into test processes.
 _os.environ["NEXUS_DIAG_SHIP"] = "off"
 
+# Same rule for the OpenAI Agents SDK: its trace exporter phones home to
+# OpenAI. Disabled through the SDK's own switch, set before any test makes
+# a trace (the provider reads it once), instead of tests poking at the trace
+# provider's private flags.
+_os.environ["OPENAI_AGENTS_DISABLE_TRACING"] = "1"
+
 # The onboarding guide-agent provisioning is scheduled fire-and-forget on
 # every login route hit, and defaults ON in production. Force it off for the
 # whole suite so unrelated login tests never spawn a real provisioning task

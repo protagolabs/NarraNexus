@@ -4,6 +4,11 @@ last_verified: 2026-12-07
 stub: false
 ---
 
+## 2026-12-07 — `helper_reply.py` 也负责"不带回复地描述失败"
+
+`log_safe_error` / `validation_detail` / `reply_len` / `glued` 从 OpenAI 适配器搬进 [[helper_reply]]（四个调用方本来就
+import 它），仍是公开成员、由 plugin wheel 直接 import，`__getattr__` 不变。SDK 专属的白名单留在 [[openai_agents]]。
+
 ## 2026-12-07 — 新增 `helper_reply.py`
 
 helper 结构化输出的宽松解析策略（`parse_helper_reply` / `extract_json_candidates`），OpenAI 兼容阶梯、Anthropic /

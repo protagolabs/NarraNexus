@@ -6,7 +6,8 @@
 protocol-keyed helper factory (helper_sdk) with its anthropic/cli/gemini
 backends, failure classification (failure), audio transcription
 (transcription/), the decision-model client (decision_model), and the one
-lenient parse policy for helper structured output (helper_reply) -- a public
+lenient parse policy for helper structured output plus the reply-free
+description of its failures (helper_reply) -- a public
 module that the helper backends in the `builtin.llm_clients` wheel and the
 skills plugin import directly, so it needs no re-export here.
 

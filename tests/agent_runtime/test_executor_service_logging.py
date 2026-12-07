@@ -46,15 +46,21 @@ def test_env_dir_inside_workspace_is_refused(tmp_path, monkeypatch):
     assert _resolve_executor_log_dir(str(tmp_path)) is None
 
 
-def _run_main(monkeypatch, tmp_path):
+def _run_main(monkeypatch, base) -> list:
+    """Run main() with uvicorn and the logging calls stubbed out; returns the
+    calls in order: "stderr_swap" for setup_stderr_logging() (stubbed: the
+    real one would remove every handler of this pytest process) and the
+    first argument of each logger.add."""
     import narranexus.platform.agent_runtime.executor_service as es
+    import narranexus.platform.utils.logging as logging_pkg
 
-    added: list = []
-    monkeypatch.setattr(es.logger, "add", lambda *a, **k: added.append(a))
+    calls: list = []
+    monkeypatch.setattr(logging_pkg, "setup_stderr_logging", lambda: calls.append("stderr_swap"))
+    monkeypatch.setattr(es.logger, "add", lambda *a, **k: calls.append(a[0]))
     monkeypatch.setattr("uvicorn.run", lambda *a, **k: None)
-    monkeypatch.setenv("BASE_WORKING_PATH", str(tmp_path))
+    monkeypatch.setenv("BASE_WORKING_PATH", str(base))
     es.main()
-    return added
+    return calls
 
 
 def test_main_without_env_never_adds_a_file_sink(tmp_path, monkeypatch):
@@ -62,8 +68,8 @@ def test_main_without_env_never_adds_a_file_sink(tmp_path, monkeypatch):
     at the call site turns this red even if the resolver stays clean."""
     monkeypatch.delenv("NX_EXECUTOR_LOG_DIR", raising=False)
     (tmp_path / "alice").mkdir()
-    added = _run_main(monkeypatch, tmp_path)
-    assert added == []
+    calls = _run_main(monkeypatch, tmp_path)
+    assert calls == ["stderr_swap"]
     assert not list(tmp_path.rglob(".executor_logs"))
 
 
@@ -72,13 +78,10 @@ def test_main_with_env_sinks_into_the_dedicated_dir(tmp_path, monkeypatch):
     monkeypatch.setenv("NX_EXECUTOR_LOG_DIR", str(log_root))
     ws = tmp_path / "ws"
     ws.mkdir()
-    monkeypatch.setenv("BASE_WORKING_PATH", str(ws))
-    import narranexus.platform.agent_runtime.executor_service as es
-    added: list = []
-    monkeypatch.setattr(es.logger, "add", lambda *a, **k: added.append(a))
-    monkeypatch.setattr("uvicorn.run", lambda *a, **k: None)
-    es.main()
-    assert len(added) == 1 and str(log_root) in added[0][0]
+    calls = _run_main(monkeypatch, ws)
+    # The default stderr handler is swapped first, then the one file sink.
+    assert calls[0] == "stderr_swap"
+    assert len(calls) == 2 and str(log_root) in str(calls[1])
     assert not list(ws.rglob(".executor_logs"))
 
 

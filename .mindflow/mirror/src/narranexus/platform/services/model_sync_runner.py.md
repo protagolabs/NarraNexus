@@ -1,8 +1,14 @@
 ---
 code_file: src/narranexus/platform/services/model_sync_runner.py
-last_verified: 2026-07-30
+last_verified: 2026-12-07
 stub: false
 ---
+
+## 2026-12-07 — `main()` 起手 `setup_stderr_logging()`
+
+本进程不调 `setup_logging`，原来一直用 loguru 的默认 handler（`diagnose=True`）；pass 失败走 `logger.exception`，而 pass 的
+栈帧里有 provider key（`key` / `yunwu_key`）。现在换成同样的 stderr 输出、只关 diagnose（见 `utils/logging/_setup.py.md`
+同日条目）；日志格式和去向不变。
 
 ## 2026-07-30 (下午) — 网关目录并集 + free 门 + [MODEL-DRIFT]
 

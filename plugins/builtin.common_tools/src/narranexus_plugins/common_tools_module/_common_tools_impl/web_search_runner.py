@@ -43,7 +43,8 @@ Exit codes
 Deliberately minimal imports: ``asyncio`` + ``json`` + ``sys`` + the
 sibling ``web_search`` module (which pulls in ``ddgs`` and ``loguru``).
 No NarraNexus DB / module / services imports — the subprocess must
-start fast and stay light.
+start fast and stay light. That is also why logging is set up here with
+two loguru calls rather than through ``narranexus.platform.utils.logging``.
 """
 from __future__ import annotations
 
@@ -61,7 +62,19 @@ EXIT_BAD_INPUT = 1
 EXIT_INTERNAL_ERROR = 2
 
 
+def _log_without_frame_locals() -> None:
+    """Swap loguru's import-time stderr handler (``diagnose=True``) for the
+    same handler without frame locals: ``web_search`` logs exceptions, and
+    its frames hold the model-generated queries. stdout stays the JSON
+    channel to the parent; logs stay on stderr."""
+    from loguru import logger
+
+    logger.remove()
+    logger.add(sys.stderr, diagnose=False)
+
+
 async def _main() -> int:
+    _log_without_frame_locals()
     raw = sys.stdin.read()
     try:
         payload = json.loads(raw)

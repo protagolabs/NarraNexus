@@ -177,6 +177,11 @@ async def run_loop() -> None:
 def main() -> int:
     import sys
 
+    from narranexus.platform.utils.logging import setup_stderr_logging
+
+    # No setup_logging() in this process: keep loguru's stderr sink, minus
+    # frame locals in tracebacks (a pass's frames hold provider keys).
+    setup_stderr_logging()
     if "--loop" in sys.argv:
         asyncio.run(run_loop())
         return 0
