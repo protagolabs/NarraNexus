@@ -415,31 +415,36 @@ class _Required(BaseModel):
     decision: str
 
 
-# Each generator builds an adversarial reply of about n characters.
+# Each generator builds an adversarial reply of about n characters; the
+# second value is the n the linearity check starts from. Most cases parse
+# 50k characters in a few milliseconds; the two think-tag cases are cleared
+# by a single str.find pass, so their n is scaled up until the small run
+# also clears the timing floor and the ratio, not just the ceiling, decides.
 _ADVERSARIAL = [
-    pytest.param(lambda n: "{" * n, id="openers"),
-    pytest.param(lambda n: '{"' * (n // 2), id="json-openers"),
-    pytest.param(lambda n: "[{" * (n // 2), id="mixed-openers"),
-    pytest.param(lambda n: '{"a": "' + "{" * n, id="openers-inside-an-open-string"),
-    pytest.param(lambda n: '{"]' * (n // 3), id="mismatched-pairs"),
-    pytest.param(lambda n: "}" * n, id="closers"),
-    pytest.param(lambda n: '"{' * (n // 2), id="quotes-and-openers"),
-    pytest.param(lambda n: "[" * (n // 2) + "]" * (n // 2), id="deep-nesting"),
-    pytest.param(lambda n: "{}" * (n // 2), id="many-small-values"),
-    pytest.param(lambda n: '{"x": 1}' * (n // 8), id="many-invalid-candidates"),
-    pytest.param(lambda n: "<think>" * (n // 7), id="unclosed-thinks"),
-    pytest.param(lambda n: "<think></think>" * (n // 15), id="many-thinks"),
-    pytest.param(lambda n: "[" + " " * n, id="opener-then-whitespace"),
-    pytest.param(lambda n: "[1 " * (n // 3) + ")", id="nested-openers-then-paren"),
-    pytest.param(lambda n: "[1 )" * (n // 4), id="many-paren-spans"),
+    pytest.param(lambda n: "{" * n, 50_000, id="openers"),
+    pytest.param(lambda n: '{"' * (n // 2), 50_000, id="json-openers"),
+    pytest.param(lambda n: "[{" * (n // 2), 50_000, id="mixed-openers"),
+    pytest.param(lambda n: '{"a": "' + "{" * n, 50_000, id="openers-inside-an-open-string"),
+    pytest.param(lambda n: '{"]' * (n // 3), 50_000, id="mismatched-pairs"),
+    pytest.param(lambda n: "}" * n, 50_000, id="closers"),
+    pytest.param(lambda n: '"{' * (n // 2), 50_000, id="quotes-and-openers"),
+    pytest.param(lambda n: "[" * (n // 2) + "]" * (n // 2), 50_000, id="deep-nesting"),
+    pytest.param(lambda n: "{}" * (n // 2), 50_000, id="many-small-values"),
+    pytest.param(lambda n: '{"x": 1}' * (n // 8), 50_000, id="many-invalid-candidates"),
+    pytest.param(lambda n: "<think>" * (n // 7), 10_000_000, id="unclosed-thinks"),
+    pytest.param(lambda n: "<think></think>" * (n // 15), 400_000, id="many-thinks"),
+    pytest.param(lambda n: "[" + " " * n, 50_000, id="opener-then-whitespace"),
+    pytest.param(lambda n: "[1 " * (n // 3) + ")", 50_000, id="nested-openers-then-paren"),
+    pytest.param(lambda n: "[1 )" * (n // 4), 50_000, id="many-paren-spans"),
 ]
 
 
 def _parse_seconds(reply: str) -> float:
-    """Best of three runs of parse_helper_reply on ``reply``; anything but the
-    documented ValueError / ValidationError (RecursionError included) fails."""
+    """Best of five runs of parse_helper_reply on ``reply``; anything but the
+    documented ValueError / ValidationError (RecursionError included) fails.
+    The minimum discards runs a competing process stretched."""
     best = float("inf")
-    for _ in range(3):
+    for _ in range(5):
         t0 = time.perf_counter()
         try:
             parse_helper_reply(reply, _Required)
@@ -450,20 +455,22 @@ def _parse_seconds(reply: str) -> float:
 
 
 def _assert_linear(make, n: int) -> None:
-    small, large = _parse_seconds(make(n)), _parse_seconds(make(2 * n))
-    assert large < 5.0
-    # Doubling the input must not much more than double the time. A floor
-    # keeps sub-millisecond runs (timer noise) from deciding the ratio.
-    assert large < 3 * max(small, 0.005), (small, large)
+    """Time n and 4n characters: a linear scan takes ~4x as long, a quadratic
+    one ~16x. The bound of 8x sits a factor of two from both, so neither a
+    noisy runner nor a mildly superlinear constant flips the verdict. A 2 ms
+    floor on the small run keeps timer noise from deciding the ratio on a
+    machine fast enough to finish it sooner; the 5 s ceiling catches anything
+    pathological outright."""
+    small, large = _parse_seconds(make(n)), _parse_seconds(make(4 * n))
+    assert large < 5.0, (small, large)
+    assert large < 8 * max(small, 0.002), (small, large)
 
 
-@pytest.mark.parametrize("make", _ADVERSARIAL)
-def test_adversarial_input_is_linear_and_never_raises(make):
+@pytest.mark.parametrize(("make", "n"), _ADVERSARIAL)
+def test_adversarial_input_is_linear_and_never_raises(make, n):
     """The old per-opener rescan took ~1s for 5k and ~15s for 20k openers
-    (quadratic, synchronous on the event loop). Time at 100k and 200k
-    characters: a linear scan roughly doubles, a quadratic one quadruples;
-    a generous 5 s ceiling catches anything pathological on a busy runner."""
-    _assert_linear(make, 100_000)
+    (quadratic, synchronous on the event loop)."""
+    _assert_linear(make, n)
 
 
 def test_the_linearity_check_catches_a_quadratic_parser(monkeypatch):
@@ -477,7 +484,7 @@ def test_the_linearity_check_catches_a_quadratic_parser(monkeypatch):
 
     monkeypatch.setattr(helper_reply, "_opens_json", quadratic)
     with pytest.raises(AssertionError):
-        _assert_linear(lambda n: "{ " * (n // 2), 30_000)
+        _assert_linear(lambda n: "{ " * (n // 2), 10_000)
 
 
 # ── callers: real helpers, fake transports, model calls counted ────────────
