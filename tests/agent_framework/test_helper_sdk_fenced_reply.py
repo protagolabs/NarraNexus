@@ -206,12 +206,14 @@ async def test_every_fence_recovery_logs_one_line_without_model_text(
         pytest.param('```json\n{"n": "3"}\n```', id="fenced"),
     ],
 )
-async def test_strict_mode_kept_on_the_first_pass(monkeypatch, first):
+async def test_strict_mode_kept_on_the_first_pass(monkeypatch, log_lines, first):
     """A string where an int is required fails the strict first pass with and
-    without a fence; only the (lax) retry accepts it."""
+    without a fence; only the (lax) retry accepts it. A failed second
+    validation is not a recovery and is not logged as one."""
     parsed, calls = await _run(monkeypatch, _Count, first, '{"n": 3}')
     assert calls == 2
     assert parsed == _Count(n=3)
+    assert _fence_logs(log_lines) == []
 
 
 # ── everything else still fails the first pass and retries once ────────────
@@ -260,10 +262,11 @@ _GOOD_SUMMARY = _dumps({"summary": "the answer"})
         pytest.param('```json {"summary": "the answer"}```', id="single-line-fence"),
     ],
 )
-async def test_non_fence_shapes_still_fail_the_first_pass(monkeypatch, first):
+async def test_non_fence_shapes_still_fail_the_first_pass(monkeypatch, log_lines, first):
     parsed, calls = await _run(monkeypatch, SummaryOutput, first, _GOOD_SUMMARY)
     assert calls == 2
     assert parsed == SummaryOutput(summary="the answer")
+    assert _fence_logs(log_lines) == []
 
 
 # ── failure is the SDK's own, unchanged ────────────────────────────────────
@@ -276,7 +279,7 @@ async def test_non_fence_shapes_still_fail_the_first_pass(monkeypatch, first):
         pytest.param("prose only", id="prose"),
     ],
 )
-def test_failure_raises_the_sdk_original_exception(reply):
+def test_failure_raises_the_sdk_original_exception(log_lines, reply):
     """Same type and message as the plain SDK schema, and the original
     pydantic error stays the cause (nothing about the fence attempt leaks)."""
     from agents import AgentOutputSchema
@@ -289,6 +292,7 @@ def test_failure_raises_the_sdk_original_exception(reply):
     assert type(hooked.value) is type(plain.value)
     assert str(hooked.value) == str(plain.value)
     assert type(hooked.value.__cause__) is type(plain.value.__cause__)
+    assert _fence_logs(log_lines) == []
 
 
 @pytest.mark.parametrize(

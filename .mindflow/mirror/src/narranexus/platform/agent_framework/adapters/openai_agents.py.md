@@ -4,52 +4,41 @@ last_verified: 2026-12-06
 stub: false
 ---
 
-## 2026-12-03 — Agents SDK first pass tolerates one outer code fence (`_fence_tolerant_output_schema_cls`)
+## 2026-12-03 — Agents SDK 首轮容忍外层代码围栏（`_fence_tolerant_output_schema_cls`）
 
-Dev logs 2026-11-26..12-03: 9 first-pass validation failures on the helper Agents SDK path, all 9 parsed by
-the ladder retry; 5 were a complete object followed by one ``` fence (pydantic `json_invalid: trailing
-characters`). The SDK validated the raw reply with no fence handling, so each paid a whole extra ladder call.
+dev 日志 2026-11-26..12-03：helper Agents SDK 首轮校验失败 9 次，9 次的阶梯重试全部解析成功；其中 5 次是
+完整对象后面多一个 ``` 围栏（pydantic `json_invalid: trailing characters`）。SDK 对回复原文直接校验、
+不认围栏，于是每次白付一整次阶梯调用。
 
-`_try_agents_sdk` now hands the Agent `_fence_tolerant_output_schema_cls()(output_type)`, an
-`AgentOutputSchema` subclass. The request (strict `json_schema` response_format) is unchanged; only reply
-validation differs:
+`_try_agents_sdk` 现在给 Agent 传 `_fence_tolerant_output_schema_cls()(output_type)`——`AgentOutputSchema`
+子类，请求（strict `json_schema` response_format）不变，只改回复校验：
 
-- The SDK's own `validate_json` runs first, as before.
-- On failure, `_strip_outer_code_fence` removes **at most one** leading fence line and/or one trailing ```,
-  plus surrounding whitespace. The leading fence must sit on its own line: optional leading whitespace
-  (newlines included), then ``` or ```json (json case-insensitive, spaces / tabs allowed), ending in LF or
-  CRLF. A leading fence sharing its line with the JSON is not removed (that reply still takes the retry);
-  the trailing fence may share the last line. The remainder must `json.loads` as one complete document
-  (nothing before or after it; nesting deep enough to raise `RecursionError` counts as not parsing),
-  otherwise there is no second validation. Nothing inside the document is touched (``` inside a string
-  value survives byte for byte).
-- Only a complete remainder goes to the SDK's `validate_json` a second time (same type adapter, same
-  strictness). If that also fails (the SDK sets the same span error again), the **original first-pass
-  exception** is raised, with the same type, message and cause as without the hook, and `llm_function`
-  handles it as before (INFO, then the single ladder retry).
-- When the second validation succeeds, the span error the SDK attached on the first failure ("Invalid JSON
-  provided", from `agents/util/_json.py`) stays on the span: the SDK has no public API to clear it, so a
-  recovered call still looks failed in exported traces.
-- **Every** recovery logs one INFO line, `[StructuredOutput] fence_stripped output_type=<name>
-  fences=<leading|trailing|both>`, with no model text. There is deliberately no per-process dedupe:
-  production containers are long-lived, and this line is the only signal for "has the fence rate changed"
-  or "has a provider started fencing every reply" (i.e. strict `json_schema` silently not honoured).
+- 先照旧调 SDK 自己的 `validate_json`。
+- 失败后由 `_strip_outer_code_fence` 去掉**至多一行**开头围栏和/或结尾的一个 ```，连同外围空白。开头围栏行：
+  回复最前面可以有空白（含换行），然后是 ``` 或 ```json（json 大小写不敏感，前后可有空格 / 制表符），以 LF 或
+  CRLF 结束——开头围栏必须独占一行，与 JSON 同一行的开头围栏不处理（该回复照旧首轮失败、走重试）；结尾围栏
+  可以与 JSON 最后一行同行。剩余部分必须整段 `json.loads` 成功（一个完整 JSON 文档，前后无多余内容；嵌套深
+  到 `json.loads` 抛 `RecursionError` 也算不成功），否则不做第二次校验。文档内部一字不动（字符串值里的 ``` 原样保留）。
+- 剩余部分是完整文档时才交给 SDK 的 `validate_json` 第二次校验（同一个 type adapter、同样 strict）。若这次
+  也失败（SDK 以同样内容再设一次 span error），抛出的是**第一次的原异常**，类型、消息、cause 与没有这个钩子
+  时相同，`llm_function` 的处理与以前一样（INFO 后落阶梯重试一次）。
+- 第二次校验成功时，SDK 在第一次失败时挂到 span 上的 error（`agents/util/_json.py` 的 "Invalid JSON
+  provided"）仍留在 trace 上：SDK 没有清除它的公开接口，所以开启 trace 导出时，救回的调用看起来仍像失败。
+- **每次**救回都打一条 INFO：`[StructuredOutput] fence_stripped output_type=<name>
+  fences=<leading|trailing|both>`，不含模型原文，刻意不做按进程去重：生产容器是长活进程，这条日志是回答
+  "围栏率变了没""某个 provider 是否开始每次都加围栏（即 strict `json_schema` 实际没生效）"的唯一信号。
 
-Shapes deliberately **not** recovered (still fail the first pass and take the existing single retry):
-truncated replies (reviewer probe: "take the first balanced object" validated a cut-off 30-entity reply as an
-empty result), example object + answer, two concatenated objects, prose / `<think>` wrappers, `[object]`,
-JSON inside a JSON string, prose after the fence. This is intentionally a different strategy from the
-ladder's `_extract_json_from_llm_output` (which deletes every ``` and searches for a JSON span); moving the
-lenient one onto the SDK first pass would bring the truncation false-accept back. Only the SDK's public
-surface (`validate_json` / `name()`) is used; `_is_wrapped` / `_strict_json_schema` / `_type_adapter` are not
-read. The class is built on first use (`functools.cache`), so `agents` is still not imported at module load.
-The ladder, both Claude helper clients and their logs, exceptions and repair note are unchanged.
+刻意**不**恢复的形状（仍首轮失败、走原有的一次重试）：截断的回复（评审实测：30 实体回复被截断时，
+"取第一个平衡对象"会把它校验成 0 实体的空结果）、示例对象 + 答案、两个拼接对象、prose / `<think>` 包裹、
+`[对象]`、JSON 字符串包着的 JSON、围栏后面还有 prose。这与阶梯路径的 `_extract_json_from_llm_output`
+（删掉所有围栏再找 JSON 片段）是刻意不同的两套策略，不是重复实现：把宽松那套搬到 SDK 首轮会让截断误救重新
+出现。只用 SDK 公开接口（`validate_json` / `name()`），不读 `_is_wrapped` / `_strict_json_schema` / `_type_adapter`。类在首次调用时构建（`functools.cache`），
+`agents` 仍不在模块导入期加载。阶梯路径、两个 Claude helper 客户端及其日志、异常、修复提示均未改动。
 
-Tests: `tests/agent_framework/test_helper_sdk_fenced_reply.py`. Accepted / rejected shapes, strictness,
-truncated replies and the per-recovery log line are driven through `llm_function` with the real Agents SDK
-runner and a fake chat-completions client, judged by model-call count (1 = first pass accepted, 2 = first
-pass failed and retried). "Failure raises the original exception" and "no second validation for a
-non-document remainder" assert on the schema hook directly.
+测试：`tests/agent_framework/test_helper_sdk_fenced_reply.py`。接受 / 拒绝的形状、strict、截断回复、每次救回的
+日志（N 次救回 = N 条，且第二次校验失败不算救回）经 `llm_function`
+驱动真实 Agents SDK runner + 假 chat-completions 客户端，按调用次数判定（1 = 首轮接受，2 = 首轮失败后重试）；
+"失败抛原异常"和"非完整文档不做第二次校验"直接对 schema 钩子断言。
 
 ## 2026-10-29 — `build_helper_openai_client`：helper AsyncOpenAI 的唯一构建点
 
