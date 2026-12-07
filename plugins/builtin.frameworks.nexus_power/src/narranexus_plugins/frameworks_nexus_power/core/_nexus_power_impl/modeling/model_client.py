@@ -227,11 +227,23 @@ class LiteLLMModelClient:
                         yield ModelEvent(kind="thinking_delta", payload={"text": thinking})
                 for fragment in delta.get("tool_calls") or ():
                     index = int(fragment.get("index") or 0)
-                    call = calls.setdefault(
-                        index, {"id": "", "name": "", "arguments": []}
-                    )
-                    if fragment.get("id"):
-                        call["id"] = str(fragment["id"])
+                    call = calls.get(index)
+                    if call is None:
+                        # The id is fixed when the call opens: the streamed
+                        # reply and the completed call are joined by it
+                        # downstream (one bubble per call_id), so an id sent
+                        # late, never, or changed mid-call must not split one
+                        # call into two. Any stable id is valid: it only has
+                        # to match between our own call and result messages.
+                        # Calls are keyed by ``index`` alone: a server that
+                        # omits ``index`` and uses a new id to mean a new
+                        # parallel call is NOT supported (its calls merge
+                        # into one, names concatenated) — pre-existing.
+                        call = calls[index] = {
+                            "id": str(fragment.get("id") or f"call_{index}_{uuid.uuid4().hex[:8]}"),
+                            "name": "",
+                            "arguments": [],
+                        }
                     function = fragment.get("function") or {}
                     if function.get("name"):
                         call["name"] += str(function["name"])
@@ -280,7 +292,7 @@ class LiteLLMModelClient:
                 kind="tool_use",
                 content_index=index,
                 payload={
-                    "call_id": call["id"] or f"call_{index}_{uuid.uuid4().hex[:8]}",
+                    "call_id": call["id"],
                     "tool_name": call["name"],
                     "args": args,
                     "raw_arguments": raw,

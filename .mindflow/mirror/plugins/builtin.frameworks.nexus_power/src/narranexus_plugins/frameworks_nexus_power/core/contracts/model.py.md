@@ -1,8 +1,14 @@
 ---
 code_file: plugins/builtin.frameworks.nexus_power/src/narranexus_plugins/frameworks_nexus_power/core/contracts/model.py
-last_verified: 2026-12-03
+last_verified: 2026-12-06
 stub: false
 ---
+
+## 2026-12-06 — 契约：call_id 在 `tool_use_start` 定死
+
+`ModelEventKind` 旁写明：一个调用的 `call_id` 在 `tool_use_start` 时确定，之后该调用的每个事件（转发的 `arg_delta`、
+`tool_use`）都带同一个 id。下游（前端 chatStore 的回复气泡、pending 工具行）靠它把流式回复与完成调用接上，id 一变就
+多出一个同内容气泡。实现方是 [[model_client]]；[[loop]] 不再替生产者补 id。
 
 ## 2026-12-03 — `ProviderProfile.thinking_off_refused_on`
 

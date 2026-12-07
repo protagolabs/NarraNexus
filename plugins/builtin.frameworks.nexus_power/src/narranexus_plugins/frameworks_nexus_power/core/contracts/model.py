@@ -172,6 +172,9 @@ class ModelRequest:
 
 # R3: a closed kind vocabulary. Providers may evolve freely — we always
 # *translate into* these kinds; adding one is an explicit contract change.
+# A call's ``call_id`` is fixed at ``tool_use_start``; every later event of
+# that call (``arg_delta`` as forwarded, ``tool_use``) carries the same id —
+# consumers join the streamed reply to the completed call by it.
 ModelEventKind = Literal[
     "text_delta",
     "thinking_delta",
