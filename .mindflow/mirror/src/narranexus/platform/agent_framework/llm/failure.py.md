@@ -1,8 +1,27 @@
 ---
 code_file: src/narranexus/platform/agent_framework/llm/failure.py
-last_verified: 2026-12-03
+last_verified: 2026-12-06
 stub: false
 ---
+
+## 2026-12-06 — 逗号分组尾巴与连字符 id 都不算状态码（两套匹配器共用这两条边界）
+
+`_CREDENTIAL_STATUS_PATTERN`（`is_credential_error` / `is_auth_like_error` 的 401/403）补了两条边界：不是逗号分组数字的尾巴
+（`prompt is 12,401 characters long` 原先算 401——owner 收到凭据提醒，熔断器 AUTH 一步连 3 次就暂停 agent、让 owner 换一把
+好 key），也不和单词用连字符相连（`req-401-9f`、`+1-401-555-0100`）。`mentions_http_status` 补了同一条连字符边界：数字前不是
+「ASCII 单词字符 + `-`」，数字后不是「`-` + ASCII 单词字符」（`trace-503-7`、`order-429-refund`、`HTTP-429`、`status-401`
+不算）。依据：锁文件里的 openai / anthropic SDK、litellm、httpx、aiohttp、google-genai、Claude / codex CLI 以及平台自己的
+`HTTP {status} from the provider` / `http_{status}`，没有一处把状态码用连字符贴在单词上；带空格的 `Error code: 503 - {...}`、
+`429 - Too Many Requests`、悬空的 `503-` 仍算，连字符另一侧是中文时（`re.ASCII`）共享谓词仍算边界。
+
+于是两套匹配器在逗号与连字符上一致；其余差异保持原样且是有意的（严格版用于控制流）：严格版不认句末 `HTTP 401.`、复数
+`401s`、`http_401` / `status_401`、紧挨中文的 401，数字后跟 "token(s)" 也不算。生产文本里这些形态不会单独出现在 turn 的
+错误里（见 [[circuit_breaker.py]] 同日条目）。
+
+`_http_status_pattern` 的缓存改为有界（`maxsize=16`）：调用方只传三组固定码——(429, 502, 503, 504)、(401,)、(403,)。
+
+锁：`test_llm_failure.py` 的 `_REAL_STATUS_RENDERINGS` 正例表（401/403 三个谓词都中，429/502/503/504 共享谓词中）与
+`_NOT_A_STATUS` 反例表、`test_a_status_next_to_a_spaced_or_dangling_hyphen_still_counts`、`test_the_pattern_cache_is_bounded`。
 
 ## 2026-12-03 — `mentions_http_status` 与 AND 组里的 `HttpStatus`
 

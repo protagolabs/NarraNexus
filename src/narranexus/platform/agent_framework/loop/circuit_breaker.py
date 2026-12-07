@@ -145,7 +145,7 @@ _TRANSIENT_STATUS_CODES: tuple[int, ...] = (429, 502, 503, 504)
 def _looks_transient(text: str) -> bool:
     low = (text or "").lower()
     return any(m in low for m in _TRANSIENT_MARKERS) or mentions_http_status(
-        text, *_TRANSIENT_STATUS_CODES
+        low, *_TRANSIENT_STATUS_CODES
     )
 
 

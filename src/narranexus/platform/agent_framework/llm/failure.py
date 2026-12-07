@@ -57,22 +57,35 @@ _CREDENTIAL_ERROR_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
 )
 
 # A definite auth status takes precedence over outage wording in the body.
-# Preserve token boundaries so counts and request identifiers are not statuses.
-_CREDENTIAL_STATUS_PATTERN = re.compile(r"(?<![\w.])40[13](?![\w.])(?!\s*tokens?\b)", re.IGNORECASE)
+# Preserve token boundaries so counts and request identifiers are not statuses:
+# not glued to a word character or a dot, not the tail of a comma-grouped
+# number ("12,401 characters" is a count), not hyphen-joined to a word
+# ("req-401-9f", "+1-401-555-0100"), not followed by "token(s)". The comma and
+# hyphen rules are the ones ``mentions_http_status`` applies; the rest stays
+# deliberately stricter (no trailing ".", no plural, no "http_401", a CJK
+# neighbour is a word character): callers use this predicate for control flow.
+_CREDENTIAL_STATUS_PATTERN = re.compile(
+    r"(?<![\w.])(?<!\d,)(?<!\w-)40[13](?![\w.]|-\w)(?!\s*tokens?\b)", re.IGNORECASE
+)
 
 
-@lru_cache(maxsize=None)
+# Bounded: every caller passes one of a few fixed code sets.
+@lru_cache(maxsize=16)
 def _http_status_pattern(codes: tuple[int, ...]) -> re.Pattern[str]:
     alternatives = "|".join(str(code) for code in codes)
     return re.compile(
         # Before: not glued to a word character or a dot ("req429", "v1.503"),
-        # not the tail of a comma-grouped number ("12,503") — except the
-        # "http_502" / "status_502" codes the platform's own clients build.
+        # not the tail of a comma-grouped number ("12,503"), not joined to a
+        # word by a hyphen ("req-401", "+1-401-555") — except the "http_502" /
+        # "status_502" codes the platform's own clients build.
         # After: an optional plural "s" ("three 503s"), then not glued to a
-        # word character and not a decimal ("503.4"); a sentence-final
-        # "HTTP 503." still counts.
-        rf"(?:(?<![\w.])(?<!\d,)|(?<=http_)|(?<=status_))"
-        rf"(?:{alternatives})s?(?!\w|\.\d)",
+        # word character, not a decimal ("503.4") and not hyphen-joined to a
+        # word ("503-7", "403-refund"); a sentence-final "HTTP 503." and a
+        # spaced hyphen ("Error code: 503 - {...}") still count. No producer
+        # of a real status glues it to a word with a hyphen; ids, cache keys
+        # and phone numbers do.
+        rf"(?:(?<![\w.])(?<!\d,)(?<!\w-)|(?<=http_)|(?<=status_))"
+        rf"(?:{alternatives})s?(?!\w|\.\d|-\w)",
         # ASCII word characters only: a CJK character next to the code
         # ("\u8fd4\u56de503") is a boundary, not part of an identifier.
         re.IGNORECASE | re.ASCII,
@@ -85,9 +98,10 @@ def mentions_http_status(text: Optional[str], *codes: int) -> bool:
     429", "'503 Service Unavailable'", "status 502", "API Error: 504 {...}").
 
     The same digits inside a longer number or identifier — a URL port
-    (50443), a byte size, a unix timestamp, a dated model id, a request id —
-    are not a status. Status digits matched as bare substrings filed such
-    text by whichever code it happened to contain.
+    (50443), a byte size, a unix timestamp, a dated model id, a request id,
+    a hyphen-joined id fragment ("req-401-9f") — are not a status. Status
+    digits matched as bare substrings filed such text by whichever code it
+    happened to contain.
     """
     if not text or not codes:
         return False
