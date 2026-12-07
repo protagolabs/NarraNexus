@@ -639,9 +639,6 @@ class NexusPowerLoop:
                 index = int(model_event.content_index)
                 extractor = extractors.get(index)
                 if extractor is not None:
-                    meta = stream_meta.get(index)
-                    if meta and not meta[0]:  # call_id only known now
-                        stream_meta[index] = (str(payload["call_id"]), meta[1], meta[2])
                     for delta in extractor.finalize(dict(payload.get("args") or {})):
                         yield await self._log(
                             self._arg_delta_event(delta, stream_meta.get(index))

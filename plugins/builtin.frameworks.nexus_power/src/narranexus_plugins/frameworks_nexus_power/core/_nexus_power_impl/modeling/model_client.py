@@ -235,6 +235,10 @@ class LiteLLMModelClient:
                         # late, never, or changed mid-call must not split one
                         # call into two. Any stable id is valid: it only has
                         # to match between our own call and result messages.
+                        # Calls are keyed by ``index`` alone: a server that
+                        # omits ``index`` and uses a new id to mean a new
+                        # parallel call is NOT supported (its calls merge
+                        # into one, names concatenated) — pre-existing.
                         call = calls[index] = {
                             "id": str(fragment.get("id") or f"call_{index}_{uuid.uuid4().hex[:8]}"),
                             "name": "",

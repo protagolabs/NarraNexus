@@ -11,9 +11,9 @@ stub: false
 因为持久化只读完成的调用）。旧代码在 `tool_use_start` 时用当时的 `call["id"]`，provider 没发 id 时是空串，结束时才补
 `call_{index}_{hex}`；provider 晚发 id 或中途换 id 时也是前后两个值。现在调用第一次出现时就定 id（provider 当时给的，否则现铸一个），
 之后的 id 一律忽略：这个 id 只需在我们自己发回去的 call / result 消息之间一致，provider 不校验它是不是自己签发的
-（原先的兜底 id 早就依赖这一点）。`tool_use_start`、全部 `arg_delta`、`tool_use` 因此同 id。loop 里「call_id 此时才知道」的补丁
-对本客户端已走不到，留给其他 ModelClient 实现。测试 `test_a_streamed_reply_and_its_completed_call_share_one_call_id`
-（never / late / changing 三种形状，真客户端 → 真 loop → LegacyEventAdapter，断言回复增量与完成调用同一个非空 id）。
+（原先的兜底 id 早就依赖这一点）。`tool_use_start`、全部 `arg_delta`、`tool_use` 因此同 id。这条规则写进了 [[model]] 的 `ModelEvent` 契约；loop 里「call_id 此时才知道」的补丁
+已删除（唯一的生产者就是本客户端，它本来也修不了这种分裂——见 [[loop]]）。按 `index` 区分调用：省略 `index`、用新 id 表示新并行调用的服务端**不支持**（会并成一个调用、名字拼接），是既有限制，注释里写明。测试 `test_a_streamed_reply_and_its_completed_call_share_one_call_id`
+（never / late / changing / parallel 四种形状，真客户端 → 真 loop → LegacyEventAdapter，断言回复增量与完成调用同一个非空 id）。
 
 ## 2026-12-02 — `price_usage` / `estimate_cost_usd` 删除
 

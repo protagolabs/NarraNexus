@@ -1,8 +1,15 @@
 ---
 code_file: plugins/builtin.frameworks.nexus_power/src/narranexus_plugins/frameworks_nexus_power/core/_nexus_power_impl/loop.py
-last_verified: 2026-12-02
+last_verified: 2026-12-06
 stub: false
 ---
+
+## 2026-12-06 — 删除 `_stream_step` 里「call_id 此时才知道」的补丁
+
+原来在 `tool_use` 到达时若 `tool_use_start` 的 call_id 为空，就把后来的 id 补进 stream_meta——只影响 finalize 补发的
+那一小段增量，此前流出的回复增量仍是空 id，修不了「流式气泡和完成调用对不上 → 同一回复两遍」。现在 call_id 在
+`tool_use_start` 时定死是 [[model]] 的契约，由 [[model_client]] 保证（唯一生产者；`AnthropicDirectClient` 直接抛
+NotImplementedError、从不装配），补丁成为死分支，按铁律 #2 删除。
 
 ## 2026-12-02 — `_close` 不再给 turn 定价
 
