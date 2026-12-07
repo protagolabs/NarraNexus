@@ -60,7 +60,9 @@ field-less candidate, and an object with only foreign keys
 answer; either would otherwise validate as an all-default result.
 
 Known trade-offs (tested): a schema-keyed object after the answer, empty or
-filled ('An example would be {"persona": "x"}'), wins; prose that looks
+filled ('An example would be {"persona": "x"}'), wins -- the one silent-wrong
+class, made measurable by a "[HelperReply] multiple_field_candidates"
+WARNING whenever more than one candidate names a field; prose that looks
 like the start of JSON and is never closed ('"{" as asked', '[1] and [2',
 '["a", "b"...', 'Is {"a" your key?', a bare "{" ending the reply) fails
 the reply, as does an unclosed "<think>" followed by the answer (it reads
@@ -83,6 +85,7 @@ from __future__ import annotations
 import json
 from typing import Any, Optional
 
+from loguru import logger
 from pydantic import AliasChoices, BaseModel, TypeAdapter
 
 __all__ = [
@@ -170,24 +173,31 @@ def _top_level_json_spans(text: str) -> Optional[list[tuple[int, int]]]:
     return None if stack else spans
 
 
+def _extract_json_candidate_pairs(text: str) -> list[tuple[str, Any]]:
+    """``(verbatim text, parsed value)`` of every candidate, in order. The
+    one place a candidate is parsed, so a value nested past json's recursion
+    limit is "cannot parse" exactly once and everywhere."""
+    spans = _top_level_json_spans(text)
+    if not spans:
+        return []
+    pairs: list[tuple[str, Any]] = []
+    for start, end in reversed(spans):
+        candidate = text[start:end + 1]
+        try:
+            value = json.loads(candidate)
+        except (ValueError, RecursionError):
+            continue
+        pairs.append((candidate, value))
+        if len(pairs) == MAX_CANDIDATES:
+            break
+    return pairs[::-1]
+
+
 def extract_json_candidates(text: str) -> list[str]:
     """The complete top-level JSON values in a helper reply, verbatim, in
     order (the last ``MAX_CANDIDATES`` that parse); empty when there are none
     or the reply holds a damaged value. See the module docstring."""
-    spans = _top_level_json_spans(text)
-    if not spans:
-        return []
-    candidates: list[str] = []
-    for start, end in reversed(spans):
-        candidate = text[start:end + 1]
-        try:
-            json.loads(candidate)
-        except (ValueError, RecursionError):
-            continue
-        candidates.append(candidate)
-        if len(candidates) == MAX_CANDIDATES:
-            break
-    return candidates[::-1]
+    return [candidate for candidate, _ in _extract_json_candidate_pairs(text)]
 
 
 def _schema_keys(output_type: Any) -> Optional[frozenset[str]]:
@@ -205,10 +215,9 @@ def _schema_keys(output_type: Any) -> Optional[frozenset[str]]:
     return frozenset(keys)
 
 
-def _as_model_object(candidate: str, keys: Optional[frozenset[str]]) -> tuple[str, Any]:
+def _as_model_object(candidate: str, value: Any, keys: Optional[frozenset[str]]) -> tuple[str, Any]:
     """``(json text, value)``; for a pydantic model a one-element
-    ``[{...}]`` counts as its object."""
-    value = json.loads(candidate)
+    ``[{...}]`` counts as its object (its text is sliced, never re-dumped)."""
     if keys is not None and isinstance(value, list) and len(value) == 1 and isinstance(value[0], dict):
         return candidate[1:-1].strip(), value[0]
     return candidate, value
@@ -228,19 +237,35 @@ def parse_helper_reply(text: str, output_type: Any) -> Any:
 
     Non-model output types treat every candidate as field-naming, so the
     last candidate decides (``dict[str, int]``: ``{"a": 1} {}`` gives
-    ``{}``). See the module docstring.
+    ``{}``). When more than one candidate names a field of the model, one
+    WARNING with the marker ``[HelperReply] multiple_field_candidates`` is
+    logged (output type and count, no reply text); the choice is the same.
+    See the module docstring.
     """
-    candidates = extract_json_candidates(text)
-    if not candidates:
+    pairs = _extract_json_candidate_pairs(text)
+    if not pairs:
         raise ValueError(NO_JSON_REASON)
     adapter = TypeAdapter(output_type)
     keys = _schema_keys(output_type)
-    for candidate in reversed(candidates):
-        json_text, value = _as_model_object(candidate, keys)
-        if keys is None or (isinstance(value, dict) and keys.intersection(value)):
-            return adapter.validate_json(json_text)
-    only = candidates[-1]
+    if keys is None:
+        return adapter.validate_json(pairs[-1][0])
+    naming = [
+        json_text
+        for json_text, value in (_as_model_object(c, v, keys) for c, v in pairs)
+        if isinstance(value, dict) and keys.intersection(value)
+    ]
+    if naming:
+        if len(naming) > 1:
+            # Observe the one silent-wrong class (a field-naming object after
+            # the answer wins); the choice itself is unchanged. No reply
+            # text; the count is glued so no HTTP-status matcher reads it.
+            logger.warning(
+                f"[HelperReply] multiple_field_candidates "
+                f"output_type={getattr(output_type, '__name__', output_type)} count_{len(naming)}"
+            )
+        return adapter.validate_json(naming[-1])
+    only, value = pairs[-1]
     rest = text.replace(only, "", 1)
-    if len(candidates) == 1 and json.loads(only) == {} and "{" not in rest and "[" not in rest:
+    if len(pairs) == 1 and value == {} and "{" not in rest and "[" not in rest:
         return adapter.validate_json(only)
     raise ValueError(NO_FIELDS_REASON)

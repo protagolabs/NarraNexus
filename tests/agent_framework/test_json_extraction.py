@@ -415,37 +415,69 @@ class _Required(BaseModel):
     decision: str
 
 
-@pytest.mark.parametrize(
-    "reply",
-    [
-        pytest.param("{" * 200_000, id="openers"),
-        pytest.param('{"' * 100_000, id="json-openers"),
-        pytest.param("[{" * 100_000, id="mixed-openers"),
-        pytest.param('{"a": "' + "{" * 200_000, id="openers-inside-an-open-string"),
-        pytest.param('{"]' * 70_000, id="mismatched-pairs"),
-        pytest.param("}" * 200_000, id="closers"),
-        pytest.param('"{' * 100_000, id="quotes-and-openers"),
-        pytest.param("[" * 200_000 + "]" * 200_000, id="deep-nesting"),
-        pytest.param("{}" * 100_000, id="many-small-values"),
-        pytest.param('{"x": 1}' * 25_000, id="many-invalid-candidates"),
-        pytest.param("<think>" * 30_000, id="unclosed-thinks"),
-        pytest.param("<think></think>" * 15_000, id="many-thinks"),
-        pytest.param("[" + " " * 200_000, id="opener-then-whitespace"),
-        pytest.param("[1 " * 70_000 + ")", id="nested-openers-then-paren"),
-        pytest.param("[1 )" * 50_000, id="many-paren-spans"),
-    ],
-)
-def test_adversarial_input_is_linear_and_never_raises(reply):
+# Each generator builds an adversarial reply of about n characters.
+_ADVERSARIAL = [
+    pytest.param(lambda n: "{" * n, id="openers"),
+    pytest.param(lambda n: '{"' * (n // 2), id="json-openers"),
+    pytest.param(lambda n: "[{" * (n // 2), id="mixed-openers"),
+    pytest.param(lambda n: '{"a": "' + "{" * n, id="openers-inside-an-open-string"),
+    pytest.param(lambda n: '{"]' * (n // 3), id="mismatched-pairs"),
+    pytest.param(lambda n: "}" * n, id="closers"),
+    pytest.param(lambda n: '"{' * (n // 2), id="quotes-and-openers"),
+    pytest.param(lambda n: "[" * (n // 2) + "]" * (n // 2), id="deep-nesting"),
+    pytest.param(lambda n: "{}" * (n // 2), id="many-small-values"),
+    pytest.param(lambda n: '{"x": 1}' * (n // 8), id="many-invalid-candidates"),
+    pytest.param(lambda n: "<think>" * (n // 7), id="unclosed-thinks"),
+    pytest.param(lambda n: "<think></think>" * (n // 15), id="many-thinks"),
+    pytest.param(lambda n: "[" + " " * n, id="opener-then-whitespace"),
+    pytest.param(lambda n: "[1 " * (n // 3) + ")", id="nested-openers-then-paren"),
+    pytest.param(lambda n: "[1 )" * (n // 4), id="many-paren-spans"),
+]
+
+
+def _parse_seconds(reply: str) -> float:
+    """Best of three runs of parse_helper_reply on ``reply``; anything but the
+    documented ValueError / ValidationError (RecursionError included) fails."""
+    best = float("inf")
+    for _ in range(3):
+        t0 = time.perf_counter()
+        try:
+            parse_helper_reply(reply, _Required)
+        except ValueError:
+            pass
+        best = min(best, time.perf_counter() - t0)
+    return best
+
+
+def _assert_linear(make, n: int) -> None:
+    small, large = _parse_seconds(make(n)), _parse_seconds(make(2 * n))
+    assert large < 5.0
+    # Doubling the input must not much more than double the time. A floor
+    # keeps sub-millisecond runs (timer noise) from deciding the ratio.
+    assert large < 3 * max(small, 0.005), (small, large)
+
+
+@pytest.mark.parametrize("make", _ADVERSARIAL)
+def test_adversarial_input_is_linear_and_never_raises(make):
     """The old per-opener rescan took ~1s for 5k and ~15s for 20k openers
-    (quadratic, synchronous on the event loop). 200k characters must stay
-    well under a second, and nothing but the documented ValueError /
-    ValidationError (RecursionError included) escapes."""
-    t0 = time.perf_counter()
-    try:
-        parse_helper_reply(reply, _Required)
-    except ValueError:
-        pass
-    assert time.perf_counter() - t0 < 1.0
+    (quadratic, synchronous on the event loop). Time at 100k and 200k
+    characters: a linear scan roughly doubles, a quadratic one quadruples;
+    a generous 5 s ceiling catches anything pathological on a busy runner."""
+    _assert_linear(make, 100_000)
+
+
+def test_the_linearity_check_catches_a_quadratic_parser(monkeypatch):
+    """Control: the same check, run against a deliberately quadratic scan
+    (one extra full pass per opener), fails."""
+    original = helper_reply._opens_json
+
+    def quadratic(text, i):
+        text.count("\x00")  # an O(n) pass for every opener
+        return original(text, i)
+
+    monkeypatch.setattr(helper_reply, "_opens_json", quadratic)
+    with pytest.raises(AssertionError):
+        _assert_linear(lambda n: "{ " * (n // 2), 30_000)
 
 
 # ── callers: real helpers, fake transports, model calls counted ────────────
@@ -644,10 +676,6 @@ _TRAILERS = [
 @pytest.mark.parametrize("trailer", _TRAILERS)
 async def test_openai_ladder_keeps_the_answer_before_a_trailing_object(monkeypatch, trailer):
     """Ladder only (every provider blocklisted for the SDK path): one call."""
-    class _Everything(set):
-        def __contains__(self, item):
-            return True
-
     monkeypatch.setattr(mod, "_structured_output_blocklist", _Everything())
     parsed, calls = await _run_openai(monkeypatch, PersonaOutput, _PERSONA + trailer)
     assert calls == 1
@@ -713,3 +741,122 @@ async def test_anthropic_invalid_answer_before_a_trailing_object_is_repaired(mon
     assert len(result.final_output.entities) == 30
     note = calls[1]["messages"][-1]["content"]
     assert "entities" in note and "list_type" in note
+
+
+# ── a value at json's recursion limit is "cannot parse", never RecursionError ─
+
+def _depths_around_the_recursion_limit() -> range:
+    """The nesting depths around the deepest one json.loads accepts here.
+    Found by bisection: CPython's limit is a C-recursion budget that differs
+    between versions (and, before 3.12, with the current Python stack)."""
+
+    def parses(depth: int) -> bool:
+        try:
+            json.loads('{"persona": ' + "[" * depth + "]" * depth + "}")
+            return True
+        except RecursionError:
+            return False
+
+    lo, hi = 1, 200_000
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        lo, hi = (mid, hi) if parses(mid) else (lo, mid - 1)
+    return range(lo - 3, lo + 4)
+
+
+def test_nesting_at_the_recursion_boundary_never_raises_recursion_error():
+    """The candidate is parsed once, guarded; at and just past the deepest
+    depth json accepts, the reply is "cannot parse" or "does not validate",
+    never a RecursionError."""
+    depths = _depths_around_the_recursion_limit()
+    assert any(
+        not extract_json_candidates('{"persona": ' + "[" * d + "]" * d + "}") for d in depths
+    )  # the window really reaches past the limit
+    for depth in depths:
+        reply = '{"persona": ' + "[" * depth + "]" * depth + "}"
+        try:
+            parse_helper_reply(reply, PersonaOutput)
+        except ValueError:
+            pass  # cannot parse / does not validate: both fine
+
+
+async def test_a_caller_repairs_a_reply_nested_at_the_recursion_boundary(monkeypatch):
+    for depth in _depths_around_the_recursion_limit():
+        deep = '{"persona": ' + "[" * depth + "]" * depth + "}"
+        sdk, calls = _anthropic(monkeypatch, [deep, _PERSONA])
+        result = await sdk.llm_function(instructions="i", user_input="go", output_type=PersonaOutput)
+        assert len(calls) == 2
+        assert result.final_output == PersonaOutput.model_validate_json(_PERSONA)
+
+
+# ── more than one field-naming candidate is observed, not changed ──────────
+
+@pytest.fixture
+def warnings_log():
+    from loguru import logger
+
+    lines: list[str] = []
+    sink = logger.add(lambda m: lines.append(str(m)), level="WARNING")
+    yield lines
+    logger.remove(sink)
+
+
+def _marker_lines(lines: list[str]) -> list[str]:
+    return [ln for ln in lines if "[HelperReply] multiple_field_candidates" in ln]
+
+
+def test_multiple_field_candidates_are_logged_and_the_last_still_wins(warnings_log):
+    reply = 'Example: {"persona": "EXAMPLE_TEXT"}\nAnswer: ' + _PERSONA
+    assert parse_helper_reply(reply, PersonaOutput) == PersonaOutput.model_validate_json(_PERSONA)
+    lines = _marker_lines(warnings_log)
+    assert len(lines) == 1
+    assert lines[0].rstrip().endswith("output_type=PersonaOutput count_2")
+    assert "EXAMPLE_TEXT" not in lines[0] and "Senior" not in lines[0]
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        pytest.param(_PERSONA, id="one-candidate"),
+        pytest.param(_PERSONA + "\n{}", id="one-field-naming-plus-field-less"),
+        pytest.param("{}", id="lone-empty-object"),
+    ],
+)
+def test_one_field_candidate_is_not_logged(warnings_log, reply):
+    parse_helper_reply(reply, PersonaOutput)
+    assert _marker_lines(warnings_log) == []
+
+
+@pytest.mark.parametrize("copies", [401, 429])
+def test_the_logged_count_is_never_read_as_an_http_status(warnings_log, copies):
+    from narranexus.platform.agent_framework.llm.failure import (
+        is_credential_error,
+        mentions_http_status,
+    )
+
+    parse_helper_reply("\n".join([_PERSONA] * copies), PersonaOutput)
+    (line,) = _marker_lines(warnings_log)
+    # The window caps the count at MAX_CANDIDATES; the rendering is safe even
+    # for a status-sized number.
+    assert line.rstrip().endswith(f"count_{helper_reply.MAX_CANDIDATES}")
+    for text in (line, f"[HelperReply] multiple_field_candidates output_type=X count_{copies}"):
+        assert not is_credential_error(text)
+        assert not mentions_http_status(text, 401, 403, 429, 502, 503, 504)
+
+
+def test_one_element_array_is_sliced_not_re_dumped(monkeypatch):
+    """The unwrapped object is validated from the reply's own text (spacing
+    and key order as written), never from a json round trip."""
+    from pydantic import TypeAdapter
+
+    seen: list = []
+    real = TypeAdapter.validate_json
+
+    def spy(self, data, *args, **kwargs):
+        seen.append(data)
+        return real(self, data, *args, **kwargs)
+
+    monkeypatch.setattr(TypeAdapter, "validate_json", spy)
+    inner = '{ "persona" :   "x",  "persona" : "y" }'
+    assert parse_helper_reply("[ " + inner + " ]", PersonaOutput) == PersonaOutput(persona="y")
+    assert seen == [inner]
