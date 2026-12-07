@@ -5,7 +5,10 @@
 @description: Atomic LLM operations — single calls, no agent loop: the
 protocol-keyed helper factory (helper_sdk) with its anthropic/cli/gemini
 backends, failure classification (failure), audio transcription
-(transcription/), and the decision-model client (decision_model).
+(transcription/), the decision-model client (decision_model), and the one
+lenient parse policy for helper structured output (helper_reply) -- a public
+module that the helper backends in the `builtin.llm_clients` wheel and the
+skills plugin import directly, so it needs no re-export here.
 
 One re-export: `prompt_probe_emit`. The helper backends that call it
 (anthropic_helper, cli_helper) ship in the `builtin.llm_clients` wheel since

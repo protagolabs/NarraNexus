@@ -16,15 +16,15 @@ Provides endpoints for:
 """
 
 import asyncio
-import re
 import shutil
 import tempfile
 import traceback
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 from fastapi import APIRouter, Query, Request, UploadFile, File, Form, HTTPException
 from loguru import logger
+from pydantic import BaseModel, ValidationError
 
 from narranexus.sdk.web import filter_public_mcp_servers, host_settings, require_workspace_agent_owner
 from narranexus.platform.utils.fs.workspace_paths import safe_id_segment
@@ -43,6 +43,12 @@ from narranexus.platform.utils.fs.file_safety import enforce_max_bytes, sanitize
 router = APIRouter()
 
 
+class _Requirements(BaseModel):
+    """The requirements-extraction reply; items are filtered to non-empty strings."""
+    env: list[Any] = []
+    bins: list[Any] = []
+
+
 async def _extract_requirements_via_llm(
     skill_module: "SkillModule",
     skill_name: str,
@@ -54,6 +60,7 @@ async def _extract_requirements_via_llm(
     a specific output format. A small model reads the SKILL.md and returns structured JSON.
     """
     from narranexus.platform.agent_framework.adapters.openai_agents import build_helper_openai_client
+    from narranexus.platform.agent_framework.llm.helper_reply import parse_helper_reply
     from narranexus.platform.agent_framework.api_config import openai_config
 
     # Through the link-free walk on the LEXICAL path: this runs right after an
@@ -90,19 +97,20 @@ async def _extract_requirements_via_llm(
             messages=[{"role": "user", "content": prompt}],
         )
 
-        # Parse response
+        # Parse response with the shared helper policy (fences, prose and
+        # examples around the answer; a cut-off reply has no answer).
         result_text = response.choices[0].message.content.strip()
-        # Extract JSON from response (handle markdown code blocks)
-        json_match = re.search(r"\{.*\}", result_text, re.DOTALL)
-        if not json_match:
-            logger.warning(f"LLM requirements extraction returned non-JSON: {result_text[:100]}")
+        try:
+            parsed = parse_helper_reply(result_text, _Requirements)
+        except ValidationError as e:
+            logger.warning(f"LLM requirements extraction returned an invalid object: {e.error_count()} error(s)")
             return
-
-        import json
-
-        parsed = json.loads(json_match.group())
-        extracted_env = parsed.get("env", [])
-        extracted_bins = parsed.get("bins", [])
+        except ValueError as e:
+            # e is the parser's reason (no JSON / no expected fields), no model text.
+            logger.warning(f"LLM requirements extraction found no answer ({e}): {result_text[:100]}")
+            return
+        extracted_env = parsed.env
+        extracted_bins = parsed.bins
 
         # Validate: must be lists of strings
         extracted_env = [v for v in extracted_env if isinstance(v, str) and v]

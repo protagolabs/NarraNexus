@@ -1,8 +1,18 @@
 ---
 code_file: src/narranexus/platform/agent_framework/adapters/openai_agents.py
-last_verified: 2026-12-06
+last_verified: 2026-12-07
 stub: false
 ---
+
+## 2026-12-06 — 宽松 JSON 抽取移出本文件，阶梯改用 [[helper_reply]] 的 `parse_helper_reply`
+
+原来的 `_extract_json_from_llm_output` / `_first_balanced_json`（删掉所有 ``` → 贪婪首 `{` 到末 `}` → 失败再取第一个平衡
+对象）有截断回复被校验成更小结果、示例胜出、字符串内容被改、二次方耗时等缺陷，已删除。共享的宽松解析策略现在在
+provider 中立的 `agent_framework/llm/helper_reply.py`（三家 helper 都用，不该挂在 OpenAI 适配器下），意图、规则和取舍见
+[[helper_reply]]。本文件只剩阶梯第 6 步调 `parse_helper_reply(raw_content, output_type)`：校验失败（答案不合法）照旧抛
+`ValidationError`，没有可用候选时抛 `ValueError("Could not extract JSON (<原因常量>; …)")`（`NO_JSON_REASON` 或 `NO_FIELDS_REASON`，
+日志同样带上，两种原因可区分）——截断回复不再返回更小 / 全默认的结果。
+Agents SDK 首轮（`_strip_outer_code_fence`）不变，仍然严格。
 
 ## 2026-12-03 — Agents SDK 首轮容忍外层代码围栏（`_fence_tolerant_output_schema_cls`）
 
@@ -30,9 +40,9 @@ dev 日志 2026-11-26..12-03：helper Agents SDK 首轮校验失败 9 次，9 �
 
 刻意**不**恢复的形状（仍首轮失败、走原有的一次重试）：截断的回复（评审实测：30 实体回复被截断时，
 "取第一个平衡对象"会把它校验成 0 实体的空结果）、示例对象 + 答案、两个拼接对象、prose / `<think>` 包裹、
-`[对象]`、JSON 字符串包着的 JSON、围栏后面还有 prose。这与阶梯路径的 `_extract_json_from_llm_output`
-（删掉所有围栏再找 JSON 片段）是刻意不同的两套策略，不是重复实现：把宽松那套搬到 SDK 首轮会让截断误救重新
-出现。只用 SDK 公开接口（`validate_json` / `name()`），不读 `_is_wrapped` / `_strict_json_schema` / `_type_adapter`。类在首次调用时构建（`functools.cache`），
+`[对象]`、JSON 字符串包着的 JSON、围栏后面还有 prose。这与阶梯路径（现为 [[helper_reply]] 的 `parse_helper_reply`）
+是刻意不同的两套策略，不是重复实现（当时阶梯那套会删掉所有围栏再找 JSON 片段，搬到 SDK 首轮会让截断误救重新出现；
+2026-12-06 起阶梯那套也不再误救截断，但仍会从 prose / 示例 / 重复副本里挑答案，首轮保持只认围栏外壳）。只用 SDK 公开接口（`validate_json` / `name()`），不读 `_is_wrapped` / `_strict_json_schema` / `_type_adapter`。类在首次调用时构建（`functools.cache`），
 `agents` 仍不在模块导入期加载。阶梯路径、两个 Claude helper 客户端及其日志、异常、修复提示均未改动。
 
 测试：`tests/agent_framework/test_helper_sdk_fenced_reply.py`。接受 / 拒绝的形状、strict、截断回复、每次救回的
@@ -247,7 +257,7 @@ Narrative 选择、Module 决策、数据提取等辅助 LLM 调用需要结构�
 
 **`max_completion_tokens` vs `max_tokens` fallback**：先试 `max_completion_tokens`（新 API），如果 provider 报错再 fallback 到 `max_tokens`（旧 API）。这是为了兼容不同 provider 的 API 版本差异。
 
-**`_extract_json_from_llm_output()` 的穿透逻辑**：先剥 `<think>` 块，再剥 markdown code fence，再用正则找最外层 JSON object/array。能处理大多数"乱七八糟"的 LLM 输出，但对嵌套结构不规范的输出可能误提取。
+**阶梯的 JSON 解析**：交给 [[helper_reply]] 的 `parse_helper_reply()`（候选 = 完整顶层 JSON 值；截断 / 坏文档没有候选；从后往前第一个提到模型字段的候选决定结果）。
 
 ## Gotcha / 边界情况
 

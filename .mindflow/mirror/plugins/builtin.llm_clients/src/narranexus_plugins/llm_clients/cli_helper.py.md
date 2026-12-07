@@ -1,8 +1,17 @@
 ---
 code_file: plugins/builtin.llm_clients/src/narranexus_plugins/llm_clients/cli_helper.py
-last_verified: 2026-09-07
+last_verified: 2026-12-07
 stub: false
 ---
+
+## 2026-12-06 — 结构化回复改用共享的 `parse_helper_reply`
+
+每次尝试不再自己"`_extract_json_from_llm_output` + `TypeAdapter.validate_json`"，改调 [[helper_reply]] 的
+`parse_helper_reply(raw, output_type)`（候选 = 回复里完整的顶层 JSON 值；从后往前第一个提到模型字段的候选决定
+结果；截断 / 中途坏掉的回复没有候选；不提字段的回复只接受唯一的 `{}`）。修复轮的原因文本：没有候选时是
+`NO_JSON_REASON`（"no JSON object found in the response"，与原来相同），只有不提字段的对象时是 `NO_FIELDS_REASON`（"no
+JSON object with the expected fields found in the response"），校验失败时是那个决定性候选（答案）的 pydantic 错误全文。效果：截断回复走修复轮而不是被校验成更小 /
+全默认的结果；答案后面的 `{}` / `{"note": ...}` 不再顶替答案；坏答案也不会被前面的示例或后面的默认值对象顶替。
 
 ## 2026-09-07 — 私有平台模块换成公开门面（批 6c，A2-1）
 
@@ -178,8 +187,9 @@ agent 的 codex_config)。与 `_run_claude_oneshot` 自建 ClaudeConfig 对称,c
 5. **文本重复**:codex 把回复既按 `agentMessageDelta` 增量流式吐、又在 `item.completed`
    全量重吐一遍(措辞有时略不同),两者都被 translator flatten 成
    `response.text.delta` → 累积后是两份 JSON 拼接 → 抽取失败。**本次在抽取侧兜底**
-   (见 [[openai_agents]] 的 `_first_balanced_json`,取第一个平衡对象),结构化调用
-   因此稳定通过;根因(translator 双 emit,亦影响 agent 主链路)单独立项。
+   (当时取第一个平衡对象;2026-12-06 起 [[helper_reply]] 的 `parse_helper_reply` 从后往前取,
+   即 completed 全量副本),结构化调用因此稳定通过;根因(translator 双 emit,
+   亦影响 agent 主链路)单独立项。
 
 回归测试:`test_codex_oneshot_*`(在 `test_cli_helper.py`)mock driver 吐**真实
 translator 事件形状**,分别钉住文本累积、system 消息分离、error 抛出+可分类;三者
@@ -218,7 +228,7 @@ agent 主模型和 Helper LLM、无需二次配置"的实现（2026-07 P0）。
   是编码 agent 而非补全 API，结构化 JSON 靠 schema-in-prompt + 提取兜底。
 
 结构化输出用与 AnthropicHelperSDK 相同的 prompt-engineered 路径（schema 塞进 system
-prompt，客户端提取+校验 JSON），复用其 `_extract_json_from_llm_output` /
+prompt，客户端用 [[helper_reply]] 的 `parse_helper_reply` 提取+校验 JSON），复用 [[openai_agents]] 的
 `_ParsedResult` / `_SimpleResult` / `record_cost`，下游看到的形状完全一致。
 
 ## 上下游

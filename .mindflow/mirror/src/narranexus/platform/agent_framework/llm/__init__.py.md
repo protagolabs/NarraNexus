@@ -1,8 +1,16 @@
 ---
 code_file: src/narranexus/platform/agent_framework/llm/__init__.py
-last_verified: 2026-11-25
+last_verified: 2026-12-07
 stub: false
 ---
+
+## 2026-12-07 — 新增 `helper_reply.py`
+
+helper 结构化输出的宽松解析策略（`parse_helper_reply` / `extract_json_candidates`），OpenAI 兼容阶梯、Anthropic /
+CLI 两个 helper 后端和 skills 插件共用，所以放在本组而不是某个厂商适配器下（铁律 #9）。它是**公开**成员：
+`builtin.llm_clients` wheel 里的 helper 和 skills 插件直接 `from ...llm.helper_reply import parse_helper_reply`，
+与 `_prompt_probe` 那种"私有模块 + 本包惰性 re-export 一个调用"的情形不同，所以 `__getattr__` 不加分支，
+"只有一个 re-export"的设计保持不变。意图与规则见 [[helper_reply]]。
 
 ## 2026-11-25 — 新增 `decision_model.py`
 
@@ -24,6 +32,7 @@ probe 自己拥有文件 sink 和采样策略，仍然私有。
 Created in the 2026-07-24 agent_framework regrouping (61 flat files →
 loop/ adapters/ llm/ providers/ + 2 cross-cutting root files). Atomic LLM operations — single calls, no agent loop: the
 protocol-keyed helper factory (helper_sdk) with its anthropic/cli/gemini
-backends, failure classification (failure), and audio transcription
-(transcription/). (llm_api's empty leftover shell was deleted here —
+backends, failure classification (failure), audio transcription
+(transcription/), the decision-model client (decision_model) and the
+helper-reply parse policy (helper_reply). (llm_api's empty leftover shell was deleted here —
 embedding moved out long ago; zero imports remained.)

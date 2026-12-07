@@ -24,7 +24,7 @@ from typing import AsyncGenerator, Optional, Type
 from loguru import logger
 
 from narranexus.contracts.llm_client import resolve_helper_model
-from pydantic import BaseModel, TypeAdapter
+from pydantic import BaseModel, ValidationError
 from anthropic import AsyncAnthropic, DefaultAsyncHttpxClient
 
 from narranexus.platform.agent_framework.api_config import anthropic_helper_config
@@ -34,10 +34,10 @@ from narranexus.platform.agent_framework.anthropic_usage import (
 from narranexus.platform.agent_framework.adapters.openai_agents import (
     _SimpleResult,
     _ParsedResult,
-    _extract_json_from_llm_output,
     _last_llm_call_info,
     json_repair_note,
 )
+from narranexus.platform.agent_framework.llm.helper_reply import parse_helper_reply
 from narranexus.platform.settings import settings
 from narranexus.platform.utils.safe_http import egress_sdk_http_client
 from narranexus.platform.utils.cost_tracker import (
@@ -239,7 +239,6 @@ class AnthropicHelperSDK:
         # times (see json_repair_note). A single throw here silently dropped
         # the caller's intent (e.g. an Instance-Decision job never got created)
         # whenever a complex nested schema came back wrapped in prose.
-        adapter = TypeAdapter(output_type)
         attempts = max(1, settings.helper_json_repair_attempts)
         messages: list[dict] = [{"role": "user", "content": user_input}]
         last_reason = ""
@@ -247,18 +246,17 @@ class AnthropicHelperSDK:
         resp = None
         for attempt in range(1, attempts + 1):
             raw_content, resp = await _call_and_record(messages)
-            json_str = _extract_json_from_llm_output(raw_content)
-            if json_str is not None:
-                try:
-                    parsed = adapter.validate_json(json_str)
-                    _last_llm_call_info.set(
-                        {"model": model_name, "structured": "anthropic_prompt"}
-                    )
-                    return _ParsedResult(parsed, raw_content, resp)
-                except Exception as e:
-                    last_reason = f"schema validation failed: {e}"
+            try:
+                parsed = parse_helper_reply(raw_content, output_type)
+            except ValidationError as e:
+                last_reason = f"schema validation failed: {e}"
+            except ValueError as e:
+                last_reason = str(e)
             else:
-                last_reason = "no JSON object found in the response"
+                _last_llm_call_info.set(
+                    {"model": model_name, "structured": "anthropic_prompt"}
+                )
+                return _ParsedResult(parsed, raw_content, resp)
             logger.warning(
                 f"[AnthropicHelper] {model_name} attempt {attempt}/{attempts}: "
                 f"{last_reason}; head={raw_content[:200]!r}"
