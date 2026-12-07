@@ -15,14 +15,20 @@ Every test here runs with a fake ``OPENAI_API_KEY`` set,
 default exporter rebuilt from scratch (so nothing cached by an earlier test, a
 conftest or an env var hides the behaviour), every real HTTP transport and
 non-loopback socket connect blocked, and the default exporter's HTTP client
-swapped for an in-memory recorder. ``test_harness_sees_an_export_when_the_fix_is_bypassed``
-proves the recorder does catch the upload when the in-code switch is bypassed,
-so the zero-export assertions are not vacuous.
+swapped for an in-memory recorder. Besides uploads, the tests watch the two
+points a span passes before it can be uploaded: the provider's processor
+fan-out (every real trace/span start and end) and the batch processor's queue.
+Before asserting, the default batch processor's queue is drained directly,
+because the provider-level ``flush_traces()`` returns early while tracing is
+disabled. ``test_harness_sees_an_export_when_the_fix_is_bypassed`` proves the
+recorder does catch the upload when the in-code switch is bypassed, so the
+zero-export assertions are not vacuous.
 """
 from __future__ import annotations
 
 import ast
 import json
+import os
 import socket
 import warnings
 from pathlib import Path
@@ -80,6 +86,12 @@ class _Sink:
     def __init__(self) -> None:
         self.exports: list[dict[str, Any]] = []
         self.blocked: list[str] = []
+        # Every call into the provider's processor fan-out: a real trace or
+        # span was started or ended (no-op traces/spans never get here).
+        self.delivered: list[str] = []
+        # Every trace/span put on a batch processor's queue (any instance,
+        # registered or already removed): what its thread would upload.
+        self.enqueued: list[str] = []
 
     def record_export(self, request: httpx.Request) -> httpx.Response:
         self.exports.append({"url": str(request.url),
@@ -139,7 +151,25 @@ def sink(monkeypatch):
     monkeypatch.setattr(sdk_processors, "_global_exporter", None)
     monkeypatch.setattr(sdk_processors, "_global_processor", None)
     exporter = sdk_processors.default_exporter()
-    exporter._client = httpx.Client(transport=httpx.MockTransport(sink.record_export))
+    recorder = httpx.Client(transport=httpx.MockTransport(sink.record_export))
+    exporter._client = recorder
+
+    # Observe the fan-out and the queue (class-level, so every instance counts).
+    from agents.tracing.provider import SynchronousMultiTracingProcessor
+
+    def _watch(cls, method, log):
+        original = getattr(cls, method)
+
+        def _recorded(self, item):
+            log.append(f"{method}:{type(item).__name__}")
+            return original(self, item)
+
+        monkeypatch.setattr(cls, method, _recorded)
+
+    for method in ("on_trace_start", "on_trace_end", "on_span_start", "on_span_end"):
+        _watch(SynchronousMultiTracingProcessor, method, sink.delivered)
+    for method in ("on_trace_start", "on_span_end"):  # the two that enqueue
+        _watch(sdk_processors.BatchTraceProcessor, method, sink.enqueued)
 
     monkeypatch.setattr(mod, "_response_format_capability", {})
     monkeypatch.setattr(mod, "_structured_output_blocklist", set())
@@ -149,13 +179,22 @@ def sink(monkeypatch):
 
     processor = sdk_processors._global_processor
     if processor is not None:
-        processor.shutdown()
+        processor.shutdown()  # drains once more, so the recorder must still be open
+    recorder.close()
 
 
 def _flush() -> None:
+    """Drain the default batch processor's own queue. ``flush_traces()`` goes
+    through the provider, which returns early while tracing is disabled (the
+    state under test) and only reaches processors still registered; the
+    processor's ``force_flush()`` exports its queue regardless."""
+    import agents.tracing.processors as sdk_processors
     from agents.tracing import flush_traces
 
     flush_traces()
+    processor = sdk_processors._global_processor
+    assert processor is not None  # built lazily by the provider during the call
+    processor.force_flush()
 
 
 def _stub_provider(monkeypatch, *, reject_first: bool) -> MagicMock:
@@ -184,6 +223,8 @@ def _assert_tracing_off(sink: _Sink) -> None:
     from agents.tracing.traces import NoOpTrace
 
     _flush()
+    assert sink.delivered == []  # no real trace or span was ever started
+    assert sink.enqueued == []
     assert sink.exports == []
     assert sink.blocked == []
     # Globally disabled: a trace started outside any RunConfig is a no-op.
@@ -231,6 +272,8 @@ async def test_no_trace_processor_remains_registered(monkeypatch, sink):
         with custom_span("probe", data={"marker": MARK_IN}):
             pass
     _flush()
+    assert sink.delivered  # the trace and span were real ...
+    assert sink.enqueued == []  # ... but no processor received them
     assert sink.exports == []
 
 
@@ -274,17 +317,20 @@ async def test_runner_gets_a_run_config_with_tracing_off(monkeypatch, sink):
 
 
 async def test_harness_sees_an_export_when_the_fix_is_bypassed(monkeypatch, sink):
-    """Control: with the in-code switch bypassed, the same call DOES export
-    the prompt, the input and the provider's answer to the recorder, so the
-    zero-export assertions above are meaningful."""
+    """Control: with the in-code switch bypassed, the same call DOES start
+    real spans, queue them and export the prompt, the input and the
+    provider's answer to the recorder, so the assertions above are meaningful."""
     from agents import RunConfig
 
+    monkeypatch.setattr(mod, "_disable_agents_sdk_tracing", lambda: None)
     monkeypatch.setattr(mod, "_untraced_run_config", lambda: RunConfig())
     _stub_provider(monkeypatch, reject_first=False)
 
     await _call()
     _flush()
 
+    assert sink.delivered
+    assert sink.enqueued
     assert sink.blocked == []
     assert len(sink.exports) >= 1
     assert all(e["url"].endswith("/v1/traces/ingest") for e in sink.exports)
@@ -335,24 +381,48 @@ def test_import_scan_sees_static_and_literal_dynamic_imports():
     assert not any(_imports_agents(ast.parse(src)) for src in misses)
 
 
+# Directory names never descended into: test trees, and local tool / build
+# output (hidden dirs such as .venv/.git/.worktrees, node_modules, Rust
+# target/, Python build/ and dist/) that can hold copies of the package.
+_SKIP_DIRS = {"tests", "node_modules", "__pycache__", "target", "build", "dist"}
+
+
+def _python_sources():
+    for dirpath, dirnames, filenames in os.walk(REPO_ROOT):
+        dirnames[:] = sorted(
+            d for d in dirnames if not d.startswith(".") and d not in _SKIP_DIRS
+        )
+        for name in sorted(filenames):
+            if name.endswith(".py"):
+                yield Path(dirpath) / name
+
+
 def test_the_adapter_is_the_only_app_module_importing_the_sdk():
     """Tracing is switched off in the adapter because it is the only place
     that imports ``agents``. A second importer could call ``Runner.run`` (or
-    re-register a processor) without going through ``_untraced_run_config``.
+    register a processor) without going through ``_disable_agents_sdk_tracing``.
 
-    Not seen by this scan: module names built at runtime, directories other
-    than the four scanned, and third-party plugins installed at runtime. Such a
-    module could run the SDK before the first helper call disables tracing; it
-    would export its own runs' content (not the helper's), and its next
-    processor registration is undone by the next helper call."""
+    Scope: every ``*.py`` under the repository root (src/, backend/,
+    packages/, plugins/, scripts/, templates/, examples/, distributions/, the
+    root conftest.py ...), except directories named in ``_SKIP_DIRS`` and
+    hidden directories. Spikes such as ``scripts/spikes/smoke_gpt54_models.py``
+    import the adapter, not ``agents``, so they go through the switch.
+
+    Not seen: module names built at runtime, and third-party plugins installed
+    at runtime. Such a module could run the SDK before the first helper call
+    disables tracing and would export its own runs' content (not the
+    helper's). The next helper run stops new traces and spans from being
+    created or reaching a processor it registered, but spans already queued in
+    that processor are still exported by the processor's own thread."""
     importers = []
-    for top in ("src", "backend", "packages", "plugins"):
-        for path in sorted((REPO_ROOT / top).rglob("*.py")):
-            if "tests" in path.relative_to(REPO_ROOT).parts:
-                continue
+    for path in _python_sources():
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        try:
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", SyntaxWarning)
                 tree = ast.parse(path.read_text(encoding="utf-8"))
-            if _imports_agents(tree):
-                importers.append(path.relative_to(REPO_ROOT).as_posix())
+        except (SyntaxError, UnicodeDecodeError) as exc:
+            pytest.fail(f"{rel}: cannot parse for the import scan ({type(exc).__name__}: {exc})")
+        if _imports_agents(tree):
+            importers.append(rel)
     assert importers == [ADAPTER.relative_to(REPO_ROOT).as_posix()]

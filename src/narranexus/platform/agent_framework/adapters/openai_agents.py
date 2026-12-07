@@ -97,25 +97,37 @@ def get_last_llm_call_info() -> Optional[dict]:
 #
 # This module is the only place in the app that imports ``agents`` (and
 # ``Runner.run`` is its only trace-producing call), so this is the one place
-# tracing is controlled. ``_untraced_run_config`` runs before every
-# ``Runner.run``: it empties the global processor list (the default OpenAI
-# exporter included) and sets the global disabled flag, each time, so anything
-# that re-enabled tracing in between is undone before the next run; the
-# returned RunConfig additionally disables tracing for that run alone. The
-# manual flag only ever turns tracing off, so an operator who also sets
-# ``OPENAI_AGENTS_DISABLE_TRACING`` gets the same result.
+# tracing is controlled. Right before every ``Runner.run``,
+# ``_disable_agents_sdk_tracing`` empties the global processor list (the
+# default OpenAI exporter included) and sets the global disabled flag, and
+# the run is given ``_untraced_run_config()``, which disables tracing for that
+# run alone. The global step is repeated on every call: if something
+# re-enabled tracing or registered a processor in between, then from the
+# start of the next helper run on (until something re-enables it again) no
+# trace or span is created and nothing reaches that processor. Emptying the
+# list does not shut a removed processor down: spans already queued in it
+# before that point are still exported by its own background thread. The manual flag only ever turns tracing off, so an
+# operator who also sets ``OPENAI_AGENTS_DISABLE_TRACING`` gets the same
+# result.
 
-def _untraced_run_config() -> Any:
-    """Disable Agents SDK tracing globally and return a RunConfig that also
-    disables it for the run it is passed to.
+def _disable_agents_sdk_tracing() -> None:
+    """Empty the Agents SDK's global trace processor list and set its global
+    disabled flag. Mutates SDK-wide state; called before every ``Runner.run``.
 
     Function-level import, like every other ``agents`` import in this file
     (importing the package costs ~0.8s per process).
     """
-    from agents import RunConfig, set_trace_processors, set_tracing_disabled
+    from agents import set_trace_processors, set_tracing_disabled
 
     set_trace_processors([])
     set_tracing_disabled(True)
+
+
+def _untraced_run_config() -> Any:
+    """A RunConfig that disables tracing for the run it is passed to. Pure:
+    the global switch is ``_disable_agents_sdk_tracing``."""
+    from agents import RunConfig
+
     return RunConfig(tracing_disabled=True, trace_include_sensitive_data=False)
 
 
@@ -190,8 +202,11 @@ def _fence_tolerant_output_schema_cls() -> type:
     same type, message and cause as without this hook. When the second
     validation SUCCEEDS, the span error the SDK sets on the first failed
     validation ("Invalid JSON provided") cannot be cleared through a public
-    API; it has no effect because runs are untraced (``_untraced_run_config``),
-    so the span is a no-op and nothing is exported. Every recovery logs one INFO line (marker
+    API; it has no effect because helper runs are untraced (see
+    ``_disable_agents_sdk_tracing``): the span is a no-op and nothing is
+    exported.
+
+    Every recovery logs one INFO line (marker
     ``fence_stripped``, output type, which fences) with no model text, so the
     recovery rate stays countable in long-lived processes. Built on
     first use: importing ``agents`` at module import costs ~0.8s in every
@@ -698,6 +713,7 @@ class OpenAIAgentsSDK:
             model_settings=settings,
         )
 
+        _disable_agents_sdk_tracing()
         return await Runner.run(
             agent, user_input, run_config=_untraced_run_config()
         )

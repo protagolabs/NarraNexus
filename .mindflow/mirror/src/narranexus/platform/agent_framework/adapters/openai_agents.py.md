@@ -4,7 +4,7 @@ last_verified: 2026-12-07
 stub: false
 ---
 
-## 2026-12-07 — Agents SDK tracing 在代码里关掉：`_untraced_run_config`
+## 2026-12-07 — Agents SDK tracing 在代码里关掉：`_disable_agents_sdk_tracing` + `_untraced_run_config`
 
 openai-agents 默认给每次 `Runner.run` 建 trace；进程环境里只要有非空 `OPENAI_API_KEY`，后台 exporter 就把
 span（system prompt、user input、模型输出、实际服务这次调用的 provider 的 base_url）POST 到 OpenAI 的
@@ -13,22 +13,30 @@ trace ingest 端点——不管这次调用实际走的是哪家 provider（NetM
 key，helper 的 `llm_function(output_type=...)` SDK 首轮就会把用户内容同时发给 OpenAI。没有 key 时 SDK 只打一行
 `OPENAI_API_KEY is not set, skipping trace export`、什么也不发。
 
-修法：`_try_agents_sdk` 调 `Runner.run(..., run_config=_untraced_run_config())`。`_untraced_run_config()`
-**每次 run 之前**都做三件事：`set_trace_processors([])`（把全局 processor 列表清空，默认的 OpenAI
-exporter 一起移除，而不只是静音）、`set_tracing_disabled(True)`（全局 manual 开关，SDK 里 manual 开关优先于
-环境变量 `OPENAI_AGENTS_DISABLE_TRACING`），并返回 `RunConfig(tracing_disabled=True,
-trace_include_sensitive_data=False)` 让这次 run 本身也不建 trace。
+修法：`_try_agents_sdk` 在 **每次** `Runner.run` 之前先调 `_disable_agents_sdk_tracing()`——有副作用，改 SDK
+全局状态：`set_trace_processors([])`（把全局 processor 列表清空，默认的 OpenAI exporter 一起摘掉）+
+`set_tracing_disabled(True)`（全局 manual 开关，SDK 里 manual 开关优先于环境变量
+`OPENAI_AGENTS_DISABLE_TRACING`）；再把纯工厂 `_untraced_run_config()` 返回的
+`RunConfig(tracing_disabled=True, trace_include_sensitive_data=False)` 传给 `Runner.run`，让这次 run 本身也不建
+trace。两步拆成两个函数、调用点写成两行，是为了让"这里在改全局状态"在调用点就看得见（把 config 提成模块级常量
+不会丢掉全局那一步）。
 
 - **为什么每次都做而不是只做一次**：别的东西（第三方库、测试 teardown、插件）若在两次调用之间重新打开
-  tracing 或重新注册 processor，下一次 helper 调用前会被撤销。
+  tracing 或注册了 processor，从下一次 helper run 开始（直到再有人重新打开为止）不会再创建 trace / span，
+  也不会再有东西送进那个 processor。**但清空列表不会关掉被摘掉的 processor**：在那之前已经进了它队列的
+  span，仍由它自己的后台线程导出。不对被摘掉的 processor 调 `shutdown()`，因为 shutdown 会强制 flush，
+  把队列里的东西立刻上传。
 - **为什么不在模块导入期做**：本文件所有 `from agents import` 都是调用期导入（整个包导入约 0.8s）；
   `agents` 只有在 `Runner.run` 时才产生 trace，而本文件是 app 里唯一 import `agents` 的模块、
   `_try_agents_sdk` 是唯一调用 `Runner.run` 的地方，所以在这里控制就够了。
-  `tests/agent_framework/test_helper_sdk_tracing_disabled.py` 用 AST 扫 `src/`、`backend/`、`packages/`、
-  `plugins/`（跳过 `tests` 目录）钉住"只有本文件 import `agents`"，新增第二个 importer 即红；静态 import 和
-  字符串字面量的 `importlib.import_module("agents…")` / `__import__("agents…")` 都算。它看不到：运行期拼出来的
-  模块名、这四个目录之外的代码、运行期才安装的第三方插件。这类模块若在第一次 helper 调用之前跑 SDK，导出的是
-  它自己那次 run 的内容（不是 helper 的）；它注册的 processor 会被下一次 helper 调用清掉。
+  `tests/agent_framework/test_helper_sdk_tracing_disabled.py` 用 AST 扫仓库根下所有 `*.py`（`src/`、`backend/`、
+  `packages/`、`plugins/`、`scripts/`、`templates/`、`examples/`、`distributions/`、根 `conftest.py` 等；跳过隐藏目录和
+  名为 `tests` / `node_modules` / `__pycache__` / `target` / `build` / `dist` 的目录）钉住"只有本文件 import
+  `agents`"，新增第二个 importer 即红；静态 import 和字符串字面量的 `importlib.import_module("agents…")` /
+  `__import__("agents…")` 都算，解析不了的文件带文件名直接 fail。`scripts/spikes/smoke_gpt54_models.py` 走的是
+  本适配器、不直接 import `agents`，所以同样受这里的开关保护。它看不到：运行期拼出来的模块名、运行期才安装的
+  第三方插件。这类模块若在第一次 helper 调用之前跑 SDK，导出的是它自己那次 run 的内容（不是 helper 的）；
+  下一次 helper run 之后它不会再产生新的 trace / span 送进自己注册的 processor，但那之前已入队的仍会被导出。
 - **不依赖环境变量**：运维另设 `OPENAI_AGENTS_DISABLE_TRACING=1` 结果相同（manual 开关只会关、不会开）；
   设成 `false` 也开不回来。
 - `trace_include_sensitive_data=False` 本身**不是**修法（关了它 SDK 仍会上传 provider URL 和元数据），只是
@@ -36,10 +44,13 @@ trace_include_sensitive_data=False)` 让这次 run 本身也不建 trace。
 
 测试（`test_helper_sdk_tracing_disabled.py`）：假 `OPENAI_API_KEY`、删掉 `OPENAI_AGENTS_DISABLE_TRACING`、
 重建 SDK 的全局 provider 与默认 exporter、拦住所有真实 HTTP transport 和非 loopback socket，把默认 exporter
-的 HTTP client 换成内存记录器；跑真实 `llm_function`（成功、provider 400 两种）后 flush，断言零导出、零外连、
-全局 trace 为 no-op；processor 已移除（手动把开关打开再建 trace 也零导出）；两次调用间重新打开会被撤销；
-`Runner.run` 收到的 RunConfig 关 trace；对照组绕过 `_untraced_run_config` 时记录器确实收到含 prompt / 输入 /
-输出的上传。原先两个测试文件里 `provider.set_disabled(True)` 的 fixture 已删除（它们会掩盖这个问题，且
+的 HTTP client 换成内存记录器；另外在 span 被上传之前必经的两处记账：provider 的 processor 分发（任何真实
+trace / span 的开始与结束）和 batch processor 的入队（任何实例，包括已被摘掉的）。断言前直接排空默认 batch
+processor 自己的队列（`force_flush()`）——provider 层的 `flush_traces()` 在 tracing 关闭时直接返回，什么都不排空。
+跑真实 `llm_function`（成功、provider 400 两种），断言零分发、零入队、零导出、零外连、全局 trace 为 no-op；
+processor 已摘掉（手动把开关打开再建 trace：有真实 span，但零入队、零导出）；两次调用间重新打开会被撤销；
+`Runner.run` 收到的 RunConfig 关 trace；对照组绕过两步开关时，确实有分发、有入队，记录器收到含 prompt /
+输入 / 输出的上传。原先两个测试文件里 `provider.set_disabled(True)` 的 fixture 已删除（它们会掩盖这个问题，且
 teardown 会把 manual 开关恢复成旧值）。
 
 ## 2026-12-06 — 宽松 JSON 抽取移出本文件，阶梯改用 [[helper_reply]] 的 `parse_helper_reply`
@@ -71,7 +82,7 @@ dev 日志 2026-11-26..12-03：helper Agents SDK 首轮校验失败 9 次，9 �
   也失败（SDK 以同样内容再设一次 span error），抛出的是**第一次的原异常**，类型、消息、cause 与没有这个钩子
   时相同，`llm_function` 的处理与以前一样（INFO 后落阶梯重试一次）。
 - 第二次校验成功时，SDK 在第一次失败时设到当前 span 上的 error（`agents/util/_json.py` 的 "Invalid JSON
-  provided"）没有公开接口可以清除。2026-12-07 起每次 run 都不 trace（见本文件顶部 2026-12-07 条目），当前 span
+  provided"）没有公开接口可以清除。2026-12-07 起每次 helper run 都不 trace（见本文件顶部 2026-12-07 条目），当前 span
   是 no-op span，这个 error 不落到任何地方，也不会被导出。
 - **每次**救回都打一条 INFO：`[StructuredOutput] fence_stripped output_type=<name>
   fences=<leading|trailing|both>`，不含模型原文，刻意不做按进程去重：生产容器是长活进程，这条日志是回答
