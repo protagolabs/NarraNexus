@@ -20,10 +20,11 @@ from typing import Any, AsyncGenerator, Callable, Optional, Type
 from loguru import logger
 
 from narranexus.contracts.llm_client import resolve_helper_model
-from pydantic import BaseModel, TypeAdapter
+from pydantic import BaseModel, TypeAdapter, ValidationError
 from openai import AsyncOpenAI, DefaultAsyncHttpxClient
 
 from narranexus.platform.agent_framework.llm._prompt_probe import emit as _probe_emit
+from narranexus.platform.agent_framework.llm.helper_reply import parse_helper_reply
 from narranexus.platform.agent_framework.api_config import OpenAIConfig, openai_config
 from narranexus.platform.utils.cost_tracker import (
     get_cost_context,
@@ -84,90 +85,6 @@ def get_last_llm_call_info() -> Optional[dict]:
     return _last_llm_call_info.get()
 
 
-def _extract_json_from_llm_output(text: str) -> Optional[str]:
-    """
-    Extract JSON from LLM output that may contain <think> blocks,
-    markdown code fences, or other wrapper text.
-
-    Handles:
-    - <think>...</think> reasoning blocks (minimax, deepseek)
-    - ```json ... ``` markdown code blocks
-    - Plain JSON objects
-    """
-    # Strip <think>...</think> blocks
-    text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
-    # Strip markdown code fences
-    text = re.sub(r"```(?:json)?\s*", "", text).strip()
-    text = text.rstrip("`").strip()
-    # Find the outermost JSON object or array. Greedy (first opener → last
-    # closer) so a single nested object like {"a": {"b": 1}} is captured whole.
-    for pattern in [r"\{[\s\S]*\}", r"\[[\s\S]*\]"]:
-        match = re.search(pattern, text)
-        if match:
-            candidate = match.group()
-            try:
-                json.loads(candidate)
-                return candidate
-            except json.JSONDecodeError:
-                continue
-    # Fallback: the greedy span didn't parse — most often because the text
-    # carries TWO concatenated objects ({...}{...}). This happens with the
-    # codex CLI helper, whose stream repeats the message (streamed increments
-    # + an item.completed full copy, sometimes slightly reworded), so greedy
-    # grabs first-{ … last-} = both objects = invalid. Return the FIRST
-    # balanced object/array instead (string- and escape-aware so braces inside
-    # JSON strings don't miscount).
-    return _first_balanced_json(text)
-
-
-def _balanced_end(text: str, start: int) -> Optional[int]:
-    """Index of the closer that balances the opener at ``text[start]``, matching
-    ``{``↔``}`` and ``[``↔``]`` via a type-checked stack (so ``{"a": 1]`` is
-    rejected, not mis-accepted), string/escape aware. ``None`` if unbalanced."""
-    pairs = {"{": "}", "[": "]"}
-    stack: list[str] = []
-    in_str = False
-    esc = False
-    for j in range(start, len(text)):
-        c = text[j]
-        if in_str:
-            if esc:
-                esc = False
-            elif c == "\\":
-                esc = True
-            elif c == '"':
-                in_str = False
-            continue
-        if c == '"':
-            in_str = True
-        elif c in "{[":
-            stack.append(pairs[c])
-        elif c in "}]":
-            if not stack or stack[-1] != c:
-                return None  # mismatched closer → not balanced from here
-            stack.pop()
-            if not stack:
-                return j
-    return None
-
-
-def _first_balanced_json(text: str) -> Optional[str]:
-    """Return the FIRST balanced ``{...}`` / ``[...]`` substring that parses as
-    JSON. Scans every opener in order; a candidate that balances but does not
-    parse falls through to the next opener (instead of giving up)."""
-    for i, c in enumerate(text):
-        if c in "{[":
-            end = _balanced_end(text, i)
-            if end is not None:
-                candidate = text[i:end + 1]
-                try:
-                    json.loads(candidate)
-                    return candidate
-                except json.JSONDecodeError:
-                    continue  # balanced but invalid → try the next opener
-    return None
-
-
 # ── Agents SDK first pass: tolerate one surrounding code fence ───────────
 #
 # The Agents SDK validates the model's reply text as-is. Some models wrap an
@@ -185,11 +102,12 @@ def _first_balanced_json(text: str) -> Optional[str]:
 # leading fence that shares its line with the JSON is not removed. The
 # trailing fence may share the last line with the JSON.
 #
-# This is deliberately NOT the ladder's ``_extract_json_from_llm_output``
-# (above), which deletes every ``` and then searches for a JSON span. The two
-# strategies differ on purpose: moving the lenient one onto the SDK first pass
-# would let a truncated reply validate through a smaller object found inside
-# it (e.g. a cut-off entity list accepted as an empty result).
+# This is deliberately NOT the ladder's ``parse_helper_reply``
+# (``agent_framework/llm/helper_reply.py``), which also picks the answer out
+# of prose, <think> blocks and
+# repeated copies. The first pass stays strict on purpose: anything beyond a
+# fence wrapper takes the existing retry, whose lenient extraction runs on a
+# fresh reply.
 
 _LEADING_FENCE = re.compile(r"\A\s*```[ \t]*(?:json)?[ \t]*\r?\n", re.IGNORECASE)
 _TRAILING_FENCE = re.compile(r"```\s*\Z")
@@ -278,7 +196,7 @@ def json_repair_note(reason: str) -> str:
 
     Shared by the Claude helper SDKs (AnthropicHelperSDK / CliHelperSDK), whose
     structured output is prompt-engineered (schema in the prompt + client-side
-    ``_extract_json_from_llm_output`` + ``validate_json``) rather than enforced
+    ``parse_helper_reply``) rather than enforced
     by the API. Complex nested schemas on cheaper models (Haiku, CLI one-shot)
     sometimes come back wrapped in prose / markdown or schema-divergent; a
     bounded re-prompt recovers most. Kept generic (no scenario specifics) per
@@ -316,7 +234,7 @@ _structured_output_blocklist: set[tuple[str, str]] = set()
 #   2. ``response_format = {"type": "json_object"}``
 #      Forces the API to return SOME valid JSON object (no prose). The
 #      provider doesn't validate the schema, but our subsequent
-#      `_extract_json_from_llm_output` + `validate_json` does. Supported
+#      `parse_helper_reply` does. Supported
 #      by every DeepSeek model we have tested on NetMind, plus the
 #      official OpenAI endpoint.
 #   3. No ``response_format``
@@ -942,32 +860,32 @@ class OpenAIAgentsSDK:
         if not output_type:
             return _SimpleResult(raw_content, resp)
 
-        # ── 6. Parse JSON. `_extract_json_from_llm_output` strips
-        # ```json fences, <think> blocks, and finds the outermost {...}.
+        # ── 6. Parse JSON with the shared lenient policy
+        # (`parse_helper_reply`: fences, <think> blocks, prose and extra
+        # objects around the answer; a truncated reply has no answer).
         # When level == "json_object" or "json_schema" the API already
         # guarantees JSON, but providers like DeepSeek-V3 still wrap
-        # their json_object response in ```json fences, so the extractor
-        # stays useful.
-        json_str = _extract_json_from_llm_output(raw_content)
-        if json_str is None:
-            logger.warning(
-                f"[StructuredFallback] could not extract JSON via {chosen_level} "
-                f"from {model_name}: head={raw_content[:200]!r}"
-            )
-            raise ValueError(
-                f"Could not extract JSON from LLM response (level={chosen_level}, "
-                f"model={model_name}): {raw_content[:200]}"
-            )
-
-        adapter = TypeAdapter(output_type)
+        # their json_object response in ```json fences, so the lenient
+        # parse stays useful.
         try:
-            parsed = adapter.validate_json(json_str)
-        except Exception as e:
+            parsed = parse_helper_reply(raw_content, output_type)
+        except ValidationError as e:
             logger.warning(
                 f"[StructuredFallback] schema validation failed via "
-                f"{chosen_level} on {model_name}: {e!r} json={json_str[:200]!r}"
+                f"{chosen_level} on {model_name}: {e!r} head={raw_content[:200]!r}"
             )
             raise
+        except ValueError as e:
+            # e is NO_JSON_REASON or NO_FIELDS_REASON (no model text): keep
+            # it so "no JSON" and "JSON without the expected fields" differ.
+            logger.warning(
+                f"[StructuredFallback] could not extract JSON via {chosen_level} "
+                f"from {model_name} ({e}): head={raw_content[:200]!r}"
+            )
+            raise ValueError(
+                f"Could not extract JSON from LLM response ({e}; level={chosen_level}, "
+                f"model={model_name}): {raw_content[:200]}"
+            )
         # Stash the chosen level on the contextvar so callers / tests can
         # introspect (currently mostly used by logging-aware timed() tags).
         existing = _last_llm_call_info.get() or {}

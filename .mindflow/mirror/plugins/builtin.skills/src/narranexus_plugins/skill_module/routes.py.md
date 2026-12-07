@@ -1,8 +1,17 @@
 ---
 code_file: plugins/builtin.skills/src/narranexus_plugins/skill_module/routes.py
-last_verified: 2026-10-30
+last_verified: 2026-12-07
 stub: false
 ---
+
+## 2026-12-06 — 需求提取的回复解析改用共享策略
+
+`_extract_requirements_via_llm` 原来用贪婪正则 `\{.*\}` 取首 `{` 到末 `}` 再 `json.loads`。回复被 256 token 上限截断、
+而前面回显了提示里的格式示例时，末尾的 `}` 正是示例的结尾——示例里的 `VAR_NAME_1` / `binary1` 被当成真实需求写进
+meta；示例在完整答案之前时，跨两个对象解析失败、什么都不写；`"env"` 是字符串时逐字符当成变量名。现在用
+[[helper_reply]] 的公开 `parse_helper_reply` 按本地 `_Requirements`（`env` / `bins` 两个列表）解析：与 helper 阶梯 /
+Claude helper 同一策略（从后往前第一个带 `env` / `bins` 键的候选决定结果，截断即没有候选）；解析不出或校验不过就
+不更新，只记一条 WARNING（`found no answer (<原因常量>)`，区分"没有 JSON"和"没有期望的字段"）。测试：`tests/skill_module/test_requirements_extraction_parsing.py`。
 
 ## 2026-10-30 — import 路径跟随 `utils/fs/` 分组
 
@@ -126,7 +135,7 @@ Skill 系统让 Agent 可以通过安装第三方工具包（从 GitHub 或 zip�
 
 **LLM 提取 env var 需求**
 
-学习完成后，用 `gpt-4o-mini` 分析 SKILL.md，提取需要的环境变量（如 API keys）和二进制依赖（如 `node`、`gog`）。这比手动写 regex 更可靠，因为 SKILL.md 的格式是非结构化的自然语言。提取结果保存到 `.skill_meta.json` 的 `requires_env` 和 `requires_bins` 字段，前端用这些信息显示配置面板。
+学习完成后，用 `gpt-4o-mini` 分析 SKILL.md，提取需要的环境变量（如 API keys）和二进制依赖（如 `node`、`gog`）；回复用共享的 `parse_helper_reply` 解析（截断即放弃，不取示例）。这比手动写 regex 更可靠，因为 SKILL.md 的格式是非结构化的自然语言。提取结果保存到 `.skill_meta.json` 的 `requires_env` 和 `requires_bins` 字段，前端用这些信息显示配置面板。
 
 **`/{skill_name}/study` 路径优先级**
 

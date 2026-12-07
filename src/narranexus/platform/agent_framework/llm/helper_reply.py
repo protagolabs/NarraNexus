@@ -1,0 +1,246 @@
+"""
+@file_name: helper_reply.py
+@author: NetMind.AI
+@date: 2026-12-07
+@description: The one lenient parsing policy for helper structured output
+whose JSON is not enforced by the provider: the OpenAI-compatible ladder,
+the Anthropic and CLI helpers, and the skills requirements extraction.
+
+Provider-neutral on purpose (binding rule #9): every helper backend imports
+it, so it does not live in any one vendor's adapter.
+
+The reply text is never edited -- a code fence or a "<think>" inside a JSON
+string value is content and survives byte for byte. In four sentences:
+
+1. The candidates are the complete top-level JSON values in the reply.
+2. A value still open at the end of the reply, or a value broken off
+   mid-document (a ")" or a wrong closer after a nested container), means
+   the reply holds a damaged answer, so there are no candidates at all.
+3. Going from the last candidate back, the first one that names a field of
+   the output model is the answer: it is returned if valid and its
+   validation error is raised if not.
+4. No field-naming candidate: only an empty object "{}" that is the reply's
+   only bracketed text is accepted (an empty answer); anything else is
+   refused, because something the scan could not read may have been the
+   answer, or the object answers a different schema.
+
+Scanning. One linear pass. Outside a value, "<think>...</think>" blocks are
+skipped whole and an unclosed "<think>" hides the rest of the text (the
+reply ended while reasoning). An opener starts a top-level value only where
+JSON can start: "{" followed (after whitespace) by '"' or "}", "[" followed
+by a JSON value or "]"; any other "{" / "[" -- ":{ ok", "{ as required",
+"{1}" in LaTeX, "{'a': 1}", "[the docs" -- is prose. An opener with nothing
+but whitespace after it is an OPEN value (a token cap landing right after
+the answer's opener is far likelier than prose ending in a bare bracket).
+Inside a value, strings and escapes are tracked so brackets in strings do
+not count. A ")" (never part of JSON outside a string) or a closer of the
+wrong type ends the value: if no container had opened inside it, it was
+prose like "the range [0, 1)" and scanning resumes after that character;
+if one had, it was a document broken mid-way and the whole reply has no
+candidates (resuming would let a value from inside or after the damage,
+e.g. '{"entities": [...], "x": f(1), "y": {"entities": []}}', stand in for
+the answer). Quotes are not tracked outside a value. The last
+MAX_CANDIDATES values that parse are kept.
+
+Why last first: models put prose, examples and draft copies BEFORE the
+answer ("Example: {...} Answer: {...}", codex's streamed copy followed by
+its completed copy), and the repair note asks for a reply that ends with
+the object. Why skip field-less candidates: most helper models accept
+"{}", '{"note": "done"}' or any object through defaults, so a trailing one
+would replace the answer with an all-default result. Why the first
+field-naming candidate decides even when invalid: falling back past it
+would let an earlier example or a trailing default-valid object stand in
+for a broken answer, and its validation error is exactly what the repair
+round should show the model. Why rule 4: every way a real answer can be
+invisible to the scan (an unparseable or skipped object such as
+"{'persona': 'P'}", a draft inside a think block, more than MAX_CANDIDATES
+values, a value swallowed by a damaged span) leaves brackets outside the
+field-less candidate, and an object with only foreign keys
+('{"people": [...]}', '[{"name": "A"}]' for an entity list) is a wrong-schema
+answer; either would otherwise validate as an all-default result.
+
+Known trade-offs (tested): a schema-keyed object after the answer, empty or
+filled ('An example would be {"persona": "x"}'), wins; prose that looks
+like the start of JSON and is never closed ('"{" as asked', '[1] and [2',
+'["a", "b"...', 'Is {"a" your key?', a bare "{" ending the reply) fails
+the reply, as does an unclosed "<think>" followed by the answer (it reads
+the same as an unfinished draft) and an answer inside or after a value
+broken by ")" or a wrong closer; an empty "{}" answer next to any other
+bracketed text, and an answer using none of the schema's keys, are refused.
+Rule 4 counts brackets on the raw text, including think blocks, markdown
+links and bracketed prose ('{} [no entities found]' is refused): that is
+deliberate, since any bracket might be where an unreadable answer was.
+Non-model output types treat every candidate as field-naming, so the last
+candidate decides.
+
+Linear time: one character pass (each whitespace run after an opener is
+looked at once more), json.loads over disjoint spans, at most
+MAX_CANDIDATES validations; no recursion (deep nesting is a plain stack,
+and json.loads' RecursionError counts as "does not parse").
+"""
+from __future__ import annotations
+
+import json
+from typing import Any, Optional
+
+from pydantic import AliasChoices, BaseModel, TypeAdapter
+
+__all__ = [
+    "MAX_CANDIDATES",
+    "NO_FIELDS_REASON",
+    "NO_JSON_REASON",
+    "extract_json_candidates",
+    "parse_helper_reply",
+]
+
+MAX_CANDIDATES = 32
+NO_JSON_REASON = "no JSON object found in the response"
+NO_FIELDS_REASON = "no JSON object with the expected fields found in the response"
+
+_CLOSER_FOR = {"{": "}", "[": "]"}
+_JSON_VALUE_START = frozenset('"{[-0123456789')
+_JSON_LITERALS = ("true", "false", "null")
+_THINK_OPEN, _THINK_CLOSE = "<think>", "</think>"
+
+
+def _opens_json(text: str, i: int) -> bool:
+    """Whether the opener at ``text[i]`` starts a JSON value: what follows it
+    (after whitespace) is '"' or "}" for "{", a JSON value or "]" for "[".
+    True when nothing but whitespace follows -- a reply cut right after the
+    opener is an open value, not prose."""
+    j = i + 1
+    n = len(text)
+    while j < n and text[j] in " \t\r\n":
+        j += 1
+    if j == n:
+        return True
+    c = text[j]
+    if text[i] == "{":
+        return c in '"}'
+    if c in _JSON_VALUE_START or c == "]":
+        return True
+    rest = text[j:j + 5]
+    return any(lit.startswith(rest) or rest.startswith(lit) for lit in _JSON_LITERALS)
+
+
+def _top_level_json_spans(text: str) -> Optional[list[tuple[int, int]]]:
+    """Inclusive ``(start, end)`` of every balanced top-level JSON-looking
+    span, in order; None when the reply holds a damaged value: one still open
+    at the end of the text, or one broken by ")" or a wrong closer after a
+    nested container opened inside it. See the module docstring."""
+    spans: list[tuple[int, int]] = []
+    stack: list[str] = []
+    start = 0
+    in_str = esc = nested = False
+    i, n = 0, len(text)
+    while i < n:
+        c = text[i]
+        if not stack:
+            if c == "<" and text.startswith(_THINK_OPEN, i):
+                close = text.find(_THINK_CLOSE, i + len(_THINK_OPEN))
+                if close == -1:
+                    break  # unfinished reasoning: nothing after it is an answer
+                i = close + len(_THINK_CLOSE)
+                continue
+            if c in _CLOSER_FOR and _opens_json(text, i):
+                stack.append(_CLOSER_FOR[c])
+                start = i
+                nested = False
+        elif in_str:
+            if esc:
+                esc = False
+            elif c == "\\":
+                esc = True
+            elif c == '"':
+                in_str = False
+        elif c == '"':
+            in_str = True
+        elif c in _CLOSER_FOR:
+            stack.append(_CLOSER_FOR[c])
+            nested = True
+        elif c == ")" or (c in "}]" and c != stack[-1]):
+            if nested:
+                return None  # a document broken mid-way: no candidate is safe
+            stack.clear()  # flat prose such as "[0, 1)"
+        elif c in "}]":
+            stack.pop()
+            if not stack:
+                spans.append((start, i))
+        i += 1
+    return None if stack else spans
+
+
+def extract_json_candidates(text: str) -> list[str]:
+    """The complete top-level JSON values in a helper reply, verbatim, in
+    order (the last ``MAX_CANDIDATES`` that parse); empty when there are none
+    or the reply holds a damaged value. See the module docstring."""
+    spans = _top_level_json_spans(text)
+    if not spans:
+        return []
+    candidates: list[str] = []
+    for start, end in reversed(spans):
+        candidate = text[start:end + 1]
+        try:
+            json.loads(candidate)
+        except (ValueError, RecursionError):
+            continue
+        candidates.append(candidate)
+        if len(candidates) == MAX_CANDIDATES:
+            break
+    return candidates[::-1]
+
+
+def _schema_keys(output_type: Any) -> Optional[frozenset[str]]:
+    """Field names and string aliases of a pydantic model; None otherwise."""
+    if not (isinstance(output_type, type) and issubclass(output_type, BaseModel)):
+        return None
+    keys: set[str] = set()
+    for name, field in output_type.model_fields.items():
+        keys.add(name)
+        for alias in (field.alias, field.validation_alias):
+            if isinstance(alias, str):
+                keys.add(alias)
+            elif isinstance(alias, AliasChoices):
+                keys.update(a for a in alias.choices if isinstance(a, str))
+    return frozenset(keys)
+
+
+def _as_model_object(candidate: str, keys: Optional[frozenset[str]]) -> tuple[str, Any]:
+    """``(json text, value)``; for a pydantic model a one-element
+    ``[{...}]`` counts as its object."""
+    value = json.loads(candidate)
+    if keys is not None and isinstance(value, list) and len(value) == 1 and isinstance(value[0], dict):
+        return candidate[1:-1].strip(), value[0]
+    return candidate, value
+
+
+def parse_helper_reply(text: str, output_type: Any) -> Any:
+    """Validate the answer in a helper reply against ``output_type``.
+
+    Going from the last candidate of :func:`extract_json_candidates` back,
+    the first one that names a field of the output model decides: it is
+    returned if it validates, and its pydantic ``ValidationError`` is raised
+    if not (that text is what the repair round shows the model). With no
+    field-naming candidate, only an empty ``{}`` that is the reply's only
+    bracketed text is accepted. Raises ``ValueError(NO_JSON_REASON)`` when
+    there is no candidate (none, or a damaged value) and
+    ``ValueError(NO_FIELDS_REASON)`` for any other field-less reply.
+
+    Non-model output types treat every candidate as field-naming, so the
+    last candidate decides (``dict[str, int]``: ``{"a": 1} {}`` gives
+    ``{}``). See the module docstring.
+    """
+    candidates = extract_json_candidates(text)
+    if not candidates:
+        raise ValueError(NO_JSON_REASON)
+    adapter = TypeAdapter(output_type)
+    keys = _schema_keys(output_type)
+    for candidate in reversed(candidates):
+        json_text, value = _as_model_object(candidate, keys)
+        if keys is None or (isinstance(value, dict) and keys.intersection(value)):
+            return adapter.validate_json(json_text)
+    only = candidates[-1]
+    rest = text.replace(only, "", 1)
+    if len(candidates) == 1 and json.loads(only) == {} and "{" not in rest and "[" not in rest:
+        return adapter.validate_json(only)
+    raise ValueError(NO_FIELDS_REASON)

@@ -1,8 +1,17 @@
 ---
 code_file: plugins/builtin.llm_clients/src/narranexus_plugins/llm_clients/anthropic_helper.py
-last_verified: 2026-10-29
+last_verified: 2026-12-07
 stub: false
 ---
+
+## 2026-12-06 — 结构化回复改用共享的 `parse_helper_reply`
+
+每次尝试不再自己"`_extract_json_from_llm_output` + `TypeAdapter.validate_json`"，改调 [[helper_reply]] 的
+`parse_helper_reply(raw, output_type)`（候选 = 回复里完整的顶层 JSON 值；从后往前第一个提到模型字段的候选决定
+结果；截断 / 中途坏掉的回复没有候选；不提字段的回复只接受唯一的 `{}`）。修复轮的原因文本：没有候选时是
+`NO_JSON_REASON`（"no JSON object found in the response"，与原来相同），只有不提字段的对象时是 `NO_FIELDS_REASON`（"no
+JSON object with the expected fields found in the response"），校验失败时是那个决定性候选（答案）的 pydantic 错误全文。效果：截断回复走修复轮而不是被校验成更小 /
+全默认的结果；答案后面的 `{}` / `{"note": ...}` 不再顶替答案；坏答案也不会被前面的示例或后面的默认值对象顶替。
 
 ## 2026-10-29 — 用户 base_url 云端钉死出网
 
@@ -119,9 +128,11 @@ the core of the 2026-06-10 one-key onboarding feature.
   base_url / model / auth_type).
 - **Reuses from adapters.openai_agents**: `_SimpleResult` / `_ParsedResult`
   (so downstream consumers see identical result shapes),
-  `_extract_json_from_llm_output`, and the `_last_llm_call_info`
+  and the `_last_llm_call_info`
   ContextVar — deliberate import of that module's internals to keep the
   two helpers' observable behavior in lock-step.
+- **Parses with** `llm.helper_reply.parse_helper_reply` (shared with the
+  OpenAI ladder and the CLI helper; see [[helper_reply]]).
 - **Cost**: same `record_cost` / `get_cost_context` hooks as the OpenAI
   helper (`call_type` llm_function / llm_stream).
 

@@ -39,7 +39,7 @@ from typing import AsyncGenerator, Optional, Type
 from loguru import logger
 
 from narranexus.contracts.llm_client import resolve_helper_model
-from pydantic import BaseModel, TypeAdapter
+from pydantic import BaseModel, ValidationError
 
 from narranexus.platform.agent_framework.api_config import (
     ClaudeConfig,
@@ -51,10 +51,10 @@ from narranexus.platform.agent_framework.anthropic_usage import (
 from narranexus.platform.agent_framework.adapters.openai_agents import (
     _ParsedResult,
     _SimpleResult,
-    _extract_json_from_llm_output,
     _last_llm_call_info,
     json_repair_note,
 )
+from narranexus.platform.agent_framework.llm.helper_reply import parse_helper_reply
 from narranexus.platform.settings import settings
 from narranexus.platform.utils.cost_tracker import (
     get_cost_context,
@@ -429,25 +429,23 @@ class CliHelperSDK:
         # one-shot path (esp. Haiku) sometimes return prose / schema-divergent
         # JSON on the first try; a single throw there silently dropped the
         # caller's intent (e.g. an Instance-Decision job never got created).
-        adapter = TypeAdapter(output_type)
         attempts = max(1, settings.helper_json_repair_attempts)
         prompt_text = user_input
         last_reason = ""
         raw_content = ""
         for attempt in range(1, attempts + 1):
             raw_content = await _call_and_record(prompt_text)
-            json_str = _extract_json_from_llm_output(raw_content)
-            if json_str is not None:
-                try:
-                    parsed = adapter.validate_json(json_str)
-                    _last_llm_call_info.set(
-                        {"model": model_name, "structured": "cli_prompt"}
-                    )
-                    return _ParsedResult(parsed, raw_content, None)
-                except Exception as e:
-                    last_reason = f"schema validation failed: {e}"
+            try:
+                parsed = parse_helper_reply(raw_content, output_type)
+            except ValidationError as e:
+                last_reason = f"schema validation failed: {e}"
+            except ValueError as e:
+                last_reason = str(e)
             else:
-                last_reason = "no JSON object found in the response"
+                _last_llm_call_info.set(
+                    {"model": model_name, "structured": "cli_prompt"}
+                )
+                return _ParsedResult(parsed, raw_content, None)
             logger.warning(
                 f"[CliHelper] {framework}/{model_name} attempt {attempt}/{attempts}: "
                 f"{last_reason}; head={raw_content[:200]!r}"
