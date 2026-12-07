@@ -1,8 +1,19 @@
 ---
 code_file: plugins/builtin.frameworks.nexus_power/src/narranexus_plugins/frameworks_nexus_power/core/_nexus_power_impl/modeling/model_client.py
-last_verified: 2026-12-03
+last_verified: 2026-12-06
 stub: false
 ---
+
+## 2026-12-06 — 一个调用的 call_id 在它打开时就定死
+
+流式回复（`arg_delta` → 前端 `agent_reply_delta`）与完成的调用（`tool_use` → `tool_call` 进度帧）在下游靠 call_id
+接上：前端 chatStore 把完成的调用折进同 id 的那个流式气泡，id 对不上就再推一个气泡——同一条回复显示两遍（重载后只剩一条，
+因为持久化只读完成的调用）。旧代码在 `tool_use_start` 时用当时的 `call["id"]`，provider 没发 id 时是空串，结束时才补
+`call_{index}_{hex}`；provider 晚发 id 或中途换 id 时也是前后两个值。现在调用第一次出现时就定 id（provider 当时给的，否则现铸一个），
+之后的 id 一律忽略：这个 id 只需在我们自己发回去的 call / result 消息之间一致，provider 不校验它是不是自己签发的
+（原先的兜底 id 早就依赖这一点）。`tool_use_start`、全部 `arg_delta`、`tool_use` 因此同 id。loop 里「call_id 此时才知道」的补丁
+对本客户端已走不到，留给其他 ModelClient 实现。测试 `test_a_streamed_reply_and_its_completed_call_share_one_call_id`
+（never / late / changing 三种形状，真客户端 → 真 loop → LegacyEventAdapter，断言回复增量与完成调用同一个非空 id）。
 
 ## 2026-12-02 — `price_usage` / `estimate_cost_usd` 删除
 

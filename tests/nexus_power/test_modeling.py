@@ -1513,3 +1513,58 @@ def test_continued_must_name_an_assistant_message():
     messages = [{"role": "user", "content": "task <"}, {"role": "user", "content": "go on"}]
     with pytest.raises(ValueError, match="assistant"):
         _anthropic_messages(messages, continued=0)
+
+
+@pytest.mark.parametrize("fragments", [
+    # No id on any fragment: the client mints one.
+    [{"function": {"name": "mcp__chat__reply"}},
+     {"function": {"arguments": '{"content": "Hel'}},
+     {"function": {"arguments": 'lo!"}'}}],
+    # The id arrives only after the name (and the first argument bytes).
+    [{"function": {"name": "mcp__chat__reply", "arguments": '{"content": "Hel'}},
+     {"id": "late", "function": {"arguments": 'lo!"}'}}],
+    # A gateway that sends a different id on a later fragment.
+    [{"id": "first", "function": {"name": "mcp__chat__reply"}},
+     {"id": "second", "function": {"arguments": '{"content": "Hello!"}'}}],
+], ids=["never", "late", "changing"])
+@pytest.mark.asyncio
+async def test_a_streamed_reply_and_its_completed_call_share_one_call_id(fragments):
+    """The live reply bubble and the completed call are joined by call_id
+    (frontend chatStore folds the completed ``tool_call`` into the open
+    bubble with the same id, otherwise it pushes a second bubble). A call
+    id the provider sends late, never, or changes mid-call must not split
+    one reply into two identical messages: every event of one call carries
+    the id it was first announced with."""
+    from narranexus.contracts.agent_events import DATA_TYPE_REPLY_DELTA, ITEM_TYPE_TOOL_CALL
+    from narranexus_plugins.frameworks_nexus_power.core.contracts.tooling import (
+        ToolAnnotations,
+        ToolSpec,
+    )
+    from narranexus_plugins.frameworks_nexus_power.core._nexus_power_impl.event_adapter import (
+        LegacyEventAdapter,
+    )
+    from tests.nexus_power.test_loop_e2e import FakeModel, FakeTools, _assembly, _run
+
+    chunks = [_chunk({"tool_calls": [{"index": 0, **fragment}]}) for fragment in fragments]
+    client = LiteLLMModelClient(
+        resolve_profile("claude", "anthropic"),
+        _FakeLitellm([*chunks, _chunk(finish="tool_calls")]),
+    )
+    request = ModelRequest(
+        messages=[{"role": "user", "content": "hi"}], tools=[],
+        params=ModelParams(model="claude-x", base_url="https://api.x.com"),
+    )
+    step = [e async for e in client.stream_step(request)]
+    end_turn = ModelEvent(kind="done", payload={"stop_reason": "end_turn", "usage": Usage()})
+    reply = ToolSpec(name="mcp__chat__reply", description="", input_schema={},
+                     annotations=ToolAnnotations(expressive=True))
+    events, _ = await _run(_assembly(FakeModel([step, [end_turn]]), FakeTools([reply])))
+
+    legacy = [d for e in events for d in LegacyEventAdapter().translate(e)]
+    delta_ids = {d["data"]["call_id"] for d in legacy
+                 if d.get("data", {}).get("type") == DATA_TYPE_REPLY_DELTA}
+    call_ids = [d["item"]["tool_call_id"] for d in legacy
+                if d.get("item", {}).get("type") == ITEM_TYPE_TOOL_CALL]
+    assert len(call_ids) == 2  # the pending (name-first) item, then the completed one
+    assert len(delta_ids) == 1 and delta_ids == set(call_ids)
+    assert "" not in delta_ids

@@ -1,8 +1,15 @@
 ---
 code_file: tests/nexus_power/test_modeling.py
-last_verified: 2026-12-02
+last_verified: 2026-12-06
 stub: false
 ---
+
+## 2026-12-06 — 流式回复与完成调用同一个 call_id
+
+`test_a_streamed_reply_and_its_completed_call_share_one_call_id`：provider 从不发 id / 晚发 id / 中途换 id 三种分片，经真
+`LiteLLMModelClient` 产出一步事件，再喂真 loop + `LegacyEventAdapter`，断言 `response.reply.delta` 的 call_id 与 pending、完成两个
+`tool_call` 项的 tool_call_id 是同一个非空值。回退修复（打开调用时不定 id）三组全红：增量是 `''`，完成调用是铸出的或后来的 id，
+前端据此会推第二个同内容气泡。
 
 ## 2026-12-02 — 命中率分母与负数告警
 
