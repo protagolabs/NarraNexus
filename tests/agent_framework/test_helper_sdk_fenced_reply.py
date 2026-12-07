@@ -82,8 +82,10 @@ def _completion(content: str):
 
 @pytest.fixture(autouse=True)
 def _isolated(monkeypatch):
-    """Fresh capability caches. Trace export is off for the whole suite
-    (OPENAI_AGENTS_DISABLE_TRACING in tests/conftest.py)."""
+    """Fresh capability caches. Trace export is off in the adapter itself
+    (test_helper_sdk_tracing_disabled.py) and suite-wide through
+    OPENAI_AGENTS_DISABLE_TRACING in tests/conftest.py; nothing is switched
+    here."""
     monkeypatch.setattr(mod, "_response_format_capability", {})
     monkeypatch.setattr(mod, "_structured_output_blocklist", set())
 

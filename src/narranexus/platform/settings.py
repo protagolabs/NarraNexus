@@ -519,8 +519,13 @@ def netmind_inference_url(protocol: str, inference_base: Optional[str] = None) -
     )
     return base.rstrip("/") + _NETMIND_INFERENCE_SUBPATHS[protocol]
 
-# Sync key variables to os.environ for direct use by third-party SDKs (e.g., OpenAI Agents SDK).
-# pydantic-settings only loads values into the Settings object and does not automatically write to os.environ.
+# Sync key variables to os.environ for code that reads them from the environment instead of
+# from `settings`: client libraries constructed without an explicit key (the openai SDK,
+# litellm) and child processes that inherit os.environ. pydantic-settings only loads values
+# into the Settings object and does not automatically write to os.environ.
+# The OpenAI Agents SDK is NOT a reason for OPENAI_API_KEY here: helper calls hand it their
+# own client, and the only thing the SDK would use this variable for is uploading traces to
+# OpenAI, which adapters/openai_agents.py switches off before every run.
 _ENV_SYNC = {
     "OPENAI_API_KEY": settings.openai_api_key,
     "GOOGLE_API_KEY": settings.google_api_key,

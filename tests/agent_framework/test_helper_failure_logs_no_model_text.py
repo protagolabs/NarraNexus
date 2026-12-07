@@ -691,7 +691,7 @@ async def test_sdk_error_equal_to_our_rendering_is_not_reraised_with_its_chain(m
     rendering = validation_detail(ve.value)
     assert rendering is not None and SECRET in str(ve.value)
 
-    async def fake_run(agent, user_input):
+    async def fake_run(agent, user_input, **kwargs):  # run_config: the tracing-off config
         cause: BaseException = ve.value
         if depth == 2:
             try:
