@@ -740,6 +740,12 @@ def main() -> None:
 
     import uvicorn
 
+    from narranexus.platform.utils.logging import setup_stderr_logging
+
+    # This process never calls setup_logging(): keep loguru's stderr sink,
+    # but without frame locals in tracebacks (a frame can hold a helper
+    # reply or user input).
+    setup_stderr_logging()
     base = os.environ.get("BASE_WORKING_PATH", "/opt/narranexus/workspaces")
     log_dir = _resolve_executor_log_dir(base)
     if log_dir is None:
@@ -752,6 +758,8 @@ def main() -> None:
                 rotation="50 MB",
                 retention="14 days",
                 enqueue=True,
+                # No frame locals here either (same reason as above).
+                diagnose=False,
             )
             logger.info(f"[Executor] file logging at {log_dir}")
         except OSError as e:  # noqa: BLE001 — file logging is best-effort

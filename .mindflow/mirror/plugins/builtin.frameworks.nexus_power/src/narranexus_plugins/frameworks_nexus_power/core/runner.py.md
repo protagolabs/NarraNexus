@@ -1,8 +1,15 @@
 ---
 code_file: plugins/builtin.frameworks.nexus_power/src/narranexus_plugins/frameworks_nexus_power/core/runner.py
-last_verified: 2026-12-02
+last_verified: 2026-12-07
 stub: false
 ---
+
+## 2026-12-07 — `main()` 起手 `setup_stderr_logging()`
+
+本进程跑完整一个回合（helper 调用的模型回复、用户输入都在栈帧里），从不调 `setup_logging`，原来一直用 loguru 的默认
+handler（`diagnose=True`），任何 `logger.exception`（如 `[TIMED]` 包装的 helper 失败）都会把局部变量打到 stderr，而 driver
+可能把非零回合的 stderr 尾巴带出去。现在换成同样的 stderr 输出、只关 diagnose（见平台 `utils/logging/_setup.py.md` 同日条目）；
+stdout 的 NDJSON 协议不受影响。`_reader_body` 里"runner 用默认 stderr sink"的注释随之改写。
 
 ## 2026-12-02 — `LITELLM_LOCAL_MODEL_COST_MAP` 照旧钉住，但 runner 不再用它定价
 

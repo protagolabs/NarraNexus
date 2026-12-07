@@ -54,7 +54,11 @@ from narranexus.platform.agent_framework.adapters.openai_agents import (
     _last_llm_call_info,
     json_repair_note,
 )
-from narranexus.platform.agent_framework.llm.helper_reply import parse_helper_reply
+from narranexus.platform.agent_framework.llm.helper_reply import (
+    log_safe_error,
+    parse_helper_reply,
+    reply_len,
+)
 from narranexus.platform.settings import settings
 from narranexus.platform.utils.cost_tracker import (
     get_cost_context,
@@ -431,7 +435,11 @@ class CliHelperSDK:
         # caller's intent (e.g. an Instance-Decision job never got created).
         attempts = max(1, settings.helper_json_repair_attempts)
         prompt_text = user_input
+        # last_reason goes back to the MODEL in the repair round (full
+        # validation text); log_reason is what we write to logs and raise
+        # with, and carries no reply text.
         last_reason = ""
+        log_reason = ""
         raw_content = ""
         for attempt in range(1, attempts + 1):
             raw_content = await _call_and_record(prompt_text)
@@ -439,8 +447,9 @@ class CliHelperSDK:
                 parsed = parse_helper_reply(raw_content, output_type)
             except ValidationError as e:
                 last_reason = f"schema validation failed: {e}"
+                log_reason = f"schema validation failed: {log_safe_error(e)}"
             except ValueError as e:
-                last_reason = str(e)
+                last_reason = log_reason = str(e)
             else:
                 _last_llm_call_info.set(
                     {"model": model_name, "structured": "cli_prompt"}
@@ -448,7 +457,7 @@ class CliHelperSDK:
                 return _ParsedResult(parsed, raw_content, None)
             logger.warning(
                 f"[CliHelper] {framework}/{model_name} attempt {attempt}/{attempts}: "
-                f"{last_reason}; head={raw_content[:200]!r}"
+                f"{log_reason}; {reply_len(raw_content)}"
             )
             if attempt < attempts:
                 # Each CLI one-shot is a fresh, stateless subprocess (max_turns=1,
@@ -463,9 +472,9 @@ class CliHelperSDK:
                 )
 
         raise ValueError(
-            f"CLI helper did not return schema-valid JSON after {attempts} "
-            f"attempts (framework={framework}, model={model_name}): "
-            f"{last_reason}; last head={raw_content[:200]}"
+            f"CLI helper did not return schema-valid JSON after {attempts}x tries "
+            f"(framework={framework}, model={model_name}): "
+            f"{log_reason}"
         )
 
     @timed("llm.cli_helper.llm_stream", slow_threshold_ms=15000)

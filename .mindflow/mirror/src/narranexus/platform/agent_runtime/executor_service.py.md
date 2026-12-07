@@ -1,8 +1,19 @@
 ---
 code_file: src/narranexus/platform/agent_runtime/executor_service.py
 stub: false
-last_verified: 2026-10-30
+last_verified: 2026-12-07
 ---
+
+## 2026-12-07 — 日志不打栈帧局部变量（`diagnose=False`）
+
+loguru 默认 `diagnose=True` 时，`logger.exception` 会把 traceback 每一帧的局部变量值打出来；helper 的栈帧里有模型回复
+和用户输入，这会绕过 helper 失败日志的脱敏。本进程从不调 `setup_logging()`，原来有两处 sink 开着 diagnose：loguru 在
+import 时自己装的 stderr handler，和 `main()` 加的文件 sink。现在 `main()` 起手调 `setup_stderr_logging()`（[[_setup]]）
+把默认 handler 换成同样的 stderr / 级别 / 格式、只关掉 diagnose；文件 sink 显式写 `diagnose=False`。本文件在模块导入期
+打的那一行 token 状态日志仍走 loguru 的默认 handler（不带异常，diagnose 不起作用）。`tests/utils/test_log_sinks_never_diagnose.py` 真起一个子进程跑
+`main()`（uvicorn 打桩），之后记一个带局部变量的异常，断言 stderr 和文件日志里都没有那个局部变量的值；同文件还静态检查
+每个 `logger.add(...)` 都写了 `diagnose=False`，以及每个带 `__main__` 且用 loguru 的模块都调了 `setup_logging` 或
+`setup_stderr_logging`。
 
 ## 2026-10-30 — import 路径跟随 `utils/fs/` 分组
 
