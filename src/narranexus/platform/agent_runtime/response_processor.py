@@ -126,8 +126,10 @@ _AUTH_FAILURE_PHRASES: tuple[str, ...] = (
 # as ``llm/failure.py``'s 403 markers: every part of a group must co-occur,
 # and the 401 must be a whole status code (``HttpStatus``) — a port such as
 # 50401 next to an "invalid parameter" 400 is not a dead login.
+# The 401 only matters for the wide words below, which are not auth failures
+# on their own; "unauthorized" is a phrase above and decides without a status,
+# so a group pairing it with the 401 could never be reached.
 _AUTH_FAILURE_AND_GROUPS: tuple[Marker, ...] = (
-    (HttpStatus(401), "unauthorized"),
     (HttpStatus(401), "authentication"),
     (HttpStatus(401), "invalid"),
 )

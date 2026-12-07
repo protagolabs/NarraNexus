@@ -1,8 +1,16 @@
 ---
 code_file: src/narranexus/platform/agent_runtime/response_processor.py
-last_verified: 2026-12-03
+last_verified: 2026-12-06
 stub: false
 ---
+
+## 2026-12-06 — 删掉永远走不到的 `(HttpStatus(401), "unauthorized")` 组
+
+`"unauthorized"` 本身就在 `_AUTH_FAILURE_PHRASES` 里，短语先返回 True，与它配对 401 的组不可能决定任何结果，删除。剩下两组
+`(HttpStatus(401), "authentication")` / `(HttpStatus(401), "invalid")` 的词单独不是认证失败，401 才有意义。401 走
+[[failure.py]] 的 `mentions_http_status`，连字符 id（`req-401-9f ... invalid schema`）不再被判登录失效。锁：
+`test_response_processor_auth_failure.py` 的 `test_no_401_group_is_shadowed_by_a_bare_phrase`、
+`test_a_hyphen_joined_401_id_is_not_an_auth_failure`。
 
 ## 2026-12-03 — `_AUTH_FAILURE_AND_GROUPS` 的 401 必须是独立状态码
 

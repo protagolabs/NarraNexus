@@ -1441,3 +1441,53 @@ _REAL_AUTH_SHAPES = [
 @pytest.mark.parametrize("message", _REAL_AUTH_SHAPES)
 def test_real_401_and_403_shapes_stay_auth(message):
     assert classify_agent_error("HTTPStatusError", message) == ErrorCategory.AUTH
+
+
+# ── 2026-12-03 follow-up: comma-grouped numbers and hyphen-joined ids ───────
+#
+# The AUTH step reads ``is_auth_like_error``, whose 401/403 pattern took the
+# tail of a comma-grouped number or a hyphen-joined id fragment for a status:
+# three "prompt is 12,401 characters long" failures paused the agent and told
+# the owner to rotate a key that works. The TRANSIENT step reads
+# ``mentions_http_status``, which took a hyphen-joined id ("trace-503-7") for
+# a 503.
+
+_COMMA_AND_HYPHEN_CASES = [
+    ("BadRequestError", "prompt is 12,401 characters long", ErrorCategory.BUSINESS),
+    ("ValueError", "12,403 rows scanned before the query stopped", ErrorCategory.BUSINESS),
+    ("BadRequestError", "request req-401-9f failed validation", ErrorCategory.BUSINESS),
+    ("BadRequestError", "request trace-503-7 failed validation", ErrorCategory.BUSINESS),
+    ("ValueError", "order-429-refund not found", ErrorCategory.BUSINESS),
+    # A CJK word across the hyphen is not an ASCII id: still a 401 / 403, as
+    # in the job module (same texts in test_job_auth_recovery.py).
+    ("RuntimeError", "\u8bf7\u6c42\u5931\u8d25-401", ErrorCategory.AUTH),
+    ("RuntimeError", "401-\u672a\u6388\u6743", ErrorCategory.AUTH),
+    ("RuntimeError", "\u9519\u8bef\u7801-403", ErrorCategory.AUTH),
+    # A dead key whose message also carries a hyphen-joined 503 id must reach
+    # AUTH (pauses), not TRANSIENT (only ever cools).
+    ("HTTPStatusError",
+     "Client error '401 Unauthorized' for url 'https://api.example.com/v1/chat' (trace-503-7)",
+     ErrorCategory.AUTH),
+]
+
+
+@pytest.mark.parametrize("error_type, message, expected", _COMMA_AND_HYPHEN_CASES)
+def test_comma_groups_and_hyphen_ids_are_not_statuses_for_the_breaker(
+    error_type, message, expected
+):
+    assert classify_agent_error(error_type, message) == expected
+
+
+@pytest.mark.asyncio
+async def test_a_comma_grouped_401_never_pauses_the_agent(db_client):
+    """End to end through ``record_failure``: the failures streak as BUSINESS
+    and cool; before the fix the third one PAUSED with an AUTH reason."""
+    aid = "ag_comma_401"
+    for _ in range(AUTH_QUOTA_PAUSE_THRESHOLD):
+        await record_failure(
+            aid, "BadRequestError", "prompt is 12,401 characters long", db=db_client
+        )
+    row = await AgentCircuitBreakerRepository(db_client).get(aid)
+    assert row.failure_category == ErrorCategory.BUSINESS.value
+    assert row.cb_status == CbStatus.COOLING.value
+    assert row.paused_reason is None

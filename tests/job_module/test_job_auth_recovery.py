@@ -175,3 +175,22 @@ async def test_self_heal_ignores_active_jobs_that_already_have_next_run(db_clien
     # job_h2 is already scheduled → must not be counted/changed.
     row = await db_client.get_one("instance_jobs", {"job_id": "job_h2"})
     assert row["next_run_time"] is not None
+
+
+@pytest.mark.parametrize("error", [
+    "request req-401-9f failed validation",
+    "callback +1-401-555-0100 is not reachable",
+])
+def test_is_auth_failure_ignores_401_in_hyphen_joined_ids(error):
+    """A hyphen-joined id fragment or phone number is not a 401."""
+    assert not _is_auth_failure({"success": False, "error_type": "RuntimeError", "error": error})
+
+
+# A CJK word across the hyphen is not an ASCII id: still a 401, as in the
+# circuit breaker (same texts in test_agent_circuit_breaker.py).
+@pytest.mark.parametrize("error", [
+    "\u8bf7\u6c42\u5931\u8d25-401",
+    "401-\u672a\u6388\u6743",
+])
+def test_is_auth_failure_keeps_a_401_across_a_cjk_hyphen(error):
+    assert _is_auth_failure({"success": False, "error_type": "RuntimeError", "error": error})

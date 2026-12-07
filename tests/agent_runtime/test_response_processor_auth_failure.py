@@ -21,6 +21,8 @@ from narranexus.platform.agent_runtime.execution_state import ExecutionState
 from narranexus.platform.agent_runtime.response_processor import (
     AUTH_EXPIRED_ERROR_TYPE,
     ResponseProcessor,
+    _AUTH_FAILURE_AND_GROUPS,
+    _AUTH_FAILURE_PHRASES,
     _is_auth_failure,
 )
 from narranexus.platform.schema import ErrorMessage
@@ -158,3 +160,16 @@ def test_401_digits_inside_a_port_or_id_are_not_an_auth_failure(message):
     "invalid" / "authentication" made a 400 a dead login (fatal turn, helper
     fallback skipped, re-login prompt)."""
     assert _is_auth_failure("api_error", message) is False
+
+
+def test_no_401_group_is_shadowed_by_a_bare_phrase():
+    """A group whose word is already a bare phrase can never decide anything:
+    the phrase returns first. ``(401, "unauthorized")`` was such a group."""
+    for group in _AUTH_FAILURE_AND_GROUPS:
+        for part in group:
+            if isinstance(part, str):
+                assert not any(phrase in part for phrase in _AUTH_FAILURE_PHRASES), group
+
+
+def test_a_hyphen_joined_401_id_is_not_an_auth_failure():
+    assert _is_auth_failure("api_error", "request req-401-9f rejected: invalid schema") is False

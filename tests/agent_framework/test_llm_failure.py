@@ -8,6 +8,7 @@ secret redaction used by every background LLM failure path.
 import pytest
 
 from narranexus.platform.agent_framework.llm.failure import (
+    _http_status_pattern,
     is_auth_like_error,
     HttpStatus,
     is_credential_error,
@@ -264,3 +265,126 @@ def test_status_groups_need_a_whole_status_code():
     assert marker_hit(group, "error code: 401 - unauthorized") is False
     assert marker_hit(("model", "does not exist"), "the model x does not exist") is True
     assert marker_hit("plain", "a plain marker") is True
+
+
+# ── 2026-12-03 follow-up: comma-grouped counts and hyphen-joined ids ──────
+#
+# Both status matchers (the strict 401/403 pattern behind
+# ``is_credential_error`` / ``is_auth_like_error`` and ``mentions_http_status``)
+# must still read every rendering a real producer emits. Sources: the openai /
+# anthropic SDK ``APIStatusError`` ("Error code: 401 - {...}"), litellm's
+# wrappers, httpx ``raise_for_status``, aiohttp ``ClientResponseError``, the
+# Claude CLI's inline "API Error:", google-genai ("401 UNAUTHENTICATED."),
+# JSON bodies, and the platform's own "HTTP {status} from the provider".
+_REAL_STATUS_RENDERINGS = [
+    "Error code: {c} - {{'error': {{'message': 'rejected', 'code': 'x'}}}}",
+    "Error code: {c}",
+    "litellm.APIError: APIError: OpenAIException - Error code: {c} - {{}}",
+    "litellm.APIError: status_code: {c}, message: rejected",
+    "status_code={c}",
+    "Client error '{c} Reason' for url 'https://api.example.com:8443/v1/chat'",
+    "{c}, message='Reason', url='https://api.example.com/v1/chat/completions'",
+    'API Error: {c} {{"type":"error","error":{{"type":"x"}}}}',
+    "{c} UNAUTHENTICATED. {{'error': {{'code': {c}, 'status': 'UNAUTHENTICATED'}}}}",
+    '{{"error": {{"code":{c},"message":"rejected"}}}}',
+    '{{"status": {c}, "error": "rejected"}}',
+    "HTTP {c} from the provider",
+    "HTTP {c}",
+    "(HTTP {c})",
+    "({c})",
+    "[{c}]",
+    "{c}: rejected",
+    "{c}/rejected",
+    "upstream answered {c} - retrying",
+    "statuses 429, {c}",
+]
+
+
+@pytest.mark.parametrize("template", _REAL_STATUS_RENDERINGS)
+@pytest.mark.parametrize("code", [401, 403])
+def test_real_auth_status_renderings_stay_credential_errors(template, code):
+    text = template.format(c=code)
+    assert is_credential_error(text) is True
+    assert is_auth_like_error(text) is True
+    assert mentions_http_status(text, code) is True
+
+
+@pytest.mark.parametrize("template", _REAL_STATUS_RENDERINGS)
+@pytest.mark.parametrize("code", [429, 502, 503, 504])
+def test_real_transient_status_renderings_stay_mentioned(template, code):
+    assert mentions_http_status(template.format(c=code), code) is True
+
+
+# Counts, ids, phone numbers and cache keys carry the same digits joined to a
+# neighbour by a comma or a hyphen. Neither matcher may read them as a status:
+# the strict one decides owner credential notices and the breaker's AUTH step
+# (three in a row pause the agent), the shared one decides TRANSIENT.
+_NOT_A_STATUS = [
+    "prompt is 12,{c} characters long",
+    "1,{c}",
+    "wrote 2,{c},000 bytes",
+    "request req-{c}-9f failed validation",
+    "trace-{c}",
+    "order-{c}-refund not found",
+    "callback +1-{c}-555-0100 is not reachable",
+    "cache key agent-{c}",
+    "HTTP-{c}",
+    "status-{c}",
+    "{c}-x",
+]
+
+
+@pytest.mark.parametrize("template", _NOT_A_STATUS)
+@pytest.mark.parametrize("code", [401, 403])
+def test_a_comma_grouped_count_or_hyphenated_id_is_not_an_auth_status(template, code):
+    text = template.format(c=code)
+    assert is_credential_error(text) is False
+    assert is_auth_like_error(text) is False
+    assert mentions_http_status(text, code) is False
+
+
+@pytest.mark.parametrize("template", _NOT_A_STATUS)
+@pytest.mark.parametrize("code", [429, 502, 503, 504])
+def test_a_comma_grouped_count_or_hyphenated_id_is_not_a_transient_status(template, code):
+    assert mentions_http_status(template.format(c=code), code) is False
+
+
+@pytest.mark.parametrize("text, code", [
+    # A spaced or dangling hyphen is punctuation, not a join.
+    ("429 - Too Many Requests", 429),
+    ("upstream answered 503-", 503),
+    ("-- 502 --", 502),
+    # The hyphen only joins ASCII words: a CJK word on its far side stays a
+    # boundary for the shared matcher ("error-429", "429-please retry").
+    ("\u9519\u8bef-429", 429),
+    ("429-\u8bf7\u7a0d\u540e", 429),
+])
+def test_a_status_next_to_a_spaced_or_dangling_hyphen_still_counts(text, code):
+    assert mentions_http_status(text, code) is True
+
+
+# Both matchers build their comma / hyphen boundaries from the same constants,
+# so they must agree on every input those boundaries decide. A CJK word across
+# the hyphen is not an ASCII id ("request failed-401", "401-unauthorized",
+# "error code-403"). U+017F and U+212A case-fold to "s" / "k": the strict
+# pattern is IGNORECASE without re.ASCII, so a bare ``[A-Za-z]`` class there
+# would take them for ASCII letters while the shared (re.ASCII) matcher does
+# not. The breaker and job sides of the CJK cases live in their own suites.
+@pytest.mark.parametrize("text", [
+    "\u8bf7\u6c42\u5931\u8d25-401",
+    "401-\u672a\u6388\u6743",
+    "\u9519\u8bef\u7801-403",
+    "\u017f-401",
+    "401-\u017f",
+    "\u212a-403",
+    "403-\u212a",
+])
+def test_both_matchers_agree_across_a_non_ascii_hyphen_neighbour(text):
+    code = 403 if "403" in text else 401
+    assert is_credential_error(text) is True
+    assert mentions_http_status(text, code) is True
+
+
+def test_the_pattern_cache_is_bounded():
+    maxsize = _http_status_pattern.cache_info().maxsize
+    assert maxsize is not None and maxsize <= 16

@@ -1,8 +1,26 @@
 ---
 code_file: src/narranexus/platform/agent_framework/loop/circuit_breaker.py
-last_verified: 2026-12-03
+last_verified: 2026-12-06
 stub: false
 ---
+
+## 2026-12-06 — 逗号计数与连字符 id 不再触发 AUTH / TRANSIENT；与 Job 层的分歧核实
+
+AUTH 一步读 `is_auth_like_error`，其 401/403 模式原先把逗号分组数字的尾巴（`prompt is 12,401 characters long`）和连字符 id
+（`req-401-9f`）当成状态码：连续 3 次就 PAUSE 并让 owner 换一把好 key；而 Job 层 `_is_auth_failure`（共享谓词）对
+`12,401` 早就不中——这是一处生产文本能触发的真实分歧，现在由 [[failure.py]] 两套匹配器共用逗号 / 连字符边界消除（连字符只认 ASCII 单词：`请求失败-401` 这类中文词隔着连字符的报文两边仍都判 AUTH）。TRANSIENT
+一步的 `mentions_http_status` 不再把 `trace-503-7` 当 503。`_looks_transient` 统一把小写后的文本交给两种检查（模式本身
+`IGNORECASE`，行为不变）。
+
+12-03 条目记的「已知不一致」（`http_401`、`status_401`、句末 `HTTP 401.`、复数、紧挨中文的 401：熔断器判 BUSINESS、
+Job 判 AUTH）核实后不改代码：两边的错误文本来自同一批 provider 报错，而 `http_{status}` / `status_{...}` 只由渠道客户端
+（Slack / Telegram / Narra 的发送结果，进的是工具输出）、decision model 的 `category`（只记日志、turn 照常）和 Job 的
+`run_once`（`status_` 后面是 Job 状态字符串，不是数字）拼出，不会成为一个 turn 的错误消息；litellm / openai / anthropic /
+httpx / aiohttp 客户端代码里也没有这种渲染。真实 401 文本总带 `Unauthorized` / `authentication` / `invalid api key` 等词，
+两边一致判 AUTH。
+
+锁：`test_agent_circuit_breaker.py` 的 `test_comma_groups_and_hyphen_ids_are_not_statuses_for_the_breaker`、
+`test_a_comma_grouped_401_never_pauses_the_agent`（经 `record_failure` 落库：BUSINESS + COOLING，无暂停原因）。
 
 ## 2026-12-03 — TRANSIENT 的状态码按整数匹配，不再按数字子串
 
