@@ -22,13 +22,15 @@ real helpers with fake transports and count model calls.
 """
 from __future__ import annotations
 
+import functools
 import json
+import re
 import time
 from typing import Any, Optional
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 
 from narranexus.platform.agent_framework.adapters import openai_agents as mod
 from narranexus.platform.agent_framework.llm import helper_reply
@@ -468,8 +470,8 @@ def _assert_linear(make, n: int) -> None:
 
 @pytest.mark.parametrize(("make", "n"), _ADVERSARIAL)
 def test_adversarial_input_is_linear_and_never_raises(make, n):
-    """The old per-opener rescan took ~1s for 5k and ~15s for 20k openers
-    (quadratic, synchronous on the event loop)."""
+    """The old per-opener rescan was quadratic and synchronous on the event
+    loop: about 15 s for 20k openers, measured once on a dev machine."""
     _assert_linear(make, n)
 
 
@@ -752,10 +754,12 @@ async def test_anthropic_invalid_answer_before_a_trailing_object_is_repaired(mon
 
 # ── a value at json's recursion limit is "cannot parse", never RecursionError ─
 
+@functools.cache
 def _depths_around_the_recursion_limit() -> range:
     """The nesting depths around the deepest one json.loads accepts here.
     Found by bisection: CPython's limit is a C-recursion budget that differs
-    between versions (and, before 3.12, with the current Python stack)."""
+    between versions (and, before 3.12, with the current Python stack). A
+    constant within one process, so it is computed once."""
 
     def parses(depth: int) -> bool:
         try:
@@ -799,26 +803,52 @@ async def test_a_caller_repairs_a_reply_nested_at_the_recursion_boundary(monkeyp
 # ── more than one field-naming candidate is observed, not changed ──────────
 
 @pytest.fixture
-def warnings_log():
+def helper_log():
+    """Every line at DEBUG and above, as (level name, text)."""
     from loguru import logger
 
-    lines: list[str] = []
-    sink = logger.add(lambda m: lines.append(str(m)), level="WARNING")
+    lines: list[tuple[str, str]] = []
+    sink = logger.add(lambda m: lines.append((m.record["level"].name, str(m))), level="DEBUG")
     yield lines
     logger.remove(sink)
 
 
-def _marker_lines(lines: list[str]) -> list[str]:
-    return [ln for ln in lines if "[HelperReply] multiple_field_candidates" in ln]
+def _marker_lines(lines: list[tuple[str, str]], level: str) -> list[str]:
+    return [text for lvl, text in lines if lvl == level and "[HelperReply] multiple_field_candidates" in text]
 
 
-def test_multiple_field_candidates_are_logged_and_the_last_still_wins(warnings_log):
+def test_different_field_candidates_warn_and_the_last_still_wins(helper_log):
     reply = 'Example: {"persona": "EXAMPLE_TEXT"}\nAnswer: ' + _PERSONA
     assert parse_helper_reply(reply, PersonaOutput) == PersonaOutput.model_validate_json(_PERSONA)
-    lines = _marker_lines(warnings_log)
-    assert len(lines) == 1
-    assert lines[0].rstrip().endswith("output_type=PersonaOutput count_2")
-    assert "EXAMPLE_TEXT" not in lines[0] and "Senior" not in lines[0]
+    (line,) = _marker_lines(helper_log, "WARNING")
+    assert line.rstrip().endswith("output_type=PersonaOutput count_2 distinct_2")
+    assert "EXAMPLE_TEXT" not in line and "Senior" not in line
+    assert _marker_lines(helper_log, "DEBUG") == []
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        # codex: the streamed copy and the completed copy of one answer.
+        pytest.param(_PERSONA + _PERSONA, id="identical-copies"),
+        pytest.param(_PERSONA + "\n" + json.dumps(json.loads(_PERSONA), indent=4), id="same-value-other-spacing"),
+        pytest.param('{"persona": "P", "extra": {"a": [1, {"b": 2}], "c": null}}'
+                     '{"extra": {"c": null, "a": [1, {"b": 2}]}, "persona": "P"}', id="same-nested-value-other-key-order"),
+    ],
+)
+def test_copies_of_one_value_are_debug_only(helper_log, reply):
+    parse_helper_reply(reply, PersonaOutput)
+    assert _marker_lines(helper_log, "WARNING") == []
+    (line,) = _marker_lines(helper_log, "DEBUG")
+    assert line.rstrip().endswith("count_2 distinct_1")
+
+
+def test_nested_values_that_differ_count_as_distinct(helper_log):
+    reply = ('{"persona": "P", "extra": {"a": [1, 2]}}'
+             '{"persona": "P", "extra": {"a": [2, 1]}}')
+    parse_helper_reply(reply, PersonaOutput)
+    (line,) = _marker_lines(helper_log, "WARNING")
+    assert line.rstrip().endswith("count_2 distinct_2")
 
 
 @pytest.mark.parametrize(
@@ -829,26 +859,31 @@ def test_multiple_field_candidates_are_logged_and_the_last_still_wins(warnings_l
         pytest.param("{}", id="lone-empty-object"),
     ],
 )
-def test_one_field_candidate_is_not_logged(warnings_log, reply):
+def test_one_field_candidate_is_not_logged(helper_log, reply):
     parse_helper_reply(reply, PersonaOutput)
-    assert _marker_lines(warnings_log) == []
+    assert _marker_lines(helper_log, "WARNING") == []
+    assert _marker_lines(helper_log, "DEBUG") == []
 
 
-@pytest.mark.parametrize("copies", [401, 429])
-def test_the_logged_count_is_never_read_as_an_http_status(warnings_log, copies):
+def test_the_window_caps_the_logged_count(helper_log):
+    parse_helper_reply("\n".join([_PERSONA] * 401), PersonaOutput)
+    (line,) = _marker_lines(helper_log, "DEBUG")
+    assert line.rstrip().endswith(f"count_{helper_reply.MAX_CANDIDATES} distinct_1")
+
+
+@pytest.mark.parametrize("n", [401, 403, 429, 502, 503, 504])
+def test_the_logged_counts_are_never_read_as_an_http_status(n):
+    """The window caps both counts at MAX_CANDIDATES, but the rendering is
+    safe even for a status-sized number."""
     from narranexus.platform.agent_framework.llm.failure import (
         is_credential_error,
         mentions_http_status,
     )
 
-    parse_helper_reply("\n".join([_PERSONA] * copies), PersonaOutput)
-    (line,) = _marker_lines(warnings_log)
-    # The window caps the count at MAX_CANDIDATES; the rendering is safe even
-    # for a status-sized number.
-    assert line.rstrip().endswith(f"count_{helper_reply.MAX_CANDIDATES}")
-    for text in (line, f"[HelperReply] multiple_field_candidates output_type=X count_{copies}"):
-        assert not is_credential_error(text)
-        assert not mentions_http_status(text, 401, 403, 429, 502, 503, 504)
+    line = helper_reply.multiple_field_candidates_line(PersonaOutput, n, n)
+    assert line.endswith(f"count_{n} distinct_{n}")
+    assert not is_credential_error(line)
+    assert not mentions_http_status(line, 401, 403, 429, 502, 503, 504)
 
 
 def test_one_element_array_is_sliced_not_re_dumped(monkeypatch):
@@ -867,3 +902,81 @@ def test_one_element_array_is_sliced_not_re_dumped(monkeypatch):
     inner = '{ "persona" :   "x",  "persona" : "y" }'
     assert parse_helper_reply("[ " + inner + " ]", PersonaOutput) == PersonaOutput(persona="y")
     assert seen == [inner]
+
+
+# ── every shape this parser handles worse than the dev extractor ───────────
+#
+# A one-off comparison of 194 shapes (these tables plus every pre-push review
+# probe) against the dev extractor + validate_json gave 50 better, 117
+# unchanged and these 27 worse. Each is a documented trade-off (see the module
+# docstring). The expected outcome here is this parser's: the value it returns,
+# or the exact reason of the ValueError it raises (never a ValidationError),
+# so a row that starts returning something else, or failing for another
+# reason, turns red.
+
+_DOCUMENTED_REGRESSIONS = [
+    pytest.param(PersonaOutput, '{"persona": "Senior backend engineer, prefers concise answers."}\n\nFor an unknown persona the schema allows {"persona": ""}.', {'persona': ''}, id='persona-empty-example-after'),
+    pytest.param(BatchExtractionOutput, '{"entities": [{"name": "Alice", "entity_type": "user", "description": "PM"}]}\n\n(Entities with no new info were omitted; an empty result would be {"entities": []}.)', {'entities': []}, id='batch-empty-example-after'),
+    pytest.param(_Pair, '{"entities": [{"name": "a"}], "summary": "x"}\nIf you need more, send {', NO_JSON_REASON, id='trail-send'),
+    pytest.param(_Pair, '{"entities": [{"name": "a"}], "summary": "x"}\nHope this helps :{', NO_JSON_REASON, id='trail-smiley'),
+    pytest.param(_Pair, '{"a": [1} oops\n{"entities": [{"name": "a"}], "summary": "x"}', NO_JSON_REASON, id='mismatched-then-answer'),
+    pytest.param(SummaryOutput, 'The reply starts with "{" as asked:\n{"summary": "ok"}', NO_JSON_REASON, id='lead-quoted-as-asked'),
+    pytest.param(_Pair, '<think>reason {"entities": [{"name": "a"}], "summary": "x"}', NO_JSON_REASON, id='think-unclosed-then-answer'),
+    pytest.param(PersonaOutput, '{"persona": "x"}\nUse {"key" in templates', NO_JSON_REASON, id='answer-unclosed-prose'),
+    pytest.param(PersonaOutput, '{"persona": "x"}\nsee ["the docs', NO_JSON_REASON, id='answer-prose'),
+    pytest.param(PersonaOutput, '{"persona": "x"}\nsee [1] and [2', NO_JSON_REASON, id='answer-1-and-2'),
+    pytest.param(PersonaOutput, '{"persona": "x"}\nIs {"a" your key?', NO_JSON_REASON, id='answer-is-a-your-key'),
+    pytest.param(dict[str, int], '{"a": 1}\n{}', {}, id='dict-output'),
+    pytest.param(PersonaOutput, '{"persona": "x"}\nAlso possible: ["a", "b"...', NO_JSON_REASON, id='trailing-a-b-unclosed'),
+    pytest.param(SummaryOutput, 'See [1, then:\n{\n  "summary": "the answer"\n}\n(done)', NO_JSON_REASON, id='open-before-answer-then'),
+    pytest.param(PersonaOutput, 'See [1, then: {"persona": "P"} (done)\n{}', NO_JSON_REASON, id='r3-swallowed-then'),
+    pytest.param(PersonaOutput, 'See [1, then: {"persona": "P"} (done)\n{"note": "done"}', NO_JSON_REASON, id='r3-swallowed-then-note'),
+    pytest.param(BatchExtractionOutput, 'Entities from msgs [3, 4 and 5:\n{"entities": [{"name": "Alice"}]}\n(2 more were skipped)\n{"status": "ok"}', NO_JSON_REASON, id='r3-open-list-swallows-answer'),
+    pytest.param(BatchExtractionOutput, '{"entities": [{"name": "Alice"}]} ) {"entities": []}', {'entities': []}, id='r3-answer-schema-keyed-empty'),
+    pytest.param(PersonaOutput, 'Is {"a" your key? {"persona": "P"} (ok)\n{}', NO_JSON_REASON, id='r3-open-key-swallows-answer-then'),
+    pytest.param(PersonaOutput, 'Result:\n```json\n{"persona": "P"}\n```\nAn example with no data would be:\n```json\n{"persona": "x"}\n```', {'persona': 'x'}, id='r3-filled-example-after-answer'),
+    pytest.param(PersonaOutput, '{"persona": "P"}' + "".join(f'\n{{"note": {i}}}' for i in range(40)), NO_FIELDS_REASON, id='answer-outside-window'),
+    pytest.param(PersonaOutput, '{}\n{}', NO_FIELDS_REASON, id='two-empty-objects'),
+    pytest.param(PersonaOutput, '{}\nRange [0, 1).', NO_FIELDS_REASON, id='empty-answer-bracketed-prose'),
+    pytest.param(PersonaOutput, '[\n{"persona": "P"}', NO_JSON_REASON, id='bare-line-before-answer'),
+    pytest.param(PersonaOutput, '{} [no entities found]', NO_FIELDS_REASON, id='no-entities-found'),
+    pytest.param(PersonaOutput, '<think>[draft]</think>\n{}', NO_FIELDS_REASON, id='think-with-brackets'),
+    pytest.param(PersonaOutput, 'See [the docs](https://example.com).\n{}', NO_FIELDS_REASON, id='markdown-link'),
+]
+
+
+_REASONS = (NO_JSON_REASON, NO_FIELDS_REASON)
+
+
+@pytest.mark.parametrize(("output_type", "reply", "result"), _DOCUMENTED_REGRESSIONS)
+def test_documented_regressions_against_the_dev_extractor(output_type, reply, result):
+    if isinstance(result, str) and result in _REASONS:
+        with pytest.raises(ValueError, match=re.escape(result)) as exc:
+            parse_helper_reply(reply, output_type)
+        assert not isinstance(exc.value, ValidationError)
+        assert str(exc.value) == result
+    else:
+        assert parse_helper_reply(reply, output_type) == TypeAdapter(output_type).validate_python(result)
+
+
+def test_the_documented_regressions_split_five_sixteen_six():
+    """27 rows: 5 return a value (4 silent wrong answers + 1 non-model type),
+    16 fail with NO_JSON_REASON, 6 with NO_FIELDS_REASON."""
+    results = [p.values[2] for p in _DOCUMENTED_REGRESSIONS]
+    assert len(results) == 27
+    assert sum(r == NO_JSON_REASON for r in results) == 16
+    assert sum(r == NO_FIELDS_REASON for r in results) == 6
+    assert sum(not (isinstance(r, str) and r in _REASONS) for r in results) == 5
+
+
+
+def test_the_distinct_count_never_breaks_a_helper_call(monkeypatch, helper_log):
+    """The canonicalisation is log-only: if it fails, the line counts
+    candidates instead and the answer is still returned."""
+    def broken_dumps(*args, **kwargs):
+        raise ValueError("cannot canonicalise")
+
+    monkeypatch.setattr(helper_reply.json, "dumps", broken_dumps)
+    assert parse_helper_reply(_PERSONA + _PERSONA, PersonaOutput) == PersonaOutput.model_validate_json(_PERSONA)
+    (line,) = _marker_lines(helper_log, "WARNING")
+    assert line.rstrip().endswith("count_2 distinct_2")

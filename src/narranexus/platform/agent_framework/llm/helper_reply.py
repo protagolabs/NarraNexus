@@ -6,8 +6,9 @@
 whose JSON is not enforced by the provider: the OpenAI-compatible ladder,
 the Anthropic and CLI helpers, and the skills requirements extraction.
 
-Provider-neutral on purpose (binding rule #9): every helper backend imports
-it, so it does not live in any one vendor's adapter.
+Provider-neutral on purpose (binding rule #9): the OpenAI-compatible,
+Anthropic and CLI helper backends all import it, so it does not live in
+any one vendor's adapter.
 
 The reply text is never edited -- a code fence or a "<think>" inside a JSON
 string value is content and survives byte for byte. In four sentences:
@@ -30,8 +31,9 @@ reply ended while reasoning). An opener starts a top-level value only where
 JSON can start: "{" followed (after whitespace) by '"' or "}", "[" followed
 by a JSON value or "]"; any other "{" / "[" -- ":{ ok", "{ as required",
 "{1}" in LaTeX, "{'a': 1}", "[the docs" -- is prose. An opener with nothing
-but whitespace after it is an OPEN value (a token cap landing right after
-the answer's opener is far likelier than prose ending in a bare bracket).
+but whitespace after it is an OPEN value (we judge a token cap landing
+right after the answer's opener likelier than prose ending in a bare
+bracket).
 Inside a value, strings and escapes are tracked so brackets in strings do
 not count. A ")" (never part of JSON outside a string) or a closer of the
 wrong type ends the value: if no container had opened inside it, it was
@@ -45,14 +47,16 @@ MAX_CANDIDATES values that parse are kept.
 Why last first: models put prose, examples and draft copies BEFORE the
 answer ("Example: {...} Answer: {...}", codex's streamed copy followed by
 its completed copy), and the repair note asks for a reply that ends with
-the object. Why skip field-less candidates: most helper models accept
-"{}", '{"note": "done"}' or any object through defaults, so a trailing one
-would replace the answer with an all-default result. Why the first
+the object. Why skip field-less candidates: many helper output models
+(PersonaOutput, for one) accept "{}", '{"note": "done"}' or any object
+through defaults, so a trailing one would replace the answer with an
+all-default result. Why the first
 field-naming candidate decides even when invalid: falling back past it
 would let an earlier example or a trailing default-valid object stand in
 for a broken answer, and its validation error is exactly what the repair
-round should show the model. Why rule 4: every way a real answer can be
-invisible to the scan (an unparseable or skipped object such as
+round should show the model. Why rule 4: every way we found for a real
+answer to be invisible to the scan (each pinned by a test: an unparseable
+or skipped object such as
 "{'persona': 'P'}", a draft inside a think block, more than MAX_CANDIDATES
 values, a value swallowed by a damaged span) leaves brackets outside the
 field-less candidate, and an object with only foreign keys
@@ -61,10 +65,12 @@ answer; either would otherwise validate as an all-default result.
 
 Known trade-offs (tested): a schema-keyed object after the answer, empty or
 filled ('An example would be {"persona": "x"}'), wins -- the one silent-wrong
-class, made measurable by a "[HelperReply] multiple_field_candidates"
-WARNING whenever more than one candidate names a field; prose that looks
-like the start of JSON and is never closed ('"{" as asked', '[1] and [2',
-'["a", "b"...', 'Is {"a" your key?', a bare "{" ending the reply) fails
+class for model output types, made measurable by a "[HelperReply]
+multiple_field_candidates ... distinct_<m>" WARNING whenever field-naming
+candidates with different values coexist (equal copies, as in codex
+replies, are logged at DEBUG); prose that looks like the start of JSON
+and is never closed ('"{" as asked', '[1] and [2', '["a", "b"...',
+'Is {"a" your key?', a bare "{" ending the reply) fails
 the reply, as does an unclosed "<think>" followed by the answer (it reads
 the same as an unfinished draft) and an answer inside or after a value
 broken by ")" or a wrong closer; an empty "{}" answer next to any other
@@ -76,9 +82,10 @@ Non-model output types treat every candidate as field-naming, so the last
 candidate decides.
 
 Linear time: one character pass (each whitespace run after an opener is
-looked at once more), json.loads over disjoint spans, at most
-MAX_CANDIDATES validations; no recursion (deep nesting is a plain stack,
-and json.loads' RecursionError counts as "does not parse").
+looked at once more), json.loads over disjoint spans (attempted from the
+end until MAX_CANDIDATES of them have parsed), and one validate_json per
+call; no recursion (deep nesting is a plain stack, and json.loads'
+RecursionError counts as "does not parse").
 """
 from __future__ import annotations
 
@@ -215,12 +222,39 @@ def _schema_keys(output_type: Any) -> Optional[frozenset[str]]:
     return frozenset(keys)
 
 
-def _as_model_object(candidate: str, value: Any, keys: Optional[frozenset[str]]) -> tuple[str, Any]:
+def _as_model_object(candidate: str, value: Any) -> tuple[str, Any]:
     """``(json text, value)``; for a pydantic model a one-element
     ``[{...}]`` counts as its object (its text is sliced, never re-dumped)."""
-    if keys is not None and isinstance(value, list) and len(value) == 1 and isinstance(value[0], dict):
+    if isinstance(value, list) and len(value) == 1 and isinstance(value[0], dict):
         return candidate[1:-1].strip(), value[0]
     return candidate, value
+
+
+def multiple_field_candidates_line(output_type: Any, count: int, distinct: int) -> str:
+    """The observation line, without reply text; counts are glued with "_"
+    (``count_401``) so no HTTP-status matcher reads them as a status."""
+    name = getattr(output_type, "__name__", output_type)
+    return f"[HelperReply] multiple_field_candidates output_type={name} count_{count} distinct_{distinct}"
+
+
+def _log_multiple_field_candidates(output_type: Any, values: list[Any]) -> None:
+    """Observe the one silent-wrong class (a field-naming object after the
+    answer wins) without changing the choice. Distinct means distinct parsed
+    VALUES, compared canonically: codex's reply is structurally two copies of
+    the answer (streamed deltas + the completed text), possibly worded
+    differently but equal as JSON -- that benign case is ``distinct_1`` and
+    goes to DEBUG; only different field-naming objects (``distinct_2+``)
+    are worth a WARNING."""
+    try:
+        distinct = len({json.dumps(v, sort_keys=True) for v in values})
+    except (ValueError, RecursionError, TypeError):
+        # Log-only: never let the observation break a helper call.
+        distinct = len(values)
+    line = multiple_field_candidates_line(output_type, len(values), distinct)
+    if distinct > 1:
+        logger.warning(line)
+    else:
+        logger.debug(line)
 
 
 def parse_helper_reply(text: str, output_type: Any) -> Any:
@@ -238,9 +272,10 @@ def parse_helper_reply(text: str, output_type: Any) -> Any:
     Non-model output types treat every candidate as field-naming, so the
     last candidate decides (``dict[str, int]``: ``{"a": 1} {}`` gives
     ``{}``). When more than one candidate names a field of the model, one
-    WARNING with the marker ``[HelperReply] multiple_field_candidates`` is
-    logged (output type and count, no reply text); the choice is the same.
-    See the module docstring.
+    line with the marker ``[HelperReply] multiple_field_candidates`` is
+    logged (output type, count and number of distinct values, no reply
+    text): WARNING when the values differ, DEBUG when they are copies of one
+    value; the choice is the same. See the module docstring.
     """
     pairs = _extract_json_candidate_pairs(text)
     if not pairs:
@@ -250,20 +285,14 @@ def parse_helper_reply(text: str, output_type: Any) -> Any:
     if keys is None:
         return adapter.validate_json(pairs[-1][0])
     naming = [
-        json_text
-        for json_text, value in (_as_model_object(c, v, keys) for c, v in pairs)
+        (json_text, value)
+        for json_text, value in (_as_model_object(c, v) for c, v in pairs)
         if isinstance(value, dict) and keys.intersection(value)
     ]
     if naming:
         if len(naming) > 1:
-            # Observe the one silent-wrong class (a field-naming object after
-            # the answer wins); the choice itself is unchanged. No reply
-            # text; the count is glued so no HTTP-status matcher reads it.
-            logger.warning(
-                f"[HelperReply] multiple_field_candidates "
-                f"output_type={getattr(output_type, '__name__', output_type)} count_{len(naming)}"
-            )
-        return adapter.validate_json(naming[-1])
+            _log_multiple_field_candidates(output_type, [value for _, value in naming])
+        return adapter.validate_json(naming[-1][0])
     only, value = pairs[-1]
     rest = text.replace(only, "", 1)
     if len(pairs) == 1 and value == {} and "{" not in rest and "[" not in rest:
