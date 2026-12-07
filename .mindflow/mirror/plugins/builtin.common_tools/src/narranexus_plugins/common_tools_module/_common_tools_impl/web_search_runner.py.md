@@ -1,8 +1,20 @@
 ---
 code_file: plugins/builtin.common_tools/src/narranexus_plugins/common_tools_module/_common_tools_impl/web_search_runner.py
-last_verified: 2026-04-21
+last_verified: 2026-12-07
 stub: false
 ---
+
+## 2026-12-07 — 日志不打栈帧局部变量（两行 loguru，不走平台日志包）
+
+本进程经 `web_search` 间接用 loguru（`web_search.py` 顶层 `from loguru import logger`，总超时分支走 `logger.exception`），
+原来一直带着 loguru 在 import 时装的 stderr handler（`diagnose=True`）：异常栈里每帧的局部变量都会被打出来，而这些帧里有
+模型生成的搜索词。父进程只在子进程非零退出时把 stderr 前 500 字放进 `_RunnerFailure` 的消息并记 WARNING（进平台日志）；
+总超时分支本身返回结果、退出码 0，那次的 stderr 会被丢弃——所以这是把这类入口收口，不是修一个已观察到的泄漏。现在
+`_main()` 第一件事是 `_log_without_frame_locals()`：`logger.remove()` 再 `logger.add(sys.stderr, diagnose=False)`。**刻意不调**
+平台的 `setup_stderr_logging()`：import `narranexus.platform.utils.logging` 约 0.8 秒，违背本进程"启动快、import 少"的约束。
+日志仍在 stderr，stdout 仍只放给父进程的 JSON，父进程（`web_search_ddgs_tool.py` 的 `_spawn_runner`）的读法不受影响。
+`tests/utils/test_log_sinks_never_diagnose.py` 有子进程行为测试（之后记的异常里没有局部变量的值；坏输入时 stdout 为空、设置已先执行），
+静态检查也认这种两行写法。
 
 # web_search_runner.py — web_search 的子进程入口
 
@@ -16,7 +28,7 @@ Bug 24 的核心文件。web_search 现在不在 MCP 主进程里跑 DDGS 了，
 
 - **被谁用**：`_common_tools_mcp_tools.py` 里 `_spawn_runner` 调 `asyncio.create_subprocess_exec(*_RUNNER_CMD, ...)`，而 `_RUNNER_CMD = [sys.executable, "-m", "<本模块路径>"]`
 - **依赖谁**：`_common_tools_impl.web_search` 的 `search_many`（子进程启动后 import 它，跑完就退）
-- **刻意不依赖谁**：NarraNexus 的 DB、module、services、日志系统——子进程要启动快、占内存少；把 heavy import 留给主进程
+- **刻意不依赖谁**：NarraNexus 的 DB、module、services、日志系统（日志只用两行 loguru，见上）——子进程要启动快、占内存少；把 heavy import 留给主进程
 
 ## IO 契约（父进程靠这个和我沟通）
 

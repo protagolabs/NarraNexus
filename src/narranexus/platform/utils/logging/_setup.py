@@ -339,6 +339,27 @@ def setup_logging(
     return resolved_dir
 
 
+def setup_stderr_logging() -> None:
+    """Loguru's import-time stderr handler, minus frame locals.
+
+    For a process that does not call ``setup_logging`` and keeps loguru's
+    default sink, level and format. Loguru installs that default handler
+    with ``diagnose=True``, which makes ``logger.exception`` print the value
+    of every local variable in every traceback frame -- a helper's model
+    reply, a user's input, a key. This swaps it for the same handler with
+    ``diagnose=False``, re-added under loguru's own condition (a usable
+    ``sys.stderr`` and ``LOGURU_AUTOINIT`` on). A no-op once
+    ``setup_logging`` has run, so it can never drop that function's sinks.
+    """
+    from loguru import _defaults as loguru_defaults
+
+    if _INITIALIZED:
+        return
+    logger.remove()
+    if loguru_defaults.LOGURU_AUTOINIT and sys.stderr:
+        logger.add(sys.stderr, diagnose=False)
+
+
 def _reset_for_tests() -> None:
     """Internal: drop the initialization cache. Tests use this to force
     a fresh setup. Not exported."""

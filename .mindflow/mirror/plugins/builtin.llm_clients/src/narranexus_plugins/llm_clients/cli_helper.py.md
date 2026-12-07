@@ -4,12 +4,16 @@ last_verified: 2026-12-07
 stub: false
 ---
 
+## 2026-12-07 — `log_safe_error` / `reply_len` 改从 [[helper_reply]] import
+
+规则本身不变，只是唯一的实现搬到了 [[helper_reply]]（不再从 OpenAI 适配器 import 通用的日志函数）。
+
 ## 2026-12-06 — 结构化输出失败日志不记模型回复
 
 失败日志和最终异常不再带模型回复：原来 WARNING 打 `head=<回复前 200 字>`，`last_reason` 里的 pydantic 文本带
 `input_value=<回复内容>`，耗尽后的 `ValueError` 又把两者拼进消息（调用方普遍 `logger.warning(f"...{e}")`，
 等于再记一遍）。回复里是用户内容。现在分成两个值：`last_reason` 照旧是 pydantic 的完整文本，**只**进
-`json_repair_note` 交还给模型（修复轮要靠它知道错在哪）；`log_reason` 由 [[openai_agents]] 的 `log_safe_error`
+`json_repair_note` 交还给模型（修复轮要靠它知道错在哪）；`log_reason` 由 `log_safe_error`（2026-12-07 起在 [[helper_reply]]）
 生成，只有异常类型、每条错误的位置和错误码（如 `value: intParsing`，错误码写成驼峰以免被分类器读成认证词），日志和异常消息用它。回复长度只进每次
 尝试的 WARNING，写成 `reply_len_N`；最终异常里不写回复长度和错误数（尝试次数写成 `Nx tries`），免得失败分类器把
 "401 个字符 / 401 个错误"读成 HTTP 401。测试：`tests/agent_framework/test_helper_failure_logs_no_model_text.py`（日志与异常里没有回复中的标记、

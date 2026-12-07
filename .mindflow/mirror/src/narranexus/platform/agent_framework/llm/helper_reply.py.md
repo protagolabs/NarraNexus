@@ -6,6 +6,32 @@ stub: false
 
 # llm/helper_reply.py — helper 结构化输出的宽松解析（唯一一份策略）
 
+## 2026-12-07 — 失败描述的通用规则搬到这里（`log_safe_error` / `validation_detail` / `reply_len` / `glued`）
+
+"不带回复、不出裸数字地描述一次 helper 失败"原来实现在 [[openai_agents]] 里，而"数字要粘下划线"这条规则在本文件
+（`count_N` / `distinct_N`）和那边（`reply_len_N`）各有一份。现在通用部分只在这里：
+
+- `glued(label, n)` → `label_N`：本次涉及的计数 / 长度字段都走它（`reply_len`、`count_`、`distinct_`、适配器的
+  `input_len_`、两处流式收尾的 `reply_len_`；token 数等其它日志字段不在这次范围内，它们只进日志、不进抛出的异常），失败分类器（`llm/failure.py` 的 `is_credential_error` / `mentions_http_status`
+  / 熔断器）读不成 HTTP 状态码。
+- `validation_detail(exc)`：沿 `__cause__` / `__context__` 整条链（任意深度、跳过环）找**第一个** `ValidationError`，
+  渲染成 `validation failed at <位置>: <错误码>; …`（前 5 条，超出写 `(and more)`，不写个数）。以前只看本身和一层
+  `__cause__`，隔两跳或挂在 `__context__` 上的校验错误会原样漏出（这是原先唯一 fail-open 的分支）。位置：整数下标与
+  ≤40 字符的标识符形状字段名保留，其它键写 `<key>`，`extra_forbidden` 的最后一段一律 `<key>`；错误码写驼峰
+  （`extraForbidden` / `invalidKey`），否则分类器会把 "forbidden"、"invalid key" 当单词读成认证 / 凭据错误。
+- `log_safe_error(exc)`：链上有校验错误就用 `validation_detail`，否则保留消息。给 `parse_helper_reply` 和各 helper
+  自己代码抛的异常用；Agents SDK 的 `ModelBehaviorError` 可能不带校验 cause 就嵌着回复，那个白名单规则依赖 SDK，留在
+  适配器的 `sdk_safe_error`（本模块不 import `agents`）。
+- **开放 dict 的护栏**：标识符形状的键会原样保留，这只在没有任何 helper 输出模型含开放 dict（任何 Mapping 字段——
+  `dict`、`defaultdict`、`OrderedDict`、`MutableMapping` 等——或 `extra="allow"`）时才安全。测试用 AST 从源码（src/ 与
+  plugins/，不含测试）里找出每个 `output_type=` 实参和 `parse_helper_reply(…)` 的第二个实参（调用会被看穿，如
+  `wrap(Model)`；外层函数的参数是转发值，跳过），按所在模块导入解析（`mod.Model` 这种点号写法也解析）；解析不出、或解析
+  结果不是 pydantic 模型，测试直接失败，不会悄悄跳过。目前找到 16 个，另有测试断言已知的几个都在其中。
+  `test_no_helper_output_model_has_an_open_dict` 递归检查字段类型（pydantic 模型、RootModel、dataclass、TypedDict，以及
+  Optional / list / 联合等泛型参数）；有人加开放 dict 时它会红，逼他先决定这些键怎么渲染。对照测试证明这个检查能认出上述
+  每种 Mapping、`extra="allow"`、dataclass 与 TypedDict 里的 dict 字段，并放过不含它们的形状。`Any` 字段不算：它从不产生
+  键级别的校验错误。
+
 ## 为什么存在
 
 provider 不强制 JSON 的 helper 结构化调用——OpenAI 兼容阶梯重试（[[openai_agents]] 的 `_fallback_chat_completion`）、
@@ -65,8 +91,9 @@ pydantic 校验。原来各自"抽取 + `validate_json`"，抽取器 `_extract_j
   对（私有的）渲染函数 `_multiple_field_candidates_line` 用 401/403/429/502/503/504 验证——渲染与分级记日志分开，
   正是为了不必真造出状态码大小的计数。规范化（`_canonical`，即 `json.dumps(sort_keys=True)`）只为记日志：万一它失败，
   就退回按候选个数计数，不会让一次 helper 调用因为观测而失败；测试只替换本模块的 `_canonical` 来强制走这条退路，
-  不碰全进程的 `json` 模块。对外接口仍只有 `__all__` 里的 5 个名字（`MAX_CANDIDATES`、两个原因常量、
-  `extract_json_candidates`、`parse_helper_reply`），本文件其余的函数和常量定义一律下划线开头。只观测，不改变选择——`Example: {...}\nAnswer: {...}` 照旧取答案。日志放在共享函数里而不是让调用方各记一条：四个调用方（阶梯、两个
+  不碰全进程的 `json` 模块。对外接口就是 `__all__` 里的名字（解析：`MAX_CANDIDATES`、两个原因常量、`extract_json_candidates`、
+  `parse_helper_reply`；失败描述：`glued`、`log_safe_error`、`reply_len`、`validation_detail`），本文件其余的函数和常量定义
+  一律下划线开头。只观测，不改变选择——`Example: {...}\nAnswer: {...}` 照旧取答案。日志放在共享函数里而不是让调用方各记一条：四个调用方（阶梯、两个
   Claude helper、skills）都自动得到同一条、同一个标记的日志，不需要再改一个返回值或加模块级计数器；函数仍然只返回
   或抛出，日志是它唯一的副作用。
 - 对 pydantic 模型，完整的单元素 `[{...}]` 在提到字段时当作其中的对象（交给校验的是原文切片，不是重新 dump 的 JSON）；非模型输出类型（生产调用方没有）把每个候选都当作

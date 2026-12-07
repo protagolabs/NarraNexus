@@ -11,7 +11,11 @@ code that replace it are there. Real helpers, fake transports.
 """
 from __future__ import annotations
 
+import collections
+import collections.abc
+import dataclasses
 import json
+import typing
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -21,8 +25,9 @@ from pydantic import BaseModel, TypeAdapter, ValidationError
 from narranexus.platform.agent_framework.adapters import openai_agents as mod
 from narranexus.platform.agent_framework.adapters.openai_agents import (
     OpenAIAgentsSDK,
-    log_safe_error,
+    sdk_safe_error,
 )
+from narranexus.platform.agent_framework.llm.helper_reply import log_safe_error
 from narranexus.platform.settings import settings
 
 SECRET = "USER_SECRET_7f3a"
@@ -90,7 +95,7 @@ def test_sdk_model_behavior_error_drops_the_embedded_reply():
     with pytest.raises(ModelBehaviorError) as ei:
         AgentOutputSchema(_Count).validate_json(reply)
     assert SECRET in str(ei.value)  # guard: the SDK embeds the whole reply
-    text = log_safe_error(ei.value)
+    text = sdk_safe_error(ei.value)
     assert SECRET not in text
     assert text == "ModelBehaviorError: validation failed at n: intType"  # strict mode
 
@@ -108,7 +113,7 @@ _KEPT_SDK_MESSAGES = [
 def test_allow_listed_sdk_messages_are_kept_verbatim(message):
     from agents.exceptions import ModelBehaviorError
 
-    assert log_safe_error(ModelBehaviorError(message)) == f"ModelBehaviorError: {message}"
+    assert sdk_safe_error(ModelBehaviorError(message)) == f"ModelBehaviorError: {message}"
 
 
 @pytest.mark.parametrize(
@@ -127,7 +132,7 @@ def test_allow_listed_sdk_messages_are_kept_verbatim(message):
 def test_other_sdk_messages_are_omitted(message):
     from agents.exceptions import ModelBehaviorError
 
-    assert log_safe_error(ModelBehaviorError(message)) == "ModelBehaviorError: (message omitted)"
+    assert sdk_safe_error(ModelBehaviorError(message)) == "ModelBehaviorError: (message omitted)"
 
 
 class _OpenDict(BaseModel):
@@ -181,17 +186,10 @@ def _completion(content: str):
 
 @pytest.fixture
 def _fresh_caches(monkeypatch):
-    from agents.tracing import get_trace_provider
-
+    """Fresh capability caches. Trace export is off for the whole suite
+    (OPENAI_AGENTS_DISABLE_TRACING in tests/conftest.py)."""
     monkeypatch.setattr(mod, "_response_format_capability", {})
     monkeypatch.setattr(mod, "_structured_output_blocklist", set())
-    provider = get_trace_provider()
-    previous = getattr(provider, "_manual_disabled", None)
-    provider.set_disabled(True)
-    yield
-    if hasattr(provider, "_manual_disabled"):
-        provider._manual_disabled = previous
-        provider._refresh_disabled_flag()
 
 
 async def _run_openai(monkeypatch, *replies: str):
@@ -678,6 +676,38 @@ async def test_sdk_pass_raises_with_no_original_on_the_chain():
 
 
 @pytest.mark.usefixtures("_fresh_caches")
+@pytest.mark.parametrize("depth", [1, 2], ids=["cause", "cause-of-cause"])
+async def test_sdk_error_equal_to_our_rendering_is_not_reraised_with_its_chain(monkeypatch, depth):
+    """An SDK error whose message happens to equal our rendering of a
+    validation error on its chain must not be re-raised untouched: the
+    chain would carry the pydantic error, which renders the reply."""
+    import agents
+    from agents.exceptions import ModelBehaviorError
+
+    from narranexus.platform.agent_framework.llm.helper_reply import validation_detail
+
+    with pytest.raises(ValidationError) as ve:
+        TypeAdapter(_Count).validate_python({"n": SECRET})
+    rendering = validation_detail(ve.value)
+    assert rendering is not None and SECRET in str(ve.value)
+
+    async def fake_run(agent, user_input):
+        cause: BaseException = ve.value
+        if depth == 2:
+            try:
+                raise RuntimeError("wrapper") from ve.value
+            except RuntimeError as wrapper:
+                cause = wrapper
+        raise ModelBehaviorError(rendering) from cause
+
+    monkeypatch.setattr(agents.Runner, "run", fake_run)
+    with pytest.raises(ModelBehaviorError) as ei:
+        await OpenAIAgentsSDK()._try_agents_sdk(MagicMock(), "m", "i", "in", _Count, None)
+    assert str(ei.value) == rendering
+    assert _clean_chain(ei.value)
+
+
+@pytest.mark.usefixtures("_fresh_caches")
 @pytest.mark.parametrize(
     "reply",
     [
@@ -736,3 +766,304 @@ def test_known_residual_identifier_keys_of_open_dicts_are_kept():
     detail = log_safe_error(ei.value)
     assert detail == "ValidationError: validation failed at m.response_format: intParsing"
     assert mod._is_response_format_unsupported_error(ModelBehaviorError(detail.split(": ", 1)[1]))
+
+
+# ── guardrail: no helper output model may gain an open dict ────────────────
+
+class _Inner(BaseModel):
+    model_config = {"extra": "allow"}
+    a: int = 0
+
+
+@dataclasses.dataclass
+class _PlainCounts:
+    name: str
+    counts: dict[str, int]
+
+
+class _TypedShape(typing.TypedDict):
+    title: str
+    extra: collections.abc.MutableMapping[str, str]
+
+
+class _Outer(BaseModel):
+    tags: typing.Optional[dict[str, str]] = None
+    items: list[_Inner] = []
+    mutable: typing.Optional[collections.abc.MutableMapping[str, int]] = None
+    default: typing.Optional[typing.DefaultDict[str, int]] = None
+    ordered: typing.Optional[collections.OrderedDict[str, int]] = None
+    plain: typing.Optional[_PlainCounts] = None
+    typed: typing.Optional[_TypedShape] = None
+
+
+@dataclasses.dataclass
+class _ClosedPair:
+    left: str
+    right: list[int]
+
+
+class _ClosedTyped(typing.TypedDict):
+    title: str
+
+
+class _Closed(BaseModel):
+    pair: typing.Optional[_ClosedPair] = None
+    typed: typing.Optional[_ClosedTyped] = None
+    names: list[str] = []
+    score: typing.Union[int, float] = 0
+
+
+def _output_type_refs(tree) -> list[tuple[int, object]]:
+    """The expressions a helper output type is passed as: ``output_type=``
+    keyword values, the third positional argument of ``llm_function(...)``
+    (``instructions, user_input, output_type``) and the second argument of
+    ``parse_helper_reply(...)``.
+    A call is looked through (``output_type=wrap(Model)``); a name that is a
+    parameter of an enclosing function is a forwarded value and is skipped.
+    Anything else is returned, to be resolved by the caller."""
+    import ast
+
+    refs: list[tuple[int, object]] = []
+
+    def visit(node, params: frozenset) -> None:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            a = node.args
+            names = [x.arg for x in a.posonlyargs + a.args + a.kwonlyargs]
+            names += [x.arg for x in (a.vararg, a.kwarg) if x is not None]
+            params = params | frozenset(names)
+        if isinstance(node, ast.Call):
+            func = node.func
+            func_name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", None)
+            values = [kw.value for kw in node.keywords if kw.arg == "output_type"]
+            if func_name == "llm_function" and len(node.args) >= 3:
+                values.append(node.args[2])
+            if func_name == "parse_helper_reply" and len(node.args) >= 2:
+                values.append(node.args[1])
+            for value in values:
+                take(value, params)
+        for child in ast.iter_child_nodes(node):
+            visit(child, params)
+
+    def take(value, params: frozenset) -> None:
+        if isinstance(value, ast.Call):
+            for arg in value.args:
+                take(arg, params)
+        elif isinstance(value, ast.Name) and value.id in params:
+            return
+        else:
+            refs.append((value.lineno, value))
+
+    visit(tree, frozenset())
+    return refs
+
+
+def _resolve_ref(namespace, node):
+    """A ``Name`` or dotted ``Attribute`` looked up from ``namespace``;
+    anything else (a literal, a subscript) resolves to the node itself, so
+    the caller's type check fails on it."""
+    import ast
+
+    parts: list[str] = []
+    while isinstance(node, ast.Attribute):
+        parts.insert(0, node.attr)
+        node = node.value
+    if not isinstance(node, ast.Name):
+        return node
+    obj = namespace
+    for part in [node.id, *parts]:
+        obj = getattr(obj, part)
+    return obj
+
+
+def _helper_output_types() -> dict[str, object]:
+    """Every value passed as a helper output type in src/ and plugins/,
+    found from the source and resolved by importing the module that names
+    it, keyed ``path:line``."""
+    import ast
+    import importlib
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[2]
+    found: dict[str, object] = {}
+    for base in (root / "src", root / "plugins"):
+        for path in base.rglob("*.py"):
+            if "tests" in path.parts:
+                continue
+            text = path.read_text(encoding="utf-8")
+            if "output_type" not in text and "parse_helper_reply" not in text:
+                continue
+            refs = _output_type_refs(ast.parse(text, filename=str(path)))
+            if not refs:
+                continue
+            parts = path.relative_to(root).with_suffix("").parts
+            loaded = importlib.import_module(".".join(parts[parts.index("src") + 1:]))
+            for line, node in refs:
+                found[f"{path.relative_to(root)}:{line}"] = _resolve_ref(loaded, node)
+    return found
+
+
+def _helper_output_models() -> list[type]:
+    return list({id(t): t for t in _helper_output_types().values()}.values())
+
+
+def _open_dict_paths(annotation, path: str, seen: set) -> list[str]:
+    """Where a model can hold keys the model chose: any Mapping (dict,
+    defaultdict, OrderedDict, MutableMapping ...), or a pydantic model with
+    extra="allow"; walking pydantic models, RootModels, dataclasses,
+    TypedDicts and the arguments of generic and union types."""
+    import collections.abc
+    import dataclasses
+    import typing
+
+    from pydantic import RootModel
+
+    if isinstance(annotation, type):
+        if annotation in seen:
+            return []
+        if issubclass(annotation, BaseModel):
+            seen.add(annotation)
+            found = [f"{path} (extra=allow)"] if annotation.model_config.get("extra") == "allow" else []
+            if issubclass(annotation, RootModel):
+                return found + _open_dict_paths(annotation.model_fields["root"].annotation, path, seen)
+            for name, field in annotation.model_fields.items():
+                found += _open_dict_paths(field.annotation, f"{path}.{name}", seen)
+            return found
+        if dataclasses.is_dataclass(annotation) or typing.is_typeddict(annotation):
+            seen.add(annotation)
+            found = []
+            for name, hint in typing.get_type_hints(annotation).items():
+                found += _open_dict_paths(hint, f"{path}.{name}", seen)
+            return found
+    origin = typing.get_origin(annotation)
+    container = origin if origin is not None else annotation
+    if isinstance(container, type) and issubclass(container, collections.abc.Mapping):
+        return [path]
+    found = []
+    for arg in typing.get_args(annotation):
+        found += _open_dict_paths(arg, path, seen)
+    return found
+
+
+def test_every_helper_output_type_found_in_the_source_is_a_pydantic_model():
+    """Fails loudly rather than skipping what the scan cannot resolve."""
+    not_models = {
+        where: repr(obj)
+        for where, obj in _helper_output_types().items()
+        if not (isinstance(obj, type) and issubclass(obj, BaseModel))
+    }
+    assert not_models == {}
+
+
+def test_the_source_scan_finds_every_known_helper_output_model():
+    names = {m.__name__ for m in _helper_output_models()}
+    assert {"PersonaOutput", "BatchExtractionOutput", "InstanceDecisionOutput", "_Requirements"} <= names
+    assert len(names) >= 16
+
+
+def test_no_helper_output_model_has_an_open_dict():
+    """_safe_loc keeps identifier-shaped keys, which is only safe while no
+    helper output model has an open dict (a Mapping field or extra="allow"):
+    there the keys are the model's own text. If this fails, read the
+    residual note in _safe_loc and decide how those keys are rendered
+    before adding the field."""
+    offenders = {
+        m.__name__: paths
+        for m in _helper_output_models()
+        if (paths := _open_dict_paths(m, m.__name__, set()))
+    }
+    assert offenders == {}
+
+
+def test_the_source_scan_resolves_dotted_names_and_skips_forwarded_parameters():
+    """Control for the scan: ``mod.Model`` resolves through the module,
+    a call is looked through, ``llm_function``'s third positional argument
+    is taken, a forwarded parameter is skipped, and a value that is not a
+    model is returned for the type check to reject."""
+    import ast
+    from types import SimpleNamespace
+
+    tree = ast.parse(
+        "f(output_type=mod.Model)\n"
+        "f(output_type=wrap(Plain))\n"
+        "f(output_type=None)\n"
+        "sdk.llm_function(instructions, user_input, Positional)\n"
+        "def g(output_type):\n"
+        "    parse_helper_reply(text, output_type)\n"
+        "    f(output_type=output_type)\n"
+        "    sdk.llm_function(instructions, user_input, output_type)\n"
+    )
+    namespace = SimpleNamespace(mod=SimpleNamespace(Model=_Inner), Plain=_Outer, Positional=_Closed)
+    resolved = [_resolve_ref(namespace, node) for _, node in _output_type_refs(tree)]
+    assert resolved[:2] == [_Inner, _Outer]
+    assert isinstance(resolved[2], ast.Constant)
+    assert resolved[3:] == [_Closed]
+    with pytest.raises(AttributeError):
+        _resolve_ref(SimpleNamespace(mod=SimpleNamespace()), ast.parse("mod.Model").body[0].value)
+
+
+def test_the_open_dict_check_catches_every_mapping_and_extra_allow():
+    """Control for the guardrail above."""
+    assert _open_dict_paths(_Outer, "_Outer", set()) == [
+        "_Outer.tags",
+        "_Outer.items (extra=allow)",
+        "_Outer.mutable",
+        "_Outer.default",
+        "_Outer.ordered",
+        "_Outer.plain.counts",
+        "_Outer.typed.extra",
+    ]
+
+
+def test_the_open_dict_check_passes_closed_shapes():
+    assert _open_dict_paths(_Closed, "_Closed", set()) == []
+
+
+# ── a validation error anywhere on the chain is described, never echoed ────
+
+def _validation_error() -> ValidationError:
+    try:
+        TypeAdapter(_Count).validate_json(json.dumps({"n": SECRET}))
+    except ValidationError as exc:
+        return exc
+    raise AssertionError("expected a ValidationError")
+
+
+def test_validation_error_two_causes_deep_is_described():
+    try:
+        try:
+            raise ValueError(f"wrapped: {SECRET}") from _validation_error()
+        except ValueError as mid:
+            raise RuntimeError(f"outer: {SECRET}") from mid
+    except RuntimeError as outer:
+        text = log_safe_error(outer)
+    assert text == "RuntimeError: validation failed at n: intParsing"
+
+
+def test_validation_error_on_the_implicit_context_is_described():
+    try:
+        try:
+            raise _validation_error()
+        except ValidationError:
+            raise RuntimeError(f"while handling: {SECRET}")
+    except RuntimeError as outer:
+        text = log_safe_error(outer)
+    assert text == "RuntimeError: validation failed at n: intParsing"
+
+
+def test_a_chain_without_validation_errors_keeps_the_message():
+    try:
+        try:
+            raise KeyError("k")
+        except KeyError:
+            raise RuntimeError("Error code: 503 - upstream down")
+    except RuntimeError as outer:
+        assert log_safe_error(outer) == "RuntimeError: Error code: 503 - upstream down"
+
+
+def test_own_redacted_renderings_pass_the_sdk_allow_list():
+    """_try_agents_sdk re-raises its redacted text as a ModelBehaviorError;
+    describing that again must not blank it."""
+    from agents.exceptions import ModelBehaviorError
+
+    for text in ("validation failed at n: intType", "(message omitted)"):
+        assert sdk_safe_error(ModelBehaviorError(text)) == f"ModelBehaviorError: {text}"

@@ -1,8 +1,21 @@
 ---
 code_file: src/narranexus/platform/utils/logging/_setup.py
-last_verified: 2026-10-30
+last_verified: 2026-12-07
 stub: false
 ---
+
+## 2026-12-07 — `setup_stderr_logging()`：不调 `setup_logging` 的进程也不打栈帧局部变量
+
+loguru 在 import 时自己装一个 stderr handler，`diagnose=True`：`logger.exception` 会把 traceback 每一帧的局部变量值打出来
+（helper 的模型回复、用户输入、provider key）。`setup_logging` 一直会 `logger.remove()` 掉它，但有几个进程从不调
+`setup_logging`（executor、NexusPower 的单回合 runner、model_sync_runner、sqlite proxy、model_sync 的运维 CLI），它们就一直
+带着这个 handler。`setup_stderr_logging()` 把它换成同一个 sink、同样默认级别和格式（`logger.add(sys.stderr)` 用的就是
+loguru 默认值，`LOGURU_*` 环境变量照样生效），只关 diagnose——不引入 `setup_logging` 的格式、文件 sink 和换行转义，
+这些进程的输出形状不变。默认 handler 总是移除，替代的那个按 loguru 自己装默认 handler 的条件才加（`sys.stderr` 可用、
+`LOGURU_AUTOINIT` 开着），三种情形都有测试。已经调过 `setup_logging` 的进程里它什么都不做（`_INITIALIZED` 非空），所以不会清掉那边的 sink；
+两种调用顺序都有测试。`tests/utils/test_log_sinks_never_diagnose.py` 静态要求每个带 `__main__` 且 import loguru 的模块
+调这两个之一，或者内联写 `logger.remove()` 加 `logger.add(..., diagnose=False)`（web search 子进程，它不能 import 本包）；
+开发者手动 demo 按名单豁免并写明理由。
 
 ## 2026-10-30（auto-review #429）— JSON 模式不做换行转义
 

@@ -59,11 +59,8 @@ async def _extract_requirements_via_llm(
     This is more reliable than regex patterns or expecting the study agent to follow
     a specific output format. A small model reads the SKILL.md and returns structured JSON.
     """
-    from narranexus.platform.agent_framework.adapters.openai_agents import (
-        build_helper_openai_client,
-        reply_len,
-    )
-    from narranexus.platform.agent_framework.llm.helper_reply import parse_helper_reply
+    from narranexus.platform.agent_framework.adapters.openai_agents import build_helper_openai_client
+    from narranexus.platform.agent_framework.llm.helper_reply import parse_helper_reply, reply_len
     from narranexus.platform.agent_framework.api_config import openai_config
 
     # Through the link-free walk on the LEXICAL path: this runs right after an

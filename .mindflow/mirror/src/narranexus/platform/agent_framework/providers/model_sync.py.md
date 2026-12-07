@@ -1,8 +1,13 @@
 ---
 code_file: src/narranexus/platform/agent_framework/providers/model_sync.py
-last_verified: 2026-07-30
+last_verified: 2026-12-07
 stub: false
 ---
+
+## 2026-12-07 — 运维 CLI（`make` 目标）起手 `setup_stderr_logging()`
+
+`python -m …providers.model_sync` 不调 `setup_logging`，原来用 loguru 的默认 handler（`diagnose=True`）；同步的栈帧里有
+provider key。现在换成同样的 stderr 输出、只关 diagnose（见 `utils/logging/_setup.py.md` 同日条目）。
 
 ## 2026-07-30 — PASS 不再终身信任（TTL 复测 + 三态判定）
 

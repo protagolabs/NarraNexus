@@ -82,18 +82,10 @@ def _completion(content: str):
 
 @pytest.fixture(autouse=True)
 def _isolated(monkeypatch):
-    """Fresh capability caches, no trace export."""
-    from agents.tracing import get_trace_provider
-
+    """Fresh capability caches. Trace export is off for the whole suite
+    (OPENAI_AGENTS_DISABLE_TRACING in tests/conftest.py)."""
     monkeypatch.setattr(mod, "_response_format_capability", {})
     monkeypatch.setattr(mod, "_structured_output_blocklist", set())
-    provider = get_trace_provider()
-    previous = getattr(provider, "_manual_disabled", None)
-    provider.set_disabled(True)
-    yield
-    if hasattr(provider, "_manual_disabled"):
-        provider._manual_disabled = previous
-        provider._refresh_disabled_flag()
 
 
 @pytest.fixture

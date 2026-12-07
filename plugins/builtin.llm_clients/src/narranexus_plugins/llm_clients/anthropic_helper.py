@@ -36,10 +36,13 @@ from narranexus.platform.agent_framework.adapters.openai_agents import (
     _ParsedResult,
     _last_llm_call_info,
     json_repair_note,
+)
+from narranexus.platform.agent_framework.llm.helper_reply import (
+    glued,
     log_safe_error,
+    parse_helper_reply,
     reply_len,
 )
-from narranexus.platform.agent_framework.llm.helper_reply import parse_helper_reply
 from narranexus.platform.settings import settings
 from narranexus.platform.utils.safe_http import egress_sdk_http_client
 from narranexus.platform.utils.cost_tracker import (
@@ -339,7 +342,7 @@ class AnthropicHelperSDK:
 
         logger.info(
             f"[AnthropicHelper-Stream] completed: model={model_name} "
-            f"chars={char_count} input_tokens={input_tokens} "
+            f"{glued('reply_len', char_count)} input_tokens={input_tokens} "
             f"output_tokens={output_tokens}"
         )
 

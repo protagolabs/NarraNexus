@@ -3,8 +3,10 @@
 @author: NetMind.AI
 @date: 2026-12-07
 @description: The one lenient parsing policy for helper structured output
-whose JSON is not enforced by the provider: the OpenAI-compatible ladder,
-the Anthropic and CLI helpers, and the skills requirements extraction.
+whose JSON is not enforced by the provider (the OpenAI-compatible ladder,
+the Anthropic and CLI helpers, and the skills requirements extraction),
+and the one rule for describing their failures without the reply (see the
+"Describing a failure without the reply" section at the end).
 
 Provider-neutral on purpose (binding rule #9): the OpenAI-compatible,
 Anthropic and CLI helper backends all import it, so it does not live in
@@ -90,17 +92,22 @@ RecursionError counts as "does not parse").
 from __future__ import annotations
 
 import json
+import re
 from typing import Any, Optional
 
 from loguru import logger
-from pydantic import AliasChoices, BaseModel, TypeAdapter
+from pydantic import AliasChoices, BaseModel, TypeAdapter, ValidationError
 
 __all__ = [
     "MAX_CANDIDATES",
     "NO_FIELDS_REASON",
     "NO_JSON_REASON",
     "extract_json_candidates",
+    "glued",
+    "log_safe_error",
     "parse_helper_reply",
+    "reply_len",
+    "validation_detail",
 ]
 
 MAX_CANDIDATES = 32
@@ -237,10 +244,13 @@ def _canonical(value: Any) -> str:
 
 
 def _multiple_field_candidates_line(output_type: Any, count: int, distinct: int) -> str:
-    """The observation line, without reply text; counts are glued with "_"
-    (``count_401``) so no HTTP-status matcher reads them as a status."""
+    """The observation line, without reply text; counts are glued (see
+    ``glued``) so no HTTP-status matcher reads them as a status."""
     name = getattr(output_type, "__name__", output_type)
-    return f"[HelperReply] multiple_field_candidates output_type={name} count_{count} distinct_{distinct}"
+    return (
+        f"[HelperReply] multiple_field_candidates output_type={name} "
+        f"{glued('count', count)} {glued('distinct', distinct)}"
+    )
 
 
 def _log_multiple_field_candidates(output_type: Any, values: list[Any]) -> None:
@@ -304,3 +314,107 @@ def parse_helper_reply(text: str, output_type: Any) -> Any:
     if len(pairs) == 1 and value == {} and "{" not in rest and "[" not in rest:
         return adapter.validate_json(only)
     raise ValueError(NO_FIELDS_REASON)
+
+
+# ── Describing a failure without the reply ──────────────────────────────
+#
+# Helper replies carry user content, and these descriptions end up in log
+# lines, audit rows and raised errors -- and the failure classifiers in
+# llm/failure.py (is_credential_error, is_auth_like_error,
+# mentions_http_status, the circuit breaker) read raised errors. So: no
+# model text, and no number a status matcher could read as an HTTP status
+# ("401 validation errors", "chars=401" would). Every number goes through
+# glued(). The Agents SDK's own exceptions need an extra rule (an
+# allow-list of its messages) that lives with the SDK, in the OpenAI
+# adapter; this module stays free of that dependency.
+
+_MAX_LOGGED_VALIDATION_ERRORS = 5
+_LOC_KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,39}")
+
+
+def glued(label: str, n: int) -> str:
+    """``label_N``: a count or length that no HTTP-status matcher reads as a
+    status (they require the number not to be glued to a word)."""
+    return f"{label}_{n}"
+
+
+def reply_len(text: str) -> str:
+    """A log field for a reply's length (``reply_len_401``, not ``chars=401``)."""
+    return glued("reply_len", len(text))
+
+
+def _safe_code(code: str) -> str:
+    """A pydantic error code written so no failure classifier reads it as an
+    auth/credential word: ``extra_forbidden`` -> ``extraForbidden``,
+    ``invalid_key`` -> ``invalidKey`` (the classifiers match "forbidden" and
+    "invalid key" as words; a letter glued in front breaks the word). Still
+    one greppable token per code."""
+    head, *rest = code.split("_")
+    return head + "".join(part[:1].upper() + part[1:] for part in rest)
+
+
+def _safe_loc(loc: tuple, code: str) -> str:
+    """A pydantic error location without model-chosen text: integer indices
+    and identifier-shaped field names (<= 40 chars) are kept, any other key
+    (an open-dict key the model chose) becomes ``<key>``, and so does the
+    last segment of an ``extra_forbidden`` error (it is the key the model
+    added). Joined with dots, and a leading index gets a ``<root>`` prefix,
+    so no index stands alone. Known residual: an identifier-shaped key the
+    model chose inside an open dict is kept; a test fails if any helper
+    output model gains an open dict."""
+    parts = [
+        str(p) if isinstance(p, int) or _LOC_KEY.fullmatch(str(p)) else "<key>"
+        for p in loc
+    ]
+    if code == "extra_forbidden" and parts:
+        parts[-1] = "<key>"
+    if not parts or isinstance(loc[0], int):
+        parts.insert(0, "<root>")
+    return ".".join(parts)
+
+
+def _validation_error_on_chain(exc: BaseException) -> Optional[ValidationError]:
+    """The first pydantic ValidationError on ``exc``'s chain (itself, then
+    ``__cause__`` / ``__context__``, any depth, cycles skipped), or None."""
+    seen: set[int] = set()
+    todo: list[Optional[BaseException]] = [exc]
+    while todo:
+        current = todo.pop(0)
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        if isinstance(current, ValidationError):
+            return current
+        todo += [current.__cause__, current.__context__]
+    return None
+
+
+def validation_detail(exc: BaseException) -> Optional[str]:
+    """``validation failed at <loc>: <code>; ...`` (first five errors, then
+    ``(and more)``; never a count) for the first ValidationError on
+    ``exc``'s chain, or None when there is none."""
+    validation = _validation_error_on_chain(exc)
+    if validation is None:
+        return None
+    errors = validation.errors(include_url=False, include_input=False, include_context=False)
+    shown = "; ".join(
+        f"{_safe_loc(err['loc'], err['type'])}: {_safe_code(err['type'])}"
+        for err in errors[:_MAX_LOGGED_VALIDATION_ERRORS]
+    )
+    more = " (and more)" if len(errors) > _MAX_LOGGED_VALIDATION_ERRORS else ""
+    return f"validation failed at {shown}{more}"
+
+
+def log_safe_error(exc: BaseException) -> str:
+    """``Type: detail`` for a helper failure, for logs, audit rows and raised
+    messages: a ValidationError anywhere on the chain is described by
+    ``validation_detail``; any other exception keeps its message.
+
+    For failures raised by ``parse_helper_reply`` and the helpers' own code.
+    The Agents SDK's ``ModelBehaviorError`` messages can carry the reply
+    without a validation cause; the OpenAI adapter's ``sdk_safe_error``
+    adds the allow-list for those. Only for what we WRITE: the repair round
+    keeps feeding the full validation text back to the model.
+    """
+    detail = validation_detail(exc)
+    return f"{type(exc).__name__}: {detail if detail is not None else exc}"

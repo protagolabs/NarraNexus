@@ -1,8 +1,13 @@
 ---
 code_file: src/narranexus/platform/utils/logging/__init__.py
-last_verified: 2026-10-30
+last_verified: 2026-12-07
 stub: false
 ---
+
+## 2026-12-07 — 公开面加 `setup_stderr_logging`
+
+给不调 `setup_logging`、保留 loguru 默认 stderr 输出的进程用：同样的 sink，只关掉 diagnose（见 `_setup.py.md` 同日条目）。
+docstring 的"每个进程启动时调一次 `setup_logging`"补上这条替代。
 
 ## 2026-10-30 — 公开面加 `log_boundary_violation`
 
