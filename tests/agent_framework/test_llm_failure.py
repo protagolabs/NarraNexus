@@ -16,6 +16,9 @@ from narranexus.platform.agent_framework.llm.failure import (
     mentions_http_status,
     redact_secrets,
 )
+from narranexus.platform.agent_framework.loop.circuit_breaker import classify_agent_error
+from narranexus.platform.schema import ErrorCategory
+from narranexus_plugins.job_module.job_trigger import _is_auth_failure
 
 
 @pytest.mark.parametrize(
@@ -363,5 +366,24 @@ def test_a_status_next_to_a_spaced_or_dangling_hyphen_still_counts(text, code):
     assert mentions_http_status(text, code) is True
 
 
+# A CJK word across the hyphen is not an ASCII id: both matchers keep the
+# status, so the breaker (strict, via ``is_auth_like_error``) and the job
+# module (shared) both file it as an auth failure. ("request failed-401",
+# "401-unauthorized", "error code-403".)
+@pytest.mark.parametrize("text", [
+    "\u8bf7\u6c42\u5931\u8d25-401",
+    "401-\u672a\u6388\u6743",
+    "\u9519\u8bef\u7801-403",
+])
+def test_a_cjk_word_across_a_hyphen_keeps_the_auth_status_everywhere(text):
+    code = 403 if "403" in text else 401
+    assert is_credential_error(text) is True
+    assert mentions_http_status(text, code) is True
+    assert classify_agent_error("RuntimeError", text) == ErrorCategory.AUTH
+    if code == 401:
+        assert _is_auth_failure({"success": False, "error_type": "RuntimeError", "error": text})
+
+
 def test_the_pattern_cache_is_bounded():
-    assert _http_status_pattern.cache_info().maxsize is not None
+    maxsize = _http_status_pattern.cache_info().maxsize
+    assert maxsize is not None and maxsize <= 16

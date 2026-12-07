@@ -8,7 +8,7 @@ stub: false
 
 AUTH 一步读 `is_auth_like_error`，其 401/403 模式原先把逗号分组数字的尾巴（`prompt is 12,401 characters long`）和连字符 id
 （`req-401-9f`）当成状态码：连续 3 次就 PAUSE 并让 owner 换一把好 key；而 Job 层 `_is_auth_failure`（共享谓词）对
-`12,401` 早就不中——这是一处生产文本能触发的真实分歧，现在由 [[failure.py]] 两套匹配器共用逗号 / 连字符边界消除。TRANSIENT
+`12,401` 早就不中——这是一处生产文本能触发的真实分歧，现在由 [[failure.py]] 两套匹配器共用逗号 / 连字符边界消除（连字符只认 ASCII 单词：`请求失败-401` 这类中文词隔着连字符的报文两边仍都判 AUTH）。TRANSIENT
 一步的 `mentions_http_status` 不再把 `trace-503-7` 当 503。`_looks_transient` 统一把小写后的文本交给两种检查（模式本身
 `IGNORECASE`，行为不变）。
 

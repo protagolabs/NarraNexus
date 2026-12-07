@@ -11,7 +11,7 @@ stub: false
 aiohttp 文本、`API Error: N {...}`、google-genai 的 `N UNAUTHENTICATED.`、JSON 的 `"code":N` / `"status": N,`、`HTTP N from the
 provider`、`(N)`、`[N]`、`N:`、`N/`、带空格的 `N - `），对 401/403 三个谓词都必须中、对 429/502/503/504 共享谓词必须中；
 `_NOT_A_STATUS` 是逗号分组计数、连字符 id / 电话号 / 缓存键（`12,N`、`req-N-9f`、`+1-N-555-0100`、`HTTP-N`、`status-N`），
-任何谓词都不能中。中文邻居写成 `\u` 转义。另钉 `_http_status_pattern` 缓存有界。
+任何谓词都不能中。中文词隔着连字符（`请求失败-401` 等）两个谓词都中，熔断器分类与 Job `_is_auth_failure` 都判 AUTH。中文邻居写成 `\u` 转义。另钉 `_http_status_pattern` 缓存有界（`maxsize <= 16`）。
 
 ## 2026-12-03
 

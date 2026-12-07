@@ -59,13 +59,16 @@ _CREDENTIAL_ERROR_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
 # A definite auth status takes precedence over outage wording in the body.
 # Preserve token boundaries so counts and request identifiers are not statuses:
 # not glued to a word character or a dot, not the tail of a comma-grouped
-# number ("12,401 characters" is a count), not hyphen-joined to a word
+# number ("12,401 characters" is a count), not hyphen-joined to an ASCII word
 # ("req-401-9f", "+1-401-555-0100"), not followed by "token(s)". The comma and
-# hyphen rules are the ones ``mentions_http_status`` applies; the rest stays
-# deliberately stricter (no trailing ".", no plural, no "http_401", a CJK
-# neighbour is a word character): callers use this predicate for control flow.
+# hyphen rules are exactly the ones ``mentions_http_status`` applies — the
+# hyphen classes are spelled ASCII so a CJK word across a hyphen ("<CJK>-401")
+# stays a status in both. The rest stays deliberately stricter (no trailing
+# ".", no plural, no "http_401", a CJK character glued directly to the digits
+# is a word character): callers use this predicate for control flow.
 _CREDENTIAL_STATUS_PATTERN = re.compile(
-    r"(?<![\w.])(?<!\d,)(?<!\w-)40[13](?![\w.]|-\w)(?!\s*tokens?\b)", re.IGNORECASE
+    r"(?<![\w.])(?<!\d,)(?<![A-Za-z0-9_]-)40[13](?![\w.]|-[A-Za-z0-9_])(?!\s*tokens?\b)",
+    re.IGNORECASE,
 )
 
 
