@@ -14,6 +14,7 @@ import functools
 import hashlib
 import json
 import re
+import sys
 from contextvars import ContextVar
 from typing import Any, AsyncGenerator, Callable, Optional, Type
 
@@ -188,6 +189,113 @@ def _fence_tolerant_output_schema_cls() -> type:
             raise original
 
     return _FenceTolerantOutputSchema
+
+
+_MAX_LOGGED_VALIDATION_ERRORS = 5
+_LOC_KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,39}")
+
+# The Agents SDK's ModelBehaviorError messages kept verbatim: an ALLOW-list
+# of messages that carry only SDK text or the provider's error payload
+# (checked against every `raise ModelBehaviorError(` in openai-agents
+# 0.19.1). llm_function's blocklist decision reads the first one ("...: <the
+# provider's error>"). Every other ModelBehaviorError message -- several
+# append the model's reply or tool arguments, and a new SDK release can add
+# more -- is omitted (fail closed); one with a validation cause ("Invalid
+# JSON when parsing <reply>") is described through that cause.
+_SDK_MESSAGES_KEPT = (
+    "ChatCompletion response has no choices",
+    "Responses stream ended",
+    "Model did not produce a final response",
+    "Model returned no final output",
+    # Our own redacted renderings, which _try_agents_sdk re-raises as the
+    # same type: no SDK message starts with these.
+    "validation failed at ",
+    "(message omitted)",
+)
+
+
+def _safe_code(code: str) -> str:
+    """A pydantic error code written so no failure classifier reads it as an
+    auth/credential word: ``extra_forbidden`` -> ``extraForbidden``,
+    ``invalid_key`` -> ``invalidKey`` (the classifiers match "forbidden" and
+    "invalid key" as words; a letter glued in front breaks the word). Still
+    one greppable token per code."""
+    head, *rest = code.split("_")
+    return head + "".join(part[:1].upper() + part[1:] for part in rest)
+
+
+def _safe_loc(loc: tuple, code: str) -> str:
+    """A pydantic error location without model-chosen text: integer indices
+    and identifier-shaped field names (<= 40 chars) are kept, any other key
+    (an open-dict key the model chose) becomes ``<key>``, and so does the
+    last segment of an ``extra_forbidden`` error (it is the key the model
+    added). Joined with dots, and a leading index gets a ``<root>`` prefix,
+    so no index stands alone."""
+    parts = [
+        str(p) if isinstance(p, int) or _LOC_KEY.fullmatch(str(p)) else "<key>"
+        for p in loc
+    ]
+    if code == "extra_forbidden" and parts:
+        parts[-1] = "<key>"
+    if not parts or isinstance(loc[0], int):
+        parts.insert(0, "<root>")
+    return ".".join(parts)
+
+
+def safe_error_detail(exc: BaseException) -> str:
+    """The message of a helper failure without model text and without bare
+    numbers (see ``log_safe_error``)."""
+    cause = exc.__cause__
+    validation = exc if isinstance(exc, ValidationError) else (
+        cause if isinstance(cause, ValidationError) else None
+    )
+    if validation is not None:
+        errors = validation.errors(include_url=False, include_input=False, include_context=False)
+        shown = "; ".join(
+            f"{_safe_loc(err['loc'], err['type'])}: {_safe_code(err['type'])}"
+            for err in errors[:_MAX_LOGGED_VALIDATION_ERRORS]
+        )
+        more = " (and more)" if len(errors) > _MAX_LOGGED_VALIDATION_ERRORS else ""
+        return f"validation failed at {shown}{more}"
+    message = str(exc)
+    # Not imported here: if the SDK's exceptions module was never loaded, exc
+    # cannot be one of its errors (and importing agents costs ~0.8s).
+    sdk_exceptions = sys.modules.get("agents.exceptions")
+    if sdk_exceptions is not None and isinstance(exc, sdk_exceptions.ModelBehaviorError):
+        if not message.startswith(_SDK_MESSAGES_KEPT):
+            return "(message omitted)"
+    return message
+
+
+def log_safe_error(exc: BaseException) -> str:
+    """Describe a helper failure for logs, audit rows and raised messages
+    without model text: ``Type: detail``.
+
+    The model's reply carries user content, and two error kinds embed it:
+    pydantic's ``ValidationError`` (``input_value=...``) and the Agents SDK's
+    ``ModelBehaviorError``. A validation failure (including an SDK error with
+    a validation cause, "Invalid JSON when parsing <reply> ...") is described
+    by each error's location (model-chosen keys masked, see ``_safe_loc``)
+    and code (see ``_safe_code``), e.g. ``ValidationError: validation failed
+    at entities.0.name: missing``. Of the other SDK errors only the
+    allow-listed messages in ``_SDK_MESSAGES_KEPT`` are kept; the rest read
+    ``ModelBehaviorError: (message omitted)``. Anything else (transport,
+    HTTP, provider errors) keeps its message.
+
+    The detail never carries a bare count: these strings end up in raised
+    errors that the failure classifiers read, and "401 validation errors"
+    would read as an HTTP status there.
+
+    Only for what we WRITE: the repair round must keep feeding the full
+    validation text back to the model.
+    """
+    return f"{type(exc).__name__}: {safe_error_detail(exc)}"
+
+
+def reply_len(text: str) -> str:
+    """A log field for a reply's length that no HTTP-status matcher reads
+    as a status (``reply_len_401``, not ``chars=401``)."""
+    return f"reply_len_{len(text)}"
 
 
 def json_repair_note(reason: str) -> str:
@@ -483,21 +591,21 @@ class OpenAIAgentsSDK:
                     logger.info(
                         f"[StructuredFallback] Agents SDK structured output "
                         f"unsupported for provider={cap_key[0]} model={model_name}; "
-                        f"blocklisted, using fallback henceforth: {e}"
+                        f"blocklisted, using fallback henceforth: {log_safe_error(e)}"
                     )
                     await _audit_framework_downgrade(
                         "agents_sdk_blocklisted",
                         {
                             "base_url": cap_key[0],
                             "model": model_name,
-                            "error": str(e)[:500],
+                            "error": log_safe_error(e)[:500],
                         },
                     )
                 else:
                     logger.info(
                         f"[StructuredFallback] Agents SDK attempt failed for "
                         f"model={model_name} (transient/other — NOT blocklisted, "
-                        f"will retry SDK next call): {e}"
+                        f"will retry SDK next call): {log_safe_error(e)}"
                     )
 
         # Fallback: direct chat completion + manual JSON parsing
@@ -664,7 +772,24 @@ class OpenAIAgentsSDK:
             model_settings=settings,
         )
 
-        return await Runner.run(agent, user_input)
+        from agents.exceptions import ModelBehaviorError
+
+        try:
+            return await Runner.run(agent, user_input)
+        except ModelBehaviorError as exc:
+            # The SDK's messages (and the chained pydantic error) can embed
+            # the model's reply, and both the [TIMED] wrapper and
+            # llm_function log this exception. Anything but an allow-listed
+            # message is re-raised as the same type with the redacted
+            # message; allow-listed ones are re-raised untouched, so the
+            # blocklist decision that reads the provider's "no choices"
+            # payload is unchanged.
+            detail = safe_error_detail(exc)
+            if detail == str(exc) and not isinstance(exc.__cause__, ValidationError):
+                raise
+        # Raised after the except block has ended, so the original exception
+        # (and the reply it carries) is neither __cause__ nor __context__.
+        raise ModelBehaviorError(detail)
 
     async def _fallback_chat_completion(
         self, client: AsyncOpenAI, model_name: str,
@@ -867,25 +992,35 @@ class OpenAIAgentsSDK:
         # guarantees JSON, but providers like DeepSeek-V3 still wrap
         # their json_object response in ```json fences, so the lenient
         # parse stays useful.
+        failure: Optional[str] = None
         try:
             parsed = parse_helper_reply(raw_content, output_type)
         except ValidationError as e:
+            reason = log_safe_error(e)
             logger.warning(
                 f"[StructuredFallback] schema validation failed via "
-                f"{chosen_level} on {model_name}: {e!r} head={raw_content[:200]!r}"
+                f"{chosen_level} on {model_name}: {reason} {reply_len(raw_content)}"
             )
-            raise
+            failure = (
+                f"Schema validation failed (level={chosen_level}, "
+                f"model={model_name}): {reason}"
+            )
         except ValueError as e:
             # e is NO_JSON_REASON or NO_FIELDS_REASON (no model text): keep
             # it so "no JSON" and "JSON without the expected fields" differ.
             logger.warning(
                 f"[StructuredFallback] could not extract JSON via {chosen_level} "
-                f"from {model_name} ({e}): head={raw_content[:200]!r}"
+                f"from {model_name} ({e}): {reply_len(raw_content)}"
             )
-            raise ValueError(
+            failure = (
                 f"Could not extract JSON from LLM response ({e}; level={chosen_level}, "
-                f"model={model_name}): {raw_content[:200]}"
+                f"model={model_name})"
             )
+        if failure is not None:
+            # Raised after the except block has ended: the pydantic error
+            # (its text and traceback carry the reply) is neither __cause__
+            # nor __context__. Callers log what they catch.
+            raise ValueError(failure)
         # Stash the chosen level on the contextvar so callers / tests can
         # introspect (currently mostly used by logging-aware timed() tags).
         existing = _last_llm_call_info.get() or {}

@@ -36,6 +36,8 @@ from narranexus.platform.agent_framework.adapters.openai_agents import (
     _ParsedResult,
     _last_llm_call_info,
     json_repair_note,
+    log_safe_error,
+    reply_len,
 )
 from narranexus.platform.agent_framework.llm.helper_reply import parse_helper_reply
 from narranexus.platform.settings import settings
@@ -241,7 +243,11 @@ class AnthropicHelperSDK:
         # whenever a complex nested schema came back wrapped in prose.
         attempts = max(1, settings.helper_json_repair_attempts)
         messages: list[dict] = [{"role": "user", "content": user_input}]
+        # last_reason goes back to the MODEL in the repair round (full
+        # validation text); log_reason is what we write to logs and raise
+        # with, and carries no reply text.
         last_reason = ""
+        log_reason = ""
         raw_content = ""
         resp = None
         for attempt in range(1, attempts + 1):
@@ -250,8 +256,9 @@ class AnthropicHelperSDK:
                 parsed = parse_helper_reply(raw_content, output_type)
             except ValidationError as e:
                 last_reason = f"schema validation failed: {e}"
+                log_reason = f"schema validation failed: {log_safe_error(e)}"
             except ValueError as e:
-                last_reason = str(e)
+                last_reason = log_reason = str(e)
             else:
                 _last_llm_call_info.set(
                     {"model": model_name, "structured": "anthropic_prompt"}
@@ -259,7 +266,7 @@ class AnthropicHelperSDK:
                 return _ParsedResult(parsed, raw_content, resp)
             logger.warning(
                 f"[AnthropicHelper] {model_name} attempt {attempt}/{attempts}: "
-                f"{last_reason}; head={raw_content[:200]!r}"
+                f"{log_reason}; {reply_len(raw_content)}"
             )
             if attempt < attempts:
                 # raw_content is the joined text blocks; when the model emitted
@@ -277,8 +284,7 @@ class AnthropicHelperSDK:
 
         raise ValueError(
             f"Anthropic helper did not return schema-valid JSON after "
-            f"{attempts} attempts (model={model_name}): {last_reason}; "
-            f"last head={raw_content[:200]}"
+            f"{attempts}x tries (model={model_name}): {log_reason}"
         )
 
     @timed("llm.anthropic_helper.llm_stream", slow_threshold_ms=10000)

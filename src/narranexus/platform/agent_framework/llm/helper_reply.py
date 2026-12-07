@@ -230,7 +230,13 @@ def _as_model_object(candidate: str, value: Any) -> tuple[str, Any]:
     return candidate, value
 
 
-def multiple_field_candidates_line(output_type: Any, count: int, distinct: int) -> str:
+def _canonical(value: Any) -> str:
+    """A parsed JSON value as a canonical string (sorted keys), so equal
+    values compare equal whatever their key order or spacing."""
+    return json.dumps(value, sort_keys=True)
+
+
+def _multiple_field_candidates_line(output_type: Any, count: int, distinct: int) -> str:
     """The observation line, without reply text; counts are glued with "_"
     (``count_401``) so no HTTP-status matcher reads them as a status."""
     name = getattr(output_type, "__name__", output_type)
@@ -246,11 +252,11 @@ def _log_multiple_field_candidates(output_type: Any, values: list[Any]) -> None:
     goes to DEBUG; only different field-naming objects (``distinct_2+``)
     are worth a WARNING."""
     try:
-        distinct = len({json.dumps(v, sort_keys=True) for v in values})
+        distinct = len({_canonical(v) for v in values})
     except (ValueError, RecursionError, TypeError):
         # Log-only: never let the observation break a helper call.
         distinct = len(values)
-    line = multiple_field_candidates_line(output_type, len(values), distinct)
+    line = _multiple_field_candidates_line(output_type, len(values), distinct)
     if distinct > 1:
         logger.warning(line)
     else:

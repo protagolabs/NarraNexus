@@ -4,6 +4,11 @@ last_verified: 2026-12-07
 stub: false
 ---
 
+## 2026-12-06 — 需求提取失败日志不记模型回复
+
+取不到 JSON 时的 WARNING 原来带回复前 100 字（模型读的是租户上传的 SKILL.md，回复可能复述其中内容），现在只记
+原因常量和回复长度（`found no answer (<原因>): reply_len_N`，用 [[openai_agents]] 的共享 `reply_len()`，长度写法让状态码匹配器读不出来）。
+
 ## 2026-12-06 — 需求提取的回复解析改用共享策略
 
 `_extract_requirements_via_llm` 原来用贪婪正则 `\{.*\}` 取首 `{` 到末 `}` 再 `json.loads`。回复被 256 token 上限截断、

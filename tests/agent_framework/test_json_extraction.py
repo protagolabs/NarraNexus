@@ -880,7 +880,7 @@ def test_the_logged_counts_are_never_read_as_an_http_status(n):
         mentions_http_status,
     )
 
-    line = helper_reply.multiple_field_candidates_line(PersonaOutput, n, n)
+    line = helper_reply._multiple_field_candidates_line(PersonaOutput, n, n)
     assert line.endswith(f"count_{n} distinct_{n}")
     assert not is_credential_error(line)
     assert not mentions_http_status(line, 401, 403, 429, 502, 503, 504)
@@ -973,10 +973,11 @@ def test_the_documented_regressions_split_five_sixteen_six():
 def test_the_distinct_count_never_breaks_a_helper_call(monkeypatch, helper_log):
     """The canonicalisation is log-only: if it fails, the line counts
     candidates instead and the answer is still returned."""
-    def broken_dumps(*args, **kwargs):
+    def broken(value):
         raise ValueError("cannot canonicalise")
 
-    monkeypatch.setattr(helper_reply.json, "dumps", broken_dumps)
+    # Patch only this module's helper, never the stdlib json module itself.
+    monkeypatch.setattr(helper_reply, "_canonical", broken)
     assert parse_helper_reply(_PERSONA + _PERSONA, PersonaOutput) == PersonaOutput.model_validate_json(_PERSONA)
     (line,) = _marker_lines(helper_log, "WARNING")
     assert line.rstrip().endswith("count_2 distinct_2")

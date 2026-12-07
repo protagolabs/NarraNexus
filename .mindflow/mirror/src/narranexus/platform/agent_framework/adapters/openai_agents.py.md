@@ -4,6 +4,85 @@ last_verified: 2026-12-07
 stub: false
 ---
 
+## 2026-12-06 — helper 失败日志 / 审计 / 异常不带模型回复（`log_safe_error`）
+
+模型回复里是用户内容，原来有三处把它写进日志：
+
+- Agents SDK 首轮失败：`llm_function` 的 INFO 打 `{e}`，而 SDK 的 `ModelBehaviorError` 消息是
+  "Invalid JSON when parsing <整段回复> …"；更隐蔽的是外层 `timed("llm.helper.api_agents_sdk")` 用
+  `logger.exception` 记这个异常**连同 traceback**（含链上的 pydantic 错误）。每次首轮校验失败都把整段回复落盘。
+- 阶梯取不到 JSON：WARNING 和抛出的 `ValueError` 都带回复前 200 字。
+- 阶梯校验失败：WARNING 打 `{e!r} head=<前 200 字>`，然后原样 re-raise pydantic 的 `ValidationError`
+  （其文本带 `input_value=`），调用方再记一遍。
+
+新增 `log_safe_error(exc)` = `类型: safe_error_detail(exc)`：
+
+- `ValidationError`（或以它为 cause 的异常，含 SDK 的 "Invalid JSON when parsing …"）→ `validation failed at
+  <位置>: <错误码>; …`（前 5 条，超出写 `(and more)`）。位置里整数下标保留，标识符形状（≤40 字符）的字段名保留，
+  其它键——开放 dict 下模型自己起的键——写成 `<key>`；`extra_forbidden` 错误的最后一段一律写 `<key>`（那就是模型加的
+  键，哪怕形如标识符）；以下标开头的位置加 `<root>.` 前缀。错误码写成驼峰（`extra_forbidden` → `extraForbidden`、
+  `invalid_key` → `invalidKey`、`int_parsing` → `intParsing`）：分类器把 "forbidden"、"invalid key" 当成独立单词匹配，
+  原样写会让 `extra_forbidden` 被读成认证类错误、`invalid_key` 被读成凭据错误；前面粘一个字母就不再是那个单词，
+  每个码仍是一个可 grep 的词。测试对 pydantic 的全部错误码逐一断言渲染结果不被 `is_credential_error` /
+  `is_auth_like_error` / `mentions_http_status` / 熔断器读成认证、凭据或状态码。
+- SDK 的 `ModelBehaviorError`：**白名单、失败即关闭**。逐一核对 openai-agents 0.19.1 里每个
+  `raise ModelBehaviorError(`，SDK 消息里只原样保留四种只含 SDK 文字或 provider 错误体的（白名单里另有我们自己的两种脱敏写法
+  `validation failed at …` / `(message omitted)`，供 `_try_agents_sdk` 重抛后的再次描述原样通过）：`ChatCompletion response has no
+  choices (possible provider error payload): <provider 错误>`、`Responses stream ended …`（终止事件的 status / error）、
+  `Model did not produce a final response!`、`Model returned no final output …`。其余一律写成
+  `ModelBehaviorError: (message omitted)`——已知会把模型回复或工具参数拼在后面的（`Expected a dict, got … for JSON: …`、
+  `Could not find key … in JSON: …`、`Invalid JSON input for tool …`、`Failed to serialize structured tool input …`），
+  以及任何不认识的、SDK 新版本新增或改名的消息（例如 `Invalid JSON input for codex tool: …` 就不在旧的前缀表里）。
+  带校验 cause 的仍按位置 / 错误码描述。provider 错误体是 provider 返回的，不是模型回复（无法从这里证明 provider
+  永远不回显 prompt，如实记下）。`llm_function` 的 blocklist 判断（`_is_response_format_unsupported_error`）读异常消息。`ModelBehaviorError` 里
+  能带上 provider 说 response_format 不支持的文字的，是两条带 provider 错误体的消息："no choices"（Chat Completions 路径，
+  本模块用的就是它）和 `Responses stream ended … error=<provider>`（只在 Responses API 路径出现，本模块走不到）；两条
+  都在白名单里，所以这个判断不受影响（blocklist 测试证明）。API 自身抛出的错误不是 `ModelBehaviorError`，原样不变。
+- 其它异常（网络、HTTP、provider）仍是 `Type: message`。只用 `sys.modules` 判断 SDK 异常类型，不为此导入 `agents`。
+- **不出现裸数字**：这些字符串会进入抛出的异常，失败分类器（`is_credential_error` / `mentions_http_status` /
+  熔断器的 `classify_agent_error`）会读它们；"401 validation errors"、"chars=401" 会被读成 HTTP 状态码，给 owner 发
+  "检查你的 API key"之类的误报（#464/#467 关掉的那一类）。所以错误数不写，回复长度只进日志，并写成
+  `reply_len_401`（下划线粘连，状态匹配器不认）。
+
+落点：
+
+- `_try_agents_sdk` 捕获 `ModelBehaviorError`：消息需要脱敏（或带校验 cause）时，在 except 块里只算出脱敏后的消息，
+  **等 except 块结束后**再抛同类型、脱敏消息的 `ModelBehaviorError`——这样原异常既不是 `__cause__` 也不是
+  `__context__`（`from None` 只会把它藏起来，`__context__` 上仍然挂着带回复的原异常），`[TIMED]` 的 traceback 里也就
+  没有回复；其它消息原样 re-raise。日志 / 审计里不再出现
+  `ValueError: ModelBehaviorError: …` 这种双重类型。
+- `llm_function` 的两条 INFO 与 blocklist 审计行用 `log_safe_error(e)`。
+- 阶梯：取不到 JSON 时日志记原因常量和 `reply_len_N`，抛出的消息只有原因常量、level、model；校验失败日志记
+  `log_safe_error` + `reply_len_N`，并改抛 `ValueError("Schema validation failed …: <摘要>")`
+  （`ValidationError` 本是 `ValueError` 子类，没有调用方专门捕获 `ValidationError`）。两种 `ValueError` 同样在 except
+  块结束后才抛，链上没有 pydantic 错误。[[anthropic_helper]] / [[cli_helper]] 的最终异常本来就在循环之后、except 块之外
+  抛出；skills 只记日志不抛。测试对 SDK 路径、阶梯、两个 Claude helper 断言 `__cause__` 与 `__context__` 都是 None、
+  整条链上都找不到回复里的标记。
+- 给模型的内容不变：[[anthropic_helper]] / [[cli_helper]] 的修复轮仍把完整校验文本交还给模型（CLI 的修复 prompt
+  逐字节不变，测试锁定）。
+
+**不变的行为**（测试证明）：测试覆盖的每种场景里模型调用次数不变——首轮严格校验失败 = SDK 一次 + 阶梯一次；provider 用
+"no choices"错误体说 response_format 不支持时照旧 blocklist，下一次调用只走阶梯（1 次）；阶梯 / 修复轮的重试次数不变。
+
+**变了的一个 blocklist 判断（变好了）**：改动前 SDK 的校验错误消息里带着整段回复，如果回复**本身的文字**里有
+"response_format"（如 `{"n": "the user asked about response_format"}`），首轮校验失败就会让
+`_is_response_format_unsupported_error` 为真，把这个模型的 SDK 结构化输出 blocklist（`_structured_output_blocklist` 是模块级集合，进程剩余的生命周期里一直有效）。现在消息已脱敏，不再出现
+这种误判：照旧 2 次调用、不 blocklist（测试锁定）。除此之外变的只有日志、审计行和抛出异常的文字，以及阶梯校验失败时
+抛出的类型（`ValidationError` 换成它的父类 `ValueError`）。
+
+**已知残留**：
+
+- 开放 dict（`dict[str, …]` 字段或 `extra="allow"`）里形如标识符的键会原样出现在位置里——它是模型起的。目前 15 个
+  helper 输出模型（`llm_function(output_type=…)` 的全部调用点）加 skills 的 `_Requirements` 都没有开放 dict（逐个递归
+  检查字段类型确认）；以后加开放 dict 字段时要重新考虑。
+- 同理，模型如果在开放 dict 里用了一个名叫 `response_format` 的键并且值校验失败，脱敏后的消息里会出现这个词，
+  `_is_response_format_unsupported_error` 仍会因此 blocklist——与改动前一样；当前的输出模型都没有开放 dict，所以触发
+  不到。
+
+测试：`tests/agent_framework/test_helper_failure_logs_no_model_text.py`（回复里放标记，断言任何日志行——包括
+`[TIMED]` 的 traceback——审计行和抛出的消息里都没有它，抛出的异常链上也没有；位置 / 错误码在；回复长度和错误数为 401/403/429/502/503/504
+时抛出的消息不被 `is_credential_error` / `mentions_http_status` / 熔断器分类为认证或瞬时错误；blocklist 与调用次数）。
+
 ## 2026-12-06 — 宽松 JSON 抽取移出本文件，阶梯改用 [[helper_reply]] 的 `parse_helper_reply`
 
 原来的 `_extract_json_from_llm_output` / `_first_balanced_json`（删掉所有 ``` → 贪婪首 `{` 到末 `}` → 失败再取第一个平衡
