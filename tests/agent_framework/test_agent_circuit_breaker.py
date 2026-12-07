@@ -1458,6 +1458,11 @@ _COMMA_AND_HYPHEN_CASES = [
     ("BadRequestError", "request req-401-9f failed validation", ErrorCategory.BUSINESS),
     ("BadRequestError", "request trace-503-7 failed validation", ErrorCategory.BUSINESS),
     ("ValueError", "order-429-refund not found", ErrorCategory.BUSINESS),
+    # A CJK word across the hyphen is not an ASCII id: still a 401 / 403, as
+    # in the job module (same texts in test_job_auth_recovery.py).
+    ("RuntimeError", "\u8bf7\u6c42\u5931\u8d25-401", ErrorCategory.AUTH),
+    ("RuntimeError", "401-\u672a\u6388\u6743", ErrorCategory.AUTH),
+    ("RuntimeError", "\u9519\u8bef\u7801-403", ErrorCategory.AUTH),
     # A dead key whose message also carries a hyphen-joined 503 id must reach
     # AUTH (pauses), not TRANSIENT (only ever cools).
     ("HTTPStatusError",

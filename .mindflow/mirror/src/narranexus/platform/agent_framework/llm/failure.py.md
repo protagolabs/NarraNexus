@@ -1,8 +1,29 @@
 ---
 code_file: src/narranexus/platform/agent_framework/llm/failure.py
-last_verified: 2026-12-06
+last_verified: 2026-12-07
 stub: false
 ---
+
+## 2026-12-07 — 共用边界提成模块常量（PR #467 review I1 / m2）
+
+12-06 那两条边界原先在两个正则里各写一遍（严格版显式 `[A-Za-z0-9_]`、共享版靠 `re.ASCII` 下的 `\w`），「一致」只靠注释。
+#464 正是只改了共享版、漏了严格版，才多出 #467 这一轮。现在两条规则是模块级常量 `_NOT_COMMA_GROUPED`、
+`_NOT_HYPHEN_JOINED_BEFORE`、`_NOT_HYPHEN_JOINED_AFTER`（字符类 `_ASCII_WORD_CHAR`），两个正则引用同一份源文本，新增边界规则
+天然同时进两边。严格版改写成 `re.VERBOSE`，一行一个 lookaround 带注释；全局 flag 不变（`IGNORECASE`，**不加 `re.ASCII`**——
+首尾的 `(?<![\w.])` / `(?![\w.])` 故意是 Unicode，紧挨中文的 401 不算状态码）。共享版里常量只进第一个分支；`http_` /
+`status_` 分支前一个字符是 `_`，两条后顾在那里本来就不可能命中，所以放不放进去行为都一样（变异核实过）——放在第一分支是为了
+读起来不误导。
+
+字符类写成 `(?-i:[A-Za-z0-9_])`：严格版是 IGNORECASE 且非 ASCII，裸 `[A-Za-z]` 会经大小写折叠吃进 U+017F（ſ）和 U+212A（K），
+让 `ſ-401` 在严格版不算、共享版算。局部 `-i` 只作用于这个类，`(?!\s*tokens?\b)` 仍要 IGNORECASE（`403 Tokens`）。Python 接受
+后顾里的局部 flag，宽度仍固定。
+
+行为：与上一版逐条对照两张测试表加 2 万条随机串（数字 / 连字符 / 逗号 / 点 / 下划线 / 字母 / 中文 / 两个折叠字符），结论只在
+含这两个折叠字符的串上变化，且都是严格版由 False 变 True、与共享版对齐。
+
+锁：`test_llm_failure.py` 的 `test_both_matchers_agree_across_a_non_ascii_hyphen_neighbour`（中文词与两个折叠字符隔着连字符，
+两个谓词都中）；熔断器 / Job 两侧的同一批中文连字符文本分别在 `test_agent_circuit_breaker.py` 的 `_COMMA_AND_HYPHEN_CASES` 与
+`test_job_auth_recovery.py` 的 `test_is_auth_failure_keeps_a_401_across_a_cjk_hyphen`。
 
 ## 2026-12-06 — 逗号分组尾巴与连字符 id 都不算状态码（两套匹配器共用这两条边界）
 
@@ -22,7 +43,7 @@ stub: false
 
 锁：`test_llm_failure.py` 的 `_REAL_STATUS_RENDERINGS` 正例表（401/403 三个谓词都中，429/502/503/504 共享谓词中）与
 `_NOT_A_STATUS` 反例表、`test_a_status_next_to_a_spaced_or_dangling_hyphen_still_counts`、
-`test_a_cjk_word_across_a_hyphen_keeps_the_auth_status_everywhere`、`test_the_pattern_cache_is_bounded`（`maxsize <= 16`）。
+`test_the_pattern_cache_is_bounded`（`maxsize <= 16`）；中文连字符用例见 12-07 条目。
 
 ## 2026-12-03 — `mentions_http_status` 与 AND 组里的 `HttpStatus`
 

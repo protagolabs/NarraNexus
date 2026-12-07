@@ -16,9 +16,6 @@ from narranexus.platform.agent_framework.llm.failure import (
     mentions_http_status,
     redact_secrets,
 )
-from narranexus.platform.agent_framework.loop.circuit_breaker import classify_agent_error
-from narranexus.platform.schema import ErrorCategory
-from narranexus_plugins.job_module.job_trigger import _is_auth_failure
 
 
 @pytest.mark.parametrize(
@@ -366,22 +363,26 @@ def test_a_status_next_to_a_spaced_or_dangling_hyphen_still_counts(text, code):
     assert mentions_http_status(text, code) is True
 
 
-# A CJK word across the hyphen is not an ASCII id: both matchers keep the
-# status, so the breaker (strict, via ``is_auth_like_error``) and the job
-# module (shared) both file it as an auth failure. ("request failed-401",
-# "401-unauthorized", "error code-403".)
+# Both matchers build their comma / hyphen boundaries from the same constants,
+# so they must agree on every input those boundaries decide. A CJK word across
+# the hyphen is not an ASCII id ("request failed-401", "401-unauthorized",
+# "error code-403"). U+017F and U+212A case-fold to "s" / "k": the strict
+# pattern is IGNORECASE without re.ASCII, so a bare ``[A-Za-z]`` class there
+# would take them for ASCII letters while the shared (re.ASCII) matcher does
+# not. The breaker and job sides of the CJK cases live in their own suites.
 @pytest.mark.parametrize("text", [
     "\u8bf7\u6c42\u5931\u8d25-401",
     "401-\u672a\u6388\u6743",
     "\u9519\u8bef\u7801-403",
+    "\u017f-401",
+    "401-\u017f",
+    "\u212a-403",
+    "403-\u212a",
 ])
-def test_a_cjk_word_across_a_hyphen_keeps_the_auth_status_everywhere(text):
+def test_both_matchers_agree_across_a_non_ascii_hyphen_neighbour(text):
     code = 403 if "403" in text else 401
     assert is_credential_error(text) is True
     assert mentions_http_status(text, code) is True
-    assert classify_agent_error("RuntimeError", text) == ErrorCategory.AUTH
-    if code == 401:
-        assert _is_auth_failure({"success": False, "error_type": "RuntimeError", "error": text})
 
 
 def test_the_pattern_cache_is_bounded():
