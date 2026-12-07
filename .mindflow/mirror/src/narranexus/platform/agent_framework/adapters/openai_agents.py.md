@@ -31,10 +31,11 @@ trace。两步拆成两个函数、调用点写成两行，是为了让"这里�
 - **为什么不在模块导入期做**：本文件所有 `from agents import` 都是调用期导入（整个包导入约 0.8s）；
   `agents` 只有在 `Runner.run` 时才产生 trace，而本文件是 app 里唯一 import `agents` 的模块、
   `_try_agents_sdk` 是唯一调用 `Runner.run` 的地方，所以在这里控制就够了。
-  `tests/agent_framework/test_helper_sdk_tracing_disabled.py` 用 AST 扫仓库根下所有 `*.py`（`src/`、`backend/`、
-  `packages/`、`plugins/`、`scripts/`、`templates/`、`examples/`、`distributions/`、根 `conftest.py` 等；跳过隐藏目录和
-  名为 `tests` / `node_modules` / `__pycache__` / `target` / `build` / `dist` 的目录）钉住"只有本文件 import
-  `agents`"，新增第二个 importer 即红；静态 import 和字符串字面量的 `importlib.import_module("agents…")` /
+  `tests/agent_framework/test_helper_sdk_tracing_disabled.py` 用 AST 扫所有 git 跟踪的 `*.py`（`git ls-files`，
+  去掉路径里含 `tests` 目录的；即 `src/`、`backend/`、`packages/`、`plugins/`、`scripts/`、`templates/`、`examples/`、
+  `distributions/`、根 `conftest.py` 等；git 忽略的本地目录不算；不在 git checkout 里时跳过，与
+  `tests/backend/test_plugins_extra_lockstep.py` 相同；按 `utf-8-sig` 读，带 BOM 的文件也能解析）钉住"只有本文件
+  import `agents`"，新增第二个 importer（`git add` 之后）即红；静态 import 和字符串字面量的 `importlib.import_module("agents…")` /
   `__import__("agents…")` 都算，解析不了的文件带文件名直接 fail。`scripts/spikes/smoke_gpt54_models.py` 走的是
   本适配器、不直接 import `agents`，所以同样受这里的开关保护。它看不到：运行期拼出来的模块名、运行期才安装的
   第三方插件。这类模块若在第一次 helper 调用之前跑 SDK，导出的是它自己那次 run 的内容（不是 helper 的）；
@@ -52,8 +53,11 @@ processor 自己的队列（`force_flush()`）——provider 层的 `flush_trace
 跑真实 `llm_function`（成功、provider 400 两种），断言零分发、零入队、零导出、零外连、全局 trace 为 no-op；
 processor 已摘掉（手动把开关打开再建 trace：有真实 span，但零入队、零导出）；两次调用间重新打开会被撤销；
 `Runner.run` 收到的 RunConfig 关 trace；对照组绕过两步开关时，确实有分发、有入队，记录器收到含 prompt /
-输入 / 输出的上传。原先两个测试文件里 `provider.set_disabled(True)` 的 fixture 已删除（它们会掩盖这个问题，且
-teardown 会把 manual 开关恢复成旧值）。
+输入 / 输出的上传。`test_helper_sdk_fenced_reply.py` / `test_json_extraction.py` 里原先调
+`provider.set_disabled(True)`、teardown 再恢复旧值的 fixture（会掩盖这个问题，恢复旧值还可能把 tracing 重新打开），
+已由 #469（f95c72de6）删除，改为 `tests/conftest.py` 全局设 `OPENAI_AGENTS_DISABLE_TRACING=1`。本文件的测试不依赖
+这个环境变量：fixture 里删掉它并重建 SDK 的 provider / exporter / processor，结束时由 monkeypatch 原样恢复。
+
 ## 2026-12-07 — 通用的失败描述搬到 [[helper_reply]]；白名单加防漂移测试
 
 `log_safe_error` / `reply_len` 以及位置 / 错误码渲染搬到 [[helper_reply]]（规则只留一份）；本文件只留 SDK 专属的部分：

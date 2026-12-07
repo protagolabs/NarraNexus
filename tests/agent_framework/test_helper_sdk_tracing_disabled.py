@@ -28,8 +28,8 @@ from __future__ import annotations
 
 import ast
 import json
-import os
 import socket
+import subprocess
 import warnings
 from pathlib import Path
 from typing import Any
@@ -381,20 +381,26 @@ def test_import_scan_sees_static_and_literal_dynamic_imports():
     assert not any(_imports_agents(ast.parse(src)) for src in misses)
 
 
-# Directory names never descended into: test trees, and local tool / build
-# output (hidden dirs such as .venv/.git/.worktrees, node_modules, Rust
-# target/, Python build/ and dist/) that can hold copies of the package.
-_SKIP_DIRS = {"tests", "node_modules", "__pycache__", "target", "build", "dist"}
+def _python_sources() -> list[Path]:
+    """Git-tracked ``*.py`` files outside any ``tests`` directory.
 
-
-def _python_sources():
-    for dirpath, dirnames, filenames in os.walk(REPO_ROOT):
-        dirnames[:] = sorted(
-            d for d in dirnames if not d.startswith(".") and d not in _SKIP_DIRS
-        )
-        for name in sorted(filenames):
-            if name.endswith(".py"):
-                yield Path(dirpath) / name
+    Tracked files only, so git-ignored local trees (virtualenvs under any
+    name, a cloned SDK source, ``.worktrees``, notebooks) never count. Same
+    approach and same fallback as ``tests/backend/test_plugins_extra_lockstep.py``:
+    outside a git checkout (an sdist / packaged test run) the scan is skipped.
+    A new file counts once it is ``git add``-ed (always true in CI)."""
+    try:
+        listed = subprocess.run(
+            ["git", "-C", str(REPO_ROOT), "ls-files", "-z", "--", "*.py"],
+            capture_output=True, text=True, check=True,
+        ).stdout
+    except (OSError, subprocess.CalledProcessError):
+        pytest.skip("not a git checkout; cannot enumerate tracked files")
+    return [
+        REPO_ROOT / rel
+        for rel in sorted(listed.split("\0"))
+        if rel and "tests" not in Path(rel).parts
+    ]
 
 
 def test_the_adapter_is_the_only_app_module_importing_the_sdk():
@@ -402,11 +408,11 @@ def test_the_adapter_is_the_only_app_module_importing_the_sdk():
     that imports ``agents``. A second importer could call ``Runner.run`` (or
     register a processor) without going through ``_disable_agents_sdk_tracing``.
 
-    Scope: every ``*.py`` under the repository root (src/, backend/,
-    packages/, plugins/, scripts/, templates/, examples/, distributions/, the
-    root conftest.py ...), except directories named in ``_SKIP_DIRS`` and
-    hidden directories. Spikes such as ``scripts/spikes/smoke_gpt54_models.py``
-    import the adapter, not ``agents``, so they go through the switch.
+    Scope: every git-tracked ``*.py`` outside a ``tests`` directory (src/,
+    backend/, packages/, plugins/, scripts/, templates/, examples/,
+    distributions/, the root conftest.py ...). Spikes such as
+    ``scripts/spikes/smoke_gpt54_models.py`` import the adapter, not
+    ``agents``, so they go through the switch.
 
     Not seen: module names built at runtime, and third-party plugins installed
     at runtime. Such a module could run the SDK before the first helper call
@@ -420,7 +426,7 @@ def test_the_adapter_is_the_only_app_module_importing_the_sdk():
         try:
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", SyntaxWarning)
-                tree = ast.parse(path.read_text(encoding="utf-8"))
+                tree = ast.parse(path.read_text(encoding="utf-8-sig"))
         except (SyntaxError, UnicodeDecodeError) as exc:
             pytest.fail(f"{rel}: cannot parse for the import scan ({type(exc).__name__}: {exc})")
         if _imports_agents(tree):
