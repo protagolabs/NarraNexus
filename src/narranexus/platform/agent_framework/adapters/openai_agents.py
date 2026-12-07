@@ -85,6 +85,40 @@ def get_last_llm_call_info() -> Optional[dict]:
     return _last_llm_call_info.get()
 
 
+# ── Agents SDK tracing: never export ─────────────────────────────────────
+#
+# The Agents SDK traces every ``Runner.run`` by default and, whenever the
+# process has a non-empty ``OPENAI_API_KEY``, a background exporter uploads
+# the spans (system prompt, user input, model output, the serving provider's
+# base_url) to OpenAI's trace ingest endpoint -- whichever provider actually
+# served the call, and also when that call failed. Helper calls carry user
+# content to the user's chosen provider only, so tracing is switched off in
+# code here rather than left to the deployment environment.
+#
+# This module is the only place in the app that imports ``agents`` (and
+# ``Runner.run`` is its only trace-producing call), so this is the one place
+# tracing is controlled. ``_untraced_run_config`` runs before every
+# ``Runner.run``: it empties the global processor list (the default OpenAI
+# exporter included) and sets the global disabled flag, each time, so anything
+# that re-enabled tracing in between is undone before the next run; the
+# returned RunConfig additionally disables tracing for that run alone. The
+# manual flag only ever turns tracing off, so an operator who also sets
+# ``OPENAI_AGENTS_DISABLE_TRACING`` gets the same result.
+
+def _untraced_run_config() -> Any:
+    """Disable Agents SDK tracing globally and return a RunConfig that also
+    disables it for the run it is passed to.
+
+    Function-level import, like every other ``agents`` import in this file
+    (importing the package costs ~0.8s per process).
+    """
+    from agents import RunConfig, set_trace_processors, set_tracing_disabled
+
+    set_trace_processors([])
+    set_tracing_disabled(True)
+    return RunConfig(tracing_disabled=True, trace_include_sensitive_data=False)
+
+
 # ── Agents SDK first pass: tolerate one surrounding code fence ───────────
 #
 # The Agents SDK validates the model's reply text as-is. Some models wrap an
@@ -154,10 +188,10 @@ def _fence_tolerant_output_schema_cls() -> type:
     complete JSON document; if that also fails (the SDK then sets the same
     span error again), the ORIGINAL exception is raised, so a failure has the
     same type, message and cause as without this hook. When the second
-    validation SUCCEEDS, the span error the SDK attached on the first failed
-    validation ("Invalid JSON provided") stays on the span -- the SDK has no
-    public API to clear it -- so a recovered call still looks failed in
-    exported traces. Every recovery logs one INFO line (marker
+    validation SUCCEEDS, the span error the SDK sets on the first failed
+    validation ("Invalid JSON provided") cannot be cleared through a public
+    API; it has no effect because runs are untraced (``_untraced_run_config``),
+    so the span is a no-op and nothing is exported. Every recovery logs one INFO line (marker
     ``fence_stripped``, output type, which fences) with no model text, so the
     recovery rate stays countable in long-lived processes. Built on
     first use: importing ``agents`` at module import costs ~0.8s in every
@@ -664,7 +698,9 @@ class OpenAIAgentsSDK:
             model_settings=settings,
         )
 
-        return await Runner.run(agent, user_input)
+        return await Runner.run(
+            agent, user_input, run_config=_untraced_run_config()
+        )
 
     async def _fallback_chat_completion(
         self, client: AsyncOpenAI, model_name: str,
