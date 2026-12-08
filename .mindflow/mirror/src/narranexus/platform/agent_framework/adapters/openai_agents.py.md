@@ -8,12 +8,16 @@ stub: false
 
 原来 `_sdk_safe_detail` 靠消息前缀认出 `_try_agents_sdk` 重抛的脱敏异常（`_OWN_REDACTED_PREFIXES`：`validation failed at ` /
 `(message omitted)`）。这是内容特征不是来源：SDK 将来若有一条消息恰好以这两串开头、后面拼回复，也会原样放行——白名单里
-唯一 fail-open 的判断。现在 `_try_agents_sdk` 在抛出的 `ModelBehaviorError` 实例上设属性 `_nx_redacted = True`（常量
+唯一 fail-open 的判断：链上没有校验错误时，任何以这两串**开头**的 SDK 消息既会在描述时原样保留，也会被 `_try_agents_sdk`
+原样 re-raise（连同它的整条链）。现在 `_try_agents_sdk` 在抛出的 `ModelBehaviorError` 实例上设属性 `_nx_redacted = True`（常量
 `_REDACTED_MARK`），`_sdk_safe_detail` 只认 `_SDK_MESSAGES_KEPT` 前缀**或**这个标记；`_OWN_REDACTED_PREFIXES` 删除。
-不用子类：日志写的是 `type(exc).__name__`，调用方也读类型名。原样 re-raise 的条件也改成显式的"链上没有校验错误且消息在
-`_SDK_MESSAGES_KEPT` 里"（原来是"脱敏结果等于原消息"，在 SDK 消息恰好等于 `(message omitted)` 时也会原样 re-raise）。
-测试：形如我们写法的未标记 SDK 消息（`validation failed at n: <回复>`、`(message omitted) <回复>`）被写成 `(message omitted)`；
-`_try_agents_sdk` 真正抛出的异常（校验渲染与 omission 两种）再被 `sdk_safe_error` 描述时消息不变。
+不用子类：日志写类型名（`sdk_safe_error` 的 `类型: 细节`、`[TIMED]` 的 traceback），子类会改掉这些日志行。原样 re-raise 的条件也改成显式的"链上没有校验错误且消息在
+`_SDK_MESSAGES_KEPT` 里"（原来是"脱敏结果等于原消息"，等价于上面那条前缀规则）。
+测试：形如我们写法的未标记 SDK 消息（`validation failed at n: <回复>`、`(message omitted) <回复>`）被写成 `(message omitted)`
+（`test_other_sdk_messages_are_omitted`）；`_try_agents_sdk` 真正抛出的校验渲染异常再被 `sdk_safe_error` 描述时消息不变
+（`test_own_redacted_errors_keep_their_message_when_described_again`）；白名单里的每条消息，只要校验错误挂在链上（直接
+cause、cause 的 cause、只在 `__context__` 上三种），抛出的都是新的脱敏异常、链上干净
+（`test_allow_listed_sdk_error_with_a_validation_error_on_its_chain_is_not_reraised`，守的是 re-raise 条件里"链上没有校验错误"那一半）。
 
 ## 2026-12-07 — Agents SDK tracing 在代码里关掉：`_disable_agents_sdk_tracing` + `_untraced_run_config`
 
@@ -129,8 +133,10 @@ schema 改写，没有用户内容；后者是 provider 的 400 错误体，部�
 落点：
 
 - `_try_agents_sdk` 捕获 `ModelBehaviorError`：只有消息在 `_SDK_MESSAGES_KEPT` 里**且**链上任何位置都没有校验错误时才原样
-  re-raise（re-raise 会带着整条链，而链上的 pydantic 错误会渲染出回复；SDK 消息与我们的渲染恰好相同的情形测试覆盖直接 cause
-  与 cause 的 cause 两种）。其余情况在 except 块里只算出脱敏后的消息，**等 except 块结束后**再抛同类型、脱敏消息、带
+  re-raise（re-raise 会带着整条链，而链上的 pydantic 错误会渲染出回复）。"链上没有校验错误"这一半由
+  `test_allow_listed_sdk_error_with_a_validation_error_on_its_chain_is_not_reraised` 守（白名单消息 × 直接 cause / cause 的 cause /
+  只在 `__context__`）；`test_sdk_error_equal_to_our_rendering_is_not_reraised_with_its_chain`（SDK 消息等于我们的渲染，直接 cause 与
+  cause 的 cause）现在只证明这种消息出来的是脱敏异常、链上干净——它不在白名单里，删掉"链上没有校验错误"那一半它也照样绿。其余情况在 except 块里只算出脱敏后的消息，**等 except 块结束后**再抛同类型、脱敏消息、带
   `_nx_redacted` 标记的 `ModelBehaviorError`——这样原异常既不是 `__cause__` 也不是 `__context__`（`from None` 只会把它藏起来，`__context__` 上仍然
   挂着带回复的原异常），`[TIMED]` 的 traceback 里也就没有回复。日志 / 审计里不再出现 `ValueError: ModelBehaviorError: …`
   这种双重类型。

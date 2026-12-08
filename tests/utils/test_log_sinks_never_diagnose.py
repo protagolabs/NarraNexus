@@ -22,8 +22,13 @@ Two ways a sink gets in, two checks:
   search runner, which must not import the platform's logging package),
   on the process's start path: at import time or in what the ``__main__``
   block calls, not in a function only handed over to run later (a FastAPI
-  lifespan). The backend is imported by uvicorn, so it must do this at
-  import time, before importing the app's own modules.
+  lifespan). Presence on that path is checked, not order: a call placed
+  after the work it should precede (after ``asyncio.run(main())``, at the
+  end of ``main()``), in an ``except`` branch or under ``if False:`` still
+  passes, and calls into other modules or through ``self.x()`` are not
+  followed. The backend is imported by uvicorn, so it must do this at
+  import time, before backend's own imports (the platform package is
+  already imported by then, through the logging package).
   Developer demo blocks are listed by name with the reason. Not seen: a
   ``__main__`` module that imports no loguru itself but reaches it
   through what it imports or hands over to -- the ``xyz_agent_context``
@@ -302,13 +307,16 @@ def test_the_entrypoint_check_rejects_a_main_that_keeps_the_default_handler():
     assert not _replaces_the_default_handler(in_an_uncalled_helper)
 
 
-def test_the_backend_replaces_the_default_handler_before_importing_the_app():
+def test_the_backend_replaces_the_default_handler_before_its_own_imports():
     """The backend is imported by uvicorn (``backend.main:app``), so its
     ``__main__`` block does not run and its setup_logging runs only in the
     lifespan, after every route module is imported and the server has
-    started. setup_stderr_logging must run at import time, before the first
-    import of the app's own modules (the logging package it comes from
-    aside)."""
+    started. setup_stderr_logging must run at import time, as a top-level
+    statement of backend/main.py placed before that file's first other
+    top-level ``from backend...`` / ``from narranexus...`` import. What this
+    does not cover: importing the logging package it comes from already runs
+    narranexus/platform/__init__.py and loads the platform modules that
+    imports, before the call."""
     tree = ast.parse((ROOT / "backend/main.py").read_text(encoding="utf-8"))
     setup_at = next(
         i for i, stmt in enumerate(tree.body)

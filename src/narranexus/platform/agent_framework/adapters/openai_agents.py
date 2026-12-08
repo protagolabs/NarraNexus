@@ -266,7 +266,8 @@ _SDK_MESSAGES_KEPT = (
 # redacted message, so describing it again keeps that message. A mark on the
 # instance, not a message pattern: an SDK message, whatever it starts with,
 # never carries it, so the allow-list above stays the only way an SDK
-# message is kept. Not a subclass: logs and callers read the type name.
+# message is kept. Not a subclass: the logs write the type name
+# (sdk_safe_error's "Type: detail", the [TIMED] traceback).
 _REDACTED_MARK = "_nx_redacted"
 
 

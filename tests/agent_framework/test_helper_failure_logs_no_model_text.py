@@ -712,6 +712,48 @@ async def test_sdk_error_equal_to_our_rendering_is_not_reraised_with_its_chain(m
 
 
 @pytest.mark.usefixtures("_fresh_caches")
+@pytest.mark.parametrize("kept", mod._SDK_MESSAGES_KEPT)
+@pytest.mark.parametrize("link", ["cause", "cause-of-cause", "context"])
+async def test_allow_listed_sdk_error_with_a_validation_error_on_its_chain_is_not_reraised(monkeypatch, kept, link):
+    """An allow-listed SDK message is re-raised untouched only when no
+    validation error is anywhere on its chain: re-raising keeps the chain,
+    and the pydantic error there renders the reply. With one on the chain
+    the raised error is the redacted one, with nothing chained."""
+    import agents
+    from agents.exceptions import ModelBehaviorError
+
+    with pytest.raises(ValidationError) as ve:
+        TypeAdapter(_Count).validate_python({"n": SECRET})
+    assert SECRET in str(ve.value)
+    raised: list[BaseException] = []
+
+    async def fake_run(agent, user_input, **kwargs):  # run_config: the tracing-off config
+        if link == "context":
+            try:
+                raise ve.value
+            except ValidationError:
+                error = ModelBehaviorError(kept)
+                raised.append(error)
+                raise error
+        cause: BaseException = ve.value
+        if link == "cause-of-cause":
+            try:
+                raise RuntimeError("wrapper") from ve.value
+            except RuntimeError as wrapper:
+                cause = wrapper
+        error = ModelBehaviorError(kept)
+        raised.append(error)
+        raise error from cause
+
+    monkeypatch.setattr(agents.Runner, "run", fake_run)
+    with pytest.raises(ModelBehaviorError) as ei:
+        await OpenAIAgentsSDK()._try_agents_sdk(MagicMock(), "m", "i", "in", _Count, None)
+    assert ei.value is not raised[0]
+    assert str(ei.value) == "validation failed at n: intParsing"
+    assert _clean_chain(ei.value)
+
+
+@pytest.mark.usefixtures("_fresh_caches")
 @pytest.mark.parametrize(
     "reply",
     [
@@ -1098,29 +1140,16 @@ def test_a_chain_without_validation_errors_keeps_the_message():
 
 
 @pytest.mark.usefixtures("_fresh_caches")
-@pytest.mark.parametrize(
-    ("sdk_message", "expected"),
-    [
-        pytest.param(None, "validation failed at n: intType", id="validation-rendering"),
-        pytest.param(f"Could not find key response in JSON: {SECRET}", "(message omitted)", id="omission"),
-    ],
-)
-async def test_own_redacted_errors_keep_their_message_when_described_again(monkeypatch, sdk_message, expected):
+async def test_own_redacted_errors_keep_their_message_when_described_again():
     """_try_agents_sdk re-raises its redacted text as a ModelBehaviorError,
     and llm_function describes that error again: the description must keep
-    the redacted text, not blank it."""
-    import agents
+    the redacted text, not blank it (an unmarked SDK message with this text
+    is omitted, see test_other_sdk_messages_are_omitted)."""
     from agents.exceptions import ModelBehaviorError
 
     client = MagicMock()
-    if sdk_message is None:
-        client.chat.completions.create = AsyncMock(side_effect=[_completion(json.dumps({"n": SECRET}))])
-    else:
-        async def fake_run(agent, user_input, **kwargs):  # run_config: the tracing-off config
-            raise ModelBehaviorError(sdk_message)
-
-        monkeypatch.setattr(agents.Runner, "run", fake_run)
+    client.chat.completions.create = AsyncMock(side_effect=[_completion(json.dumps({"n": SECRET}))])
     with pytest.raises(ModelBehaviorError) as ei:
         await OpenAIAgentsSDK()._try_agents_sdk(client, "m", "i", "in", _Count, None)
-    assert str(ei.value) == expected
-    assert sdk_safe_error(ei.value) == f"ModelBehaviorError: {expected}"
+    assert str(ei.value) == "validation failed at n: intType"
+    assert sdk_safe_error(ei.value) == "ModelBehaviorError: validation failed at n: intType"
