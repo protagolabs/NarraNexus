@@ -12,10 +12,19 @@ loguru 在 import 时自己装一个 stderr handler，`diagnose=True`：`logger.
 带着这个 handler。`setup_stderr_logging()` 把它换成同一个 sink、同样默认级别和格式（`logger.add(sys.stderr)` 用的就是
 loguru 默认值，`LOGURU_*` 环境变量照样生效），只关 diagnose——不引入 `setup_logging` 的格式、文件 sink 和换行转义，
 这些进程的输出形状不变。默认 handler 总是移除，替代的那个按 loguru 自己装默认 handler 的条件才加（`sys.stderr` 可用、
-`LOGURU_AUTOINIT` 开着），三种情形都有测试。已经调过 `setup_logging` 的进程里它什么都不做（`_INITIALIZED` 非空），所以不会清掉那边的 sink；
+`LOGURU_AUTOINIT` 开着），三种情形都有测试（web search 子进程那份同样规则的副本跑同一组用例）。这个条件读自 loguru 的私有模块
+`loguru._defaults`（`pyproject.toml` 约束 `loguru>=0.7.3,<1`，`uv.lock` 锁在 0.7.3）：不改成自己读环境变量（那是把 loguru 的布尔解析抄一份），也不改成
+`logger.remove(0)`（id 0 只有在 autoinit 开着时才是默认 handler，否则是进程自己加的第一个 sink）；`autoinit-off` 那条子进程用例
+同时是这个私有面的漂移哨兵——loguru 改名或删掉它，import 失败、子进程非零退出、测试红。已经调过 `setup_logging` 的进程里它什么都不做（`_INITIALIZED` 非空），所以不会清掉那边的 sink；
 两种调用顺序都有测试。`tests/utils/test_log_sinks_never_diagnose.py` 静态要求每个带 `__main__` 且 import loguru 的模块
 调这两个之一，或者内联写 `logger.remove()` 加 `logger.add(..., diagnose=False)`（web search 子进程，它不能 import 本包）；
-开发者手动 demo 按名单豁免并写明理由。
+开发者手动 demo 按名单豁免并写明理由。这个检查只认**启动路径**上的调用：模块顶层语句（含 `__main__` 块）以及它们按名字调用
+的本模块函数（递归）；只被当参数交出去的函数（FastAPI 的 lifespan、回调）不算——它跑得更晚。它只查"在路径上"，不查先后：
+放在 `asyncio.run(main())` 之后、`main()` 末尾、`except` 分支里或 `if False:` 下面的调用都算通过；跨模块调用和 `self.x()` 不跟。
+backend 由 uvicorn 按 `backend.main:app` 导入，`__main__` 块不跑、`setup_logging` 在 lifespan 里，所以它在 import 时先调
+`setup_stderr_logging()`：在 `backend/main.py` 自己后续的 `backend.*` / `narranexus.*` 导入（config、auth、路由……）之前；另有一条
+测试检查这个顺序。平台包不在此列：import 日志包时 `narranexus/platform/__init__.py` 已经执行，它带进来的平台模块（db_factory、
+agent_runtime 等）在这次调用之前就已导入。
 
 ## 2026-10-30（auto-review #429）— JSON 模式不做换行转义
 

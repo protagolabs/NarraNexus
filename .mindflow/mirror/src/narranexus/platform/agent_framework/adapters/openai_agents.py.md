@@ -4,6 +4,21 @@ last_verified: 2026-12-07
 stub: false
 ---
 
+## 2026-12-07（#469 follow-up）— 自己重抛的脱敏异常用实例标记识别，不再按消息前缀
+
+原来 `_sdk_safe_detail` 靠消息前缀认出 `_try_agents_sdk` 重抛的脱敏异常（`_OWN_REDACTED_PREFIXES`：`validation failed at ` /
+`(message omitted)`）。这是内容特征不是来源：SDK 将来若有一条消息恰好以这两串开头、后面拼回复，也会原样放行——白名单里
+唯一 fail-open 的判断：链上没有校验错误时，任何以这两串**开头**的 SDK 消息既会在描述时原样保留，也会被 `_try_agents_sdk`
+原样 re-raise（连同它的整条链）。现在 `_try_agents_sdk` 在抛出的 `ModelBehaviorError` 实例上设属性 `_nx_redacted = True`（常量
+`_REDACTED_MARK`），`_sdk_safe_detail` 只认 `_SDK_MESSAGES_KEPT` 前缀**或**这个标记；`_OWN_REDACTED_PREFIXES` 删除。
+不用子类：日志写类型名（`sdk_safe_error` 的 `类型: 细节`、`[TIMED]` 的 traceback），子类会改掉这些日志行。原样 re-raise 的条件也改成显式的"链上没有校验错误且消息在
+`_SDK_MESSAGES_KEPT` 里"（原来是"脱敏结果等于原消息"，等价于上面那条前缀规则）。
+测试：形如我们写法的未标记 SDK 消息（`validation failed at n: <回复>`、`(message omitted) <回复>`）被写成 `(message omitted)`
+（`test_other_sdk_messages_are_omitted`）；`_try_agents_sdk` 真正抛出的校验渲染异常再被 `sdk_safe_error` 描述时消息不变
+（`test_own_redacted_errors_keep_their_message_when_described_again`）；白名单里的每条消息，只要校验错误挂在链上（直接
+cause、cause 的 cause、只在 `__context__` 上三种），抛出的都是新的脱敏异常、链上干净
+（`test_allow_listed_sdk_error_with_a_validation_error_on_its_chain_is_not_reraised`，守的是 re-raise 条件里"链上没有校验错误"那一半）。
+
 ## 2026-12-07 — Agents SDK tracing 在代码里关掉：`_disable_agents_sdk_tracing` + `_untraced_run_config`
 
 openai-agents 默认给每次 `Runner.run` 建 trace；进程环境里只要有非空 `OPENAI_API_KEY`，后台 exporter 就把
@@ -61,7 +76,7 @@ processor 已摘掉（手动把开关打开再建 trace：有真实 span，但�
 ## 2026-12-07 — 通用的失败描述搬到 [[helper_reply]]；白名单加防漂移测试
 
 `log_safe_error` / `reply_len` 以及位置 / 错误码渲染搬到 [[helper_reply]]（规则只留一份）；本文件只留 SDK 专属的部分：
-`_SDK_MESSAGES_KEPT`（四条 SDK 消息前缀）与 `_OWN_REDACTED_PREFIXES`（我们自己的两种脱敏写法）拆成两个常量，
+`_SDK_MESSAGES_KEPT`（四条 SDK 消息前缀；我们自己的脱敏写法当时另放 `_OWN_REDACTED_PREFIXES`，follow-up 已改成实例标记，见上），
 `_sdk_safe_detail` / `sdk_safe_error` 在通用描述之上加白名单。`tests/agent_framework/test_agents_sdk_compat.py` 断言这四条
 前缀仍是已安装 SDK 里（构造 `ModelBehaviorError` 的源文件中）某个字符串字面量的开头（f-string 只看第一个占位符之前的
 文字）——代码用 `startswith` 匹配，所以只出现在中间不算；SDK 升级改了措辞就红，而不是悄悄掉出白名单、让 blocklist
@@ -99,8 +114,8 @@ schema 改写，没有用户内容；后者是 provider 的 400 错误体，部�
 - 链上没有校验错误的 SDK `ModelBehaviorError`：**白名单、失败即关闭**（`_sdk_safe_detail`）。逐一核对 openai-agents 0.19.1 里每个
   `raise ModelBehaviorError(`，`_SDK_MESSAGES_KEPT` 只收四种只含 SDK 文字或 provider 错误体的消息前缀：`ChatCompletion response
   has no choices (possible provider error payload): <provider 错误>`、`Responses stream ended …`（终止事件的 status / error）、
-  `Model did not produce a final response!`、`Model returned no final output …`。另一个常量 `_OWN_REDACTED_PREFIXES` 收我们自己
-  的两种写法（`validation failed at …` / `(message omitted)`），让 `_try_agents_sdk` 重抛后的异常被再次描述时原样通过。其余一律
+  `Model did not produce a final response!`、`Model returned no final output …`。`_try_agents_sdk` 自己重抛的脱敏异常带实例标记
+  `_nx_redacted`，被再次描述时原样通过（按标记认，不按消息长相认）。其余一律
   写成 `(message omitted)`——已知会把模型回复或工具参数拼在后面的（`Expected a dict, got … for JSON: …`、
   `Could not find key … in JSON: …`、`Invalid JSON input for tool …`、`Failed to serialize structured tool input …`），以及任何
   不认识的、SDK 新版本新增或改名的消息（例如 `Invalid JSON input for codex tool: …` 就不在旧的前缀表里）。provider 错误体是
@@ -117,10 +132,12 @@ schema 改写，没有用户内容；后者是 provider 的 400 错误体，部�
 
 落点：
 
-- `_try_agents_sdk` 捕获 `ModelBehaviorError`：只有消息原样保留**且**链上任何位置都没有校验错误时才原样 re-raise（re-raise
-  会带着整条链，而链上的 pydantic 错误会渲染出回复；SDK 消息与我们的渲染恰好相同这种极不可能的情形也照此处理，测试覆盖
-  直接 cause 与 cause 的 cause 两种）。其余情况在 except 块里只算出脱敏后的消息，**等 except 块结束后**再抛同类型、脱敏消息的
-  `ModelBehaviorError`——这样原异常既不是 `__cause__` 也不是 `__context__`（`from None` 只会把它藏起来，`__context__` 上仍然
+- `_try_agents_sdk` 捕获 `ModelBehaviorError`：只有消息在 `_SDK_MESSAGES_KEPT` 里**且**链上任何位置都没有校验错误时才原样
+  re-raise（re-raise 会带着整条链，而链上的 pydantic 错误会渲染出回复）。"链上没有校验错误"这一半由
+  `test_allow_listed_sdk_error_with_a_validation_error_on_its_chain_is_not_reraised` 守（白名单消息 × 直接 cause / cause 的 cause /
+  只在 `__context__`）；`test_sdk_error_equal_to_our_rendering_is_not_reraised_with_its_chain`（SDK 消息等于我们的渲染，直接 cause 与
+  cause 的 cause）现在只证明这种消息出来的是脱敏异常、链上干净——它不在白名单里，删掉"链上没有校验错误"那一半它也照样绿。其余情况在 except 块里只算出脱敏后的消息，**等 except 块结束后**再抛同类型、脱敏消息、带
+  `_nx_redacted` 标记的 `ModelBehaviorError`——这样原异常既不是 `__cause__` 也不是 `__context__`（`from None` 只会把它藏起来，`__context__` 上仍然
   挂着带回复的原异常），`[TIMED]` 的 traceback 里也就没有回复。日志 / 审计里不再出现 `ValueError: ModelBehaviorError: …`
   这种双重类型。
 - `llm_function` 的两条 INFO（blocklist 命中、瞬时失败）与 blocklist 审计行用 `sdk_safe_error(e)`（`类型: _sdk_safe_detail`）。

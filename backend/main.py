@@ -22,7 +22,17 @@ from fastapi.staticfiles import StaticFiles
 from contextlib import asynccontextmanager
 from loguru import logger
 
-from narranexus.platform.utils.logging import setup_logging
+from narranexus.platform.utils.logging import setup_logging, setup_stderr_logging
+
+# Before backend's own modules (config, auth, routes ...) are imported:
+# loguru's import-time stderr handler shows every frame local in a logged
+# traceback (diagnose=True), and setup_logging only runs later, in the
+# lifespan. Not before the platform package: importing the logging package
+# above already ran narranexus/platform/__init__.py and what it imports
+# (db_factory, agent_runtime, ...). A no-op once setup_logging has run;
+# setup_logging replaces this handler with its own.
+setup_stderr_logging()
+
 from narranexus.platform.utils.db.db_factory import get_db_client, close_db_client
 from backend.config import settings
 from backend.auth import _is_cloud_mode, assert_jwt_secret_safe

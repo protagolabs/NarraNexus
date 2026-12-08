@@ -6,6 +6,18 @@ stub: false
 
 # llm/helper_reply.py — helper 结构化输出的宽松解析（唯一一份策略）
 
+## 2026-12-07（#469 follow-up）— 链上有校验错误时外层消息被丢弃，是有意的（不改）
+
+review 提出：`log_safe_error` 在链上找到 `ValidationError` 时用它的渲染**替换**整条消息，外层异常自己的原因（如
+`Error code: 503 - upstream down`）会丢；建议改成"外层消息 + （校验细节）"。不改，原因：在校验错误之上抛的异常通常会引用它
+（`f"parse failed: {e}"`、SDK 的 "Invalid JSON when parsing <回复>"），那段文字就带着回复；只在 `exc` 本身不是
+`ValidationError` 时拼接也挡不住这种包装。所以只保留外层的类型名。docstring 写明了这个理由；新测试
+`test_an_outer_message_quoting_the_validation_error_is_dropped`（外层消息引用校验错误）与原有两条链深度测试一起，在改成拼接时会红。
+生产调用点（[[anthropic_helper]]、[[cli_helper]]、[[openai_agents]] 阶梯）传的都是 `ValidationError` 本身。
+
+另：开放 dict 护栏解析不出输出类型时（例如模型定义在函数体内，不是模块属性），不再抛裸 `AttributeError`，而是
+`AssertionError`，消息带 `路径:行号`、名字和"把它定义在模块级"；仍然失败，不跳过。
+
 ## 2026-12-07 — 失败描述的通用规则搬到这里（`log_safe_error` / `validation_detail` / `reply_len` / `glued`）
 
 "不带回复、不出裸数字地描述一次 helper 失败"原来实现在 [[openai_agents]] 里，而"数字要粘下划线"这条规则在本文件

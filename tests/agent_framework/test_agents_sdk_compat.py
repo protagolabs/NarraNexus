@@ -102,11 +102,11 @@ def test_allow_listed_model_behavior_messages_still_exist_in_the_installed_sdk()
 
 
 def test_the_allow_list_holds_only_sdk_text():
-    """Our own redacted renderings are kept by a separate constant, so the
-    check above only ever compares SDK wording against the SDK."""
+    """Our own redacted renderings pass by a mark on the exception, not by
+    the allow-list, so the check above only ever compares SDK wording
+    against the SDK."""
     from narranexus.platform.agent_framework.adapters import openai_agents
 
-    assert not set(openai_agents._SDK_MESSAGES_KEPT) & set(openai_agents._OWN_REDACTED_PREFIXES)
     assert all(
         not prefix.startswith(("validation failed", "(message omitted)"))
         for prefix in openai_agents._SDK_MESSAGES_KEPT

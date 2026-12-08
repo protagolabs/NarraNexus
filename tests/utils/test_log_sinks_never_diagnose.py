@@ -19,7 +19,16 @@ Two ways a sink gets in, two checks:
   module with a ``__main__`` block that imports loguru must replace it,
   by calling ``setup_logging`` or ``setup_stderr_logging``, or inline as
   ``logger.remove()`` plus ``logger.add(..., diagnose=False)`` (the web
-  search runner, which must not import the platform's logging package).
+  search runner, which must not import the platform's logging package),
+  on the process's start path: at import time or in what the ``__main__``
+  block calls, not in a function only handed over to run later (a FastAPI
+  lifespan). Presence on that path is checked, not order: a call placed
+  after the work it should precede (after ``asyncio.run(main())``, at the
+  end of ``main()``), in an ``except`` branch or under ``if False:`` still
+  passes, and calls into other modules or through ``self.x()`` are not
+  followed. The backend is imported by uvicorn, so it must do this at
+  import time, before backend's own imports (the platform package is
+  already imported by then, through the logging package).
   Developer demo blocks are listed by name with the reason. Not seen: a
   ``__main__`` module that imports no loguru itself but reaches it
   through what it imports or hands over to -- the ``xyz_agent_context``
@@ -128,9 +137,50 @@ def _imports_loguru(tree: ast.Module) -> bool:
     )
 
 
+_SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
+
+
+def _walk_this_scope(node: ast.AST):
+    """``ast.walk`` that does not enter a nested function, class or lambda."""
+    todo = [node]
+    while todo:
+        current = todo.pop()
+        yield current
+        todo += [child for child in ast.iter_child_nodes(current) if not isinstance(child, _SCOPES)]
+
+
+def _start_path_nodes(tree: ast.Module) -> list[ast.AST]:
+    """The nodes that run when the process starts: the module's top-level
+    statements (its import, and the ``__main__`` block), plus the bodies of
+    the module's functions they call by name, transitively. A function only
+    passed somewhere (a FastAPI lifespan, a callback) is not followed: it
+    runs later, after the imports and the server start it would have to
+    cover."""
+    functions = {
+        node.name: node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    todo: list[ast.AST] = [node for node in tree.body if not isinstance(node, _SCOPES)]
+    followed: set[str] = set()
+    nodes: list[ast.AST] = []
+    while todo:
+        for node in _walk_this_scope(todo.pop()):
+            nodes.append(node)
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id in functions
+                and node.func.id not in followed
+            ):
+                followed.add(node.func.id)
+                todo += [stmt for stmt in functions[node.func.id].body if not isinstance(stmt, _SCOPES)]
+    return nodes
+
+
 def _replaces_the_default_handler(tree: ast.Module) -> bool:
+    """Whether the process replaces loguru's default handler on its start
+    path (``_start_path_nodes``), not merely somewhere in the module."""
     removes = adds_without_locals = False
-    for node in ast.walk(tree):
+    for node in _start_path_nodes(tree):
         if isinstance(node, ast.Call):
             func = node.func
             name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", None)
@@ -209,11 +259,78 @@ def test_the_entrypoint_check_rejects_a_main_that_keeps_the_default_handler():
         if __name__ == "__main__":
             main()
     """))
+    nested_inline = ast.parse(textwrap.dedent("""
+        def _setup():
+            from loguru import logger
+            logger.remove()
+            logger.add(sys.stderr, diagnose=False)
+        async def _main():
+            _setup()
+        if __name__ == "__main__":
+            asyncio.run(_main())
+    """))
+    at_import = ast.parse(textwrap.dedent("""
+        from loguru import logger
+        from narranexus.platform.utils.logging import setup_stderr_logging
+        setup_stderr_logging()
+        if __name__ == "__main__":
+            uvicorn.run(app)
+    """))
+    only_in_lifespan = ast.parse(textwrap.dedent("""
+        from loguru import logger
+        from narranexus.platform.utils.logging import setup_logging
+        @asynccontextmanager
+        async def lifespan(app):
+            setup_logging("backend")
+            yield
+        app = FastAPI(lifespan=lifespan)
+        if __name__ == "__main__":
+            uvicorn.run(app)
+    """))
+    in_an_uncalled_helper = ast.parse(textwrap.dedent("""
+        from loguru import logger
+        def main():
+            def later():
+                setup_stderr_logging()
+            logger.info("up")
+        if __name__ == "__main__":
+            main()
+    """))
     assert _has_main_block(bad) and _imports_loguru(bad)
     assert not _replaces_the_default_handler(bad)
     assert _replaces_the_default_handler(good)
     assert _replaces_the_default_handler(inline)
     assert not _replaces_the_default_handler(remove_only)
+    assert _replaces_the_default_handler(nested_inline)
+    assert _replaces_the_default_handler(at_import)
+    assert not _replaces_the_default_handler(only_in_lifespan)
+    assert not _replaces_the_default_handler(in_an_uncalled_helper)
+
+
+def test_the_backend_replaces_the_default_handler_before_its_own_imports():
+    """The backend is imported by uvicorn (``backend.main:app``), so its
+    ``__main__`` block does not run and its setup_logging runs only in the
+    lifespan, after every route module is imported and the server has
+    started. setup_stderr_logging must run at import time, as a top-level
+    statement of backend/main.py placed before that file's first other
+    top-level ``from backend...`` / ``from narranexus...`` import. What this
+    does not cover: importing the logging package it comes from already runs
+    narranexus/platform/__init__.py and loads the platform modules that
+    imports, before the call."""
+    tree = ast.parse((ROOT / "backend/main.py").read_text(encoding="utf-8"))
+    setup_at = next(
+        i for i, stmt in enumerate(tree.body)
+        if isinstance(stmt, ast.Expr)
+        and isinstance(stmt.value, ast.Call)
+        and getattr(stmt.value.func, "id", None) == "setup_stderr_logging"
+    )
+    first_app_import = next(
+        i for i, stmt in enumerate(tree.body)
+        if isinstance(stmt, ast.ImportFrom)
+        and (stmt.module or "").split(".")[0] in {"backend", "narranexus"}
+        and stmt.module != "narranexus.platform.utils.logging"
+    )
+    assert setup_at < first_app_import
 
 
 # -- behaviour: no frame local reaches a sink --------------------------------
@@ -333,6 +450,19 @@ def test_the_web_search_runner_sets_up_logging_before_reading_stdin(tmp_path):
     assert "LOCAL-SENTINEL" not in result.stderr
 
 
+# The two copies of the rule: the platform's, and the web search runner's
+# (which must not import the platform's logging package). Both run through
+# the same cases below.
+_STDERR_SETUPS = {
+    "platform": "from narranexus.platform.utils.logging import setup_stderr_logging as setup\n",
+    "web-search-runner": (
+        "from narranexus_plugins.common_tools_module._common_tools_impl.web_search_runner "
+        "import _log_without_frame_locals as setup\n"
+    ),
+}
+
+
+@pytest.mark.parametrize("setup", sorted(_STDERR_SETUPS))
 @pytest.mark.parametrize(
     ("env", "stderr_none", "expect_output"),
     [
@@ -341,15 +471,18 @@ def test_the_web_search_runner_sets_up_logging_before_reading_stdin(tmp_path):
         pytest.param({}, True, False, id="no-stderr"),
     ],
 )
-def test_setup_stderr_logging_follows_loguru_autoinit_condition(tmp_path, env, stderr_none, expect_output):
+def test_stderr_setup_follows_loguru_autoinit_condition(tmp_path, setup, env, stderr_none, expect_output):
     """The default handler is always removed; the replacement is added only
-    when loguru itself would have added one (stderr usable, autoinit on)."""
+    when loguru itself would have added one (stderr usable, autoinit on).
+    The autoinit-off case also catches loguru renaming or removing its
+    private ``_defaults`` module, which both copies read that condition
+    from: the import fails and the script exits non-zero."""
     script = (
         "import sys\n"
         "from loguru import logger\n"
-        "from narranexus.platform.utils.logging import setup_stderr_logging\n"
+        + _STDERR_SETUPS[setup]
         + ("sys.stderr = None\n" if stderr_none else "")
-        + "setup_stderr_logging()\n"
+        + "setup()\n"
         "sys.stderr = sys.__stderr__\n"
         "logger.warning('after-setup-marker')\n"
     )
