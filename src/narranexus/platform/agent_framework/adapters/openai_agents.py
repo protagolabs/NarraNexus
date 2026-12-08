@@ -262,16 +262,25 @@ _SDK_MESSAGES_KEPT = (
     "Model did not produce a final response",
     "Model returned no final output",
 )
-# Our own redacted renderings, which _try_agents_sdk re-raises as a
-# ModelBehaviorError: kept too, so a second description does not blank them.
-_OWN_REDACTED_PREFIXES = ("validation failed at ", "(message omitted)")
+# Set on the ModelBehaviorError that _try_agents_sdk raises with an already
+# redacted message, so describing it again keeps that message. A mark on the
+# instance, not a message pattern: an SDK message, whatever it starts with,
+# never carries it, so the allow-list above stays the only way an SDK
+# message is kept. Not a subclass: logs and callers read the type name.
+_REDACTED_MARK = "_nx_redacted"
+
+
+def _sdk_message_kept(message: str) -> bool:
+    """Whether an Agents SDK ModelBehaviorError message is allow-listed."""
+    return message.startswith(_SDK_MESSAGES_KEPT)
 
 
 def _sdk_safe_detail(exc: BaseException) -> str:
     """The writable message of a failure on the Agents SDK path: a
     validation error on the chain via ``validation_detail``; an SDK
-    ModelBehaviorError only if allow-listed, else ``(message omitted)``;
-    anything else keeps its message."""
+    ModelBehaviorError only if allow-listed or raised by ``_try_agents_sdk``
+    with its redacted message, else ``(message omitted)``; anything else
+    keeps its message."""
     detail = validation_detail(exc)
     if detail is not None:
         return detail
@@ -280,7 +289,7 @@ def _sdk_safe_detail(exc: BaseException) -> str:
     # cannot be one of its errors (and importing agents costs ~0.8s).
     sdk_exceptions = sys.modules.get("agents.exceptions")
     if sdk_exceptions is not None and isinstance(exc, sdk_exceptions.ModelBehaviorError):
-        if not message.startswith(_SDK_MESSAGES_KEPT + _OWN_REDACTED_PREFIXES):
+        if not (getattr(exc, _REDACTED_MARK, False) or _sdk_message_kept(message)):
             return "(message omitted)"
     return message
 
@@ -782,14 +791,15 @@ class OpenAIAgentsSDK:
             # blocklist decision that reads the provider's "no choices"
             # payload is unchanged. Untouched only with no validation error
             # anywhere on the chain: re-raising keeps the chain, and a
-            # pydantic error there renders the reply (an SDK message could,
-            # however unlikely, equal our own rendering of it).
-            detail = _sdk_safe_detail(exc)
-            if detail == str(exc) and validation_detail(exc) is None:
+            # pydantic error there renders the reply.
+            if validation_detail(exc) is None and _sdk_message_kept(str(exc)):
                 raise
+            detail = _sdk_safe_detail(exc)
         # Raised after the except block has ended, so the original exception
         # (and the reply it carries) is neither __cause__ nor __context__.
-        raise ModelBehaviorError(detail)
+        redacted = ModelBehaviorError(detail)
+        setattr(redacted, _REDACTED_MARK, True)
+        raise redacted
 
     async def _fallback_chat_completion(
         self, client: AsyncOpenAI, model_name: str,

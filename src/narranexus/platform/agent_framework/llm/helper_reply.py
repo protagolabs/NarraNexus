@@ -410,6 +410,12 @@ def log_safe_error(exc: BaseException) -> str:
     messages: a ValidationError anywhere on the chain is described by
     ``validation_detail``; any other exception keeps its message.
 
+    With a ValidationError on the chain the outer message is dropped, not
+    kept beside the description: an exception raised over a validation
+    error typically quotes it (``f"parse failed: {e}"``, the Agents SDK's
+    "Invalid JSON when parsing <reply>"), and that text carries the reply.
+    Only the type name of the outer exception is kept.
+
     For failures raised by ``parse_helper_reply`` and the helpers' own code.
     The Agents SDK's ``ModelBehaviorError`` messages can carry the reply
     without a validation cause; the OpenAI adapter's ``sdk_safe_error``

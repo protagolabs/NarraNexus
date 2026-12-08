@@ -1,8 +1,18 @@
 ---
 code_file: backend/main.py
-last_verified: 2026-09-23
+last_verified: 2026-12-07
 stub: false
 ---
+
+## 2026-12-07 — import 时先换掉 loguru 默认 handler（`setup_stderr_logging()`）
+
+loguru 在 import 时装的 stderr handler 是 `diagnose=True`：`logger.exception` 会把 traceback 每帧的局部变量值打出来。
+`setup_logging("backend")` 在 lifespan 里才跑，而本模块由 uvicorn 按 `backend.main:app` 导入（compose、`run.sh`、Makefile、
+Tauri 都是这样），从进程启动到 lifespan 之间——所有路由模块的 import、uvicorn 启动——都挂着那个 handler。现在在
+`from narranexus.platform.utils.logging import …` 之后、其余 app 模块导入之前调 `setup_stderr_logging()`（只关 diagnose，
+默认 sink / 级别 / 格式不变）；lifespan 里的 `setup_logging` 随后 `logger.remove()` 装自己的 sink，两者不冲突。**不要**为了更早
+把 `setup_logging` 挪到模块顶层：它读 `NEXUS_LOG_*`、探测并修复日志目录权限（`_ensure_writable_log_dir`），会把文件系统操作搬进 import。四种启动方式都导入同一个模块，
+行为一致（铁律 #7）。`tests/utils/test_log_sinks_never_diagnose.py` 检查这个调用在第一条 app 模块导入之前。
 
 ## 2026-09-23 - Drain before dependency shutdown
 

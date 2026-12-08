@@ -351,6 +351,13 @@ def setup_stderr_logging() -> None:
     ``sys.stderr`` and ``LOGURU_AUTOINIT`` on). A no-op once
     ``setup_logging`` has run, so it can never drop that function's sinks.
     """
+    # loguru's private module, read for its own parse of LOGURU_AUTOINIT.
+    # Not replaced by reading the variable here (a second copy of loguru's
+    # boolean parsing) nor by ``logger.remove(0)`` (id 0 is the default
+    # handler only when autoinit is on; otherwise it is the first sink the
+    # process added). The autoinit-off case of
+    # tests/utils/test_log_sinks_never_diagnose.py fails if a loguru
+    # release renames or drops it.
     from loguru import _defaults as loguru_defaults
 
     if _INITIALIZED:

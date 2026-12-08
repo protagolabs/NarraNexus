@@ -127,6 +127,10 @@ def test_allow_listed_sdk_messages_are_kept_verbatim(message):
         # ... and anything not on the allow-list (a new or renamed message).
         pytest.param(f"Invalid JSON input for codex tool: {SECRET}", id="unknown-variant"),
         pytest.param(f"Something new the SDK says about {SECRET}", id="unknown-message"),
+        # An SDK message shaped like our own redacted renderings is not ours:
+        # only the mark _try_agents_sdk sets makes a rendering pass.
+        pytest.param(f"validation failed at n: {SECRET}", id="looks-like-our-rendering"),
+        pytest.param(f"(message omitted) {SECRET}", id="looks-like-our-omission"),
     ],
 )
 def test_other_sdk_messages_are_omitted(message):
@@ -857,10 +861,12 @@ def _output_type_refs(tree) -> list[tuple[int, object]]:
     return refs
 
 
-def _resolve_ref(namespace, node):
+def _resolve_ref(namespace, node, where: str = "<source>"):
     """A ``Name`` or dotted ``Attribute`` looked up from ``namespace``;
     anything else (a literal, a subscript) resolves to the node itself, so
-    the caller's type check fails on it."""
+    the caller's type check fails on it. A name the namespace does not hold
+    (a model defined inside a function body) fails with what to do about
+    it, never skipped: the open-dict check must see every output type."""
     import ast
 
     parts: list[str] = []
@@ -869,9 +875,16 @@ def _resolve_ref(namespace, node):
         node = node.value
     if not isinstance(node, ast.Name):
         return node
+    dotted = ".".join([node.id, *parts])
     obj = namespace
     for part in [node.id, *parts]:
-        obj = getattr(obj, part)
+        try:
+            obj = getattr(obj, part)
+        except AttributeError:
+            raise AssertionError(
+                f"{where}: cannot resolve the helper output type {dotted!r} as a module "
+                "attribute; define it at module level so the open-dict guardrail can import it"
+            ) from None
     return obj
 
 
@@ -898,7 +911,8 @@ def _helper_output_types() -> dict[str, object]:
             parts = path.relative_to(root).with_suffix("").parts
             loaded = importlib.import_module(".".join(parts[parts.index("src") + 1:]))
             for line, node in refs:
-                found[f"{path.relative_to(root)}:{line}"] = _resolve_ref(loaded, node)
+                where = f"{path.relative_to(root)}:{line}"
+                found[where] = _resolve_ref(loaded, node, where)
     return found
 
 
@@ -997,8 +1011,18 @@ def test_the_source_scan_resolves_dotted_names_and_skips_forwarded_parameters():
     assert resolved[:2] == [_Inner, _Outer]
     assert isinstance(resolved[2], ast.Constant)
     assert resolved[3:] == [_Closed]
-    with pytest.raises(AttributeError):
-        _resolve_ref(SimpleNamespace(mod=SimpleNamespace()), ast.parse("mod.Model").body[0].value)
+    with pytest.raises(AssertionError, match=r"x\.py:3: .*'mod\.Model'.*define it at module level"):
+        _resolve_ref(SimpleNamespace(mod=SimpleNamespace()), ast.parse("mod.Model").body[0].value, "x.py:3")
+    # A model defined inside a function body is not a module attribute.
+    local_model = ast.parse(
+        "async def extract(sdk):\n"
+        "    class _Out(BaseModel):\n"
+        "        name: str\n"
+        "    return await sdk.llm_function(instructions='i', user_input='u', output_type=_Out)\n"
+    )
+    ((line, node),) = _output_type_refs(local_model)
+    with pytest.raises(AssertionError, match=r"x\.py:4: .*'_Out'.*define it at module level"):
+        _resolve_ref(SimpleNamespace(), node, f"x.py:{line}")
 
 
 def test_the_open_dict_check_catches_every_mapping_and_extra_allow():
@@ -1050,6 +1074,19 @@ def test_validation_error_on_the_implicit_context_is_described():
     assert text == "RuntimeError: validation failed at n: intParsing"
 
 
+def test_an_outer_message_quoting_the_validation_error_is_dropped():
+    """The outer message is dropped, not kept beside the description: an
+    exception raised over a validation error typically quotes it, and the
+    quote carries the reply."""
+    validation = _validation_error()
+    try:
+        raise RuntimeError(f"parse failed: {validation}") from validation
+    except RuntimeError as outer:
+        quoted, text = str(outer), log_safe_error(outer)
+    assert SECRET in quoted
+    assert text == "RuntimeError: validation failed at n: intParsing"
+
+
 def test_a_chain_without_validation_errors_keeps_the_message():
     try:
         try:
@@ -1060,10 +1097,30 @@ def test_a_chain_without_validation_errors_keeps_the_message():
         assert log_safe_error(outer) == "RuntimeError: Error code: 503 - upstream down"
 
 
-def test_own_redacted_renderings_pass_the_sdk_allow_list():
-    """_try_agents_sdk re-raises its redacted text as a ModelBehaviorError;
-    describing that again must not blank it."""
+@pytest.mark.usefixtures("_fresh_caches")
+@pytest.mark.parametrize(
+    ("sdk_message", "expected"),
+    [
+        pytest.param(None, "validation failed at n: intType", id="validation-rendering"),
+        pytest.param(f"Could not find key response in JSON: {SECRET}", "(message omitted)", id="omission"),
+    ],
+)
+async def test_own_redacted_errors_keep_their_message_when_described_again(monkeypatch, sdk_message, expected):
+    """_try_agents_sdk re-raises its redacted text as a ModelBehaviorError,
+    and llm_function describes that error again: the description must keep
+    the redacted text, not blank it."""
+    import agents
     from agents.exceptions import ModelBehaviorError
 
-    for text in ("validation failed at n: intType", "(message omitted)"):
-        assert sdk_safe_error(ModelBehaviorError(text)) == f"ModelBehaviorError: {text}"
+    client = MagicMock()
+    if sdk_message is None:
+        client.chat.completions.create = AsyncMock(side_effect=[_completion(json.dumps({"n": SECRET}))])
+    else:
+        async def fake_run(agent, user_input, **kwargs):  # run_config: the tracing-off config
+            raise ModelBehaviorError(sdk_message)
+
+        monkeypatch.setattr(agents.Runner, "run", fake_run)
+    with pytest.raises(ModelBehaviorError) as ei:
+        await OpenAIAgentsSDK()._try_agents_sdk(client, "m", "i", "in", _Count, None)
+    assert str(ei.value) == expected
+    assert sdk_safe_error(ei.value) == f"ModelBehaviorError: {expected}"
