@@ -1,8 +1,12 @@
 ---
 code_file: plugins/builtin.channels.narramessenger/src/narranexus_plugins/narramessenger_module/_narramessenger_service.py
 stub: false
-last_verified: 2026-11-03
+last_verified: 2026-12-21
 ---
+
+## 2026-12-21 — Auto bind links
+
+Auto links use the same /setup-guide/auto.md path for the initial read and polling. Only auto profiles add platform=nexus for routing. Both variants keep the platform at runtime-ready, including resumed sessions.
 
 ## 2026-11-03 — credentials come from a one-time claim, not the guide
 
@@ -175,12 +179,12 @@ DB. Here WE always pick Direct Matrix and always write the row.
 ## Design decisions
 
 - **Single input = a pasted bind command/link.** `_parse_bind_command` extracts
-  the `<token>` from a `.../<token>/setup-guide.md` URL (and derives the base URL
+  the `<token>` from either guide URL (and derives the base URL
   from the host), or falls back to the last token-looking word for a looser
   `narra bind <token>` paste, defaulting the base to `api.netmind.chat`.
-- **Flow** (current, 2026-11-03): GET setup-guide → if its status is not yet
+- **Flow** (current, 2026-12-21): GET setup-guide → if its status is not yet
   `waiting_connection`, `report-profile` (the agent's name+bio from the `agents`
-  table, truncated to 30/200) → re-GET until `waiting_connection` (or
+  table, truncated to 30/200, plus platform for auto guides) → re-GET until `waiting_connection` (or
   `connected`, a re-paste after a bind that landed) → one-time
   `claim-credentials` → `runtime-ready` → `upsert` the credential row.
 - **Identity from the runtime-ready response** — `matrixUserId` /

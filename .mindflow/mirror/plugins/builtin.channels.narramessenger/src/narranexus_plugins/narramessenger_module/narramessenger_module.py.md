@@ -1,8 +1,12 @@
 ---
 code_file: plugins/builtin.channels.narramessenger/src/narranexus_plugins/narramessenger_module/narramessenger_module.py
 stub: false
-last_verified: 2026-11-19
+last_verified: 2026-12-21
 ---
+
+## 2026-12-21 — Auto bind links
+
+The chat instructions accept the full auto command and direct the agent to narra_bind even when the command asks it to read a URL.
 
 ## 2026-11-19 — import 路径跟随 `voice/` 子包
 

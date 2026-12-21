@@ -190,7 +190,7 @@ export function NarramessengerConfig({ onBindStateChange }: ChannelConfigProps =
               <span className="sr-only">Bind command / link</span>
               <Input
                 type="text"
-                placeholder="Paste the bind link (https://api.netmind.chat/.../setup-guide.md)"
+                placeholder="Paste the NarraMessenger bind command or link"
                 value={bindCommand}
                 onChange={(e) => setBindCommand(e.target.value)}
                 className="text-sm"

@@ -8,7 +8,7 @@ Drives the platform's **Direct Matrix** bind deterministically from a single
 bind token (the public token inside a link like
 ``https://api.netmind.chat/<token>/setup-guide.md``):
 
-  1. ``report-profile`` (the agent's name + bio) to advance the bind session.
+  1. ``report-profile`` (the agent's name + bio, plus platform for auto guides) to advance the bind session.
   2. Re-fetch the setup-guide until its status is claimable
      (``waiting_connection``, or ``connected`` on a re-paste; a bounded poll —
      the guide served right after report-profile can lag).
@@ -128,14 +128,14 @@ _monotonic = time.monotonic
 
 # `.../<token>/setup-guide...` inside a pasted link
 _URL_TOKEN_RE = re.compile(
-    r"https?://([A-Za-z0-9_.\-]+)/([A-Za-z0-9_\-]+)/setup-guide", re.IGNORECASE
+    r"https?://([A-Za-z0-9_.\-]+)/([A-Za-z0-9_\-]+)/setup-guide(?P<auto>/auto\.md\b)?", re.IGNORECASE
 )
 
 
-def _parse_bind_command(bind_command: str) -> Tuple[str, str]:
-    """Extract ``(token, backend_base_url)`` from a pasted command/link.
+def _parse_bind_command(bind_command: str) -> Tuple[str, str, bool]:
+    """Extract ``(token, backend_base_url, is_auto)`` from a pasted command/link.
 
-    Accepts a full URL (``https://host/<token>/setup-guide.md``) or a looser
+    Accepts a full auto guide URL or legacy URL (``https://host/<token>/setup-guide.md``) or a looser
     ``narra bind <token>`` / bare-token paste. Defaults the base URL to
     ``api.netmind.chat`` when only a bare token is given.
     """
@@ -143,13 +143,13 @@ def _parse_bind_command(bind_command: str) -> Tuple[str, str]:
     m = _URL_TOKEN_RE.search(s)
     if m:
         host, token = m.group(1), m.group(2)
-        return token, f"https://{host}"
+        return token, f"https://{host}", bool(m.group("auto"))
     # Looser paste: take the last token-looking word that isn't noise.
     words = re.findall(r"[A-Za-z0-9_\-]{4,64}", s)
     skip = {"narra", "bind", "agent", "agents", "setup", "guide", "https",
             "http", "com", "net", "chat", "md", "the", "token", "link"}
     cand = [w for w in words if w.lower() not in skip]
-    return (cand[-1] if cand else ""), _DEFAULT_BASE
+    return (cand[-1] if cand else ""), _DEFAULT_BASE, False
 
 
 async def _agent_profile(db, agent_id: str) -> Tuple[str, str]:
@@ -395,7 +395,7 @@ async def do_bind(db, agent_id: str, bind_command: str) -> dict[str, Any]:
     failure is logged with the step it happened at (``_fail``).
     """
     started = _monotonic()
-    token, base_url = _parse_bind_command(bind_command)
+    token, base_url, is_auto = _parse_bind_command(bind_command)
     if not token:
         return _fail(
             agent_id, "parse-link",
@@ -410,7 +410,8 @@ async def do_bind(db, agent_id: str, bind_command: str) -> dict[str, Any]:
             "The bind link does not point at a public NarraMessenger "
             "host. Re-copy the bind link from My Agents → Bind Agents.",
         )
-    guide_url = f"{base}/{token}/setup-guide.md"
+    guide_path = "setup-guide/auto.md" if is_auto else "setup-guide.md"
+    guide_url = f"{base}/{token}/{guide_path}"
 
     try:
         # Cloud pins every dial (the gate above resolved the name separately —
@@ -433,10 +434,14 @@ async def do_bind(db, agent_id: str, bind_command: str) -> dict[str, Any]:
 
             # Advance the session if it is not at the credential step yet.
             if status not in _CLAIMABLE_STATUSES:
+                profile = {"name": name, "bio": bio}
+                if is_auto:
+                    # Auto guides route the session by platform before the claim.
+                    profile["platform"] = PLATFORM_TAG
                 rp = await _post_json(
                     session,
                     f"{base}/bind-agent/report-profile?token={token}",
-                    {"name": name, "bio": bio},
+                    profile,
                 )
                 # WRONG_STATE just means we're already past the profile step.
                 if not rp.get("ok") and rp.get("error") not in ("WRONG_STATE", ""):
@@ -508,11 +513,7 @@ async def do_bind(db, agent_id: str, bind_command: str) -> dict[str, Any]:
             # (bearer-authenticated, used only when upgrading FROM Gateway
             # BACK to Direct after an initial bind). Do not mix them.
             # ``platform`` tags the agent's origin on the NarraMessenger side.
-            # It rides on runtime-ready (not report-profile) because this is
-            # the one call EVERY bind makes — report-profile is skipped
-            # whenever the session is already at the credential step — and
-            # because runtime-ready is the step that means "this agent is
-            # usable", which is what their label describes.
+            # Keep it here even for auto links, since resumed sessions skip the profile.
             ready = await _post_json(
                 session,
                 f"{base}/bind-agent/runtime-ready?token={token}",

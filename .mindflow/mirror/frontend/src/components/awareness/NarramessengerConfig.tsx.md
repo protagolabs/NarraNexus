@@ -1,8 +1,12 @@
 ---
 code_file: frontend/src/components/awareness/NarramessengerConfig.tsx
 stub: false
-last_verified: 2026-11-03
+last_verified: 2026-12-21
 ---
+
+## 2026-12-21 — Auto bind links
+
+The placeholder accepts a command or link without suggesting a specific guide path.
 
 ## 2026-09-07 — import fixed to the registry, not a sibling component (I-8)
 

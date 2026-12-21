@@ -183,12 +183,14 @@ def guide_scripts(monkeypatch):
     "" and an unscripted POST a failure, which points at the test.
     """
     state = {
+        "get_urls": [],
         "guides": [],       # sequential responses to _get_text
         "post_calls": [],   # records (url, body, bearer) tuples
         "post_responses": [],  # sequential responses for _post_json
     }
 
     async def _fake_get(_session, url):
+        state["get_urls"].append(url)
         return state["guides"].pop(0) if state["guides"] else ""
 
     async def _fake_post(_session, url, body, bearer=""):
@@ -216,6 +218,37 @@ def _urls(state):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("resume", [False, True])
+async def test_auto_guide_preserves_host_and_routes_profile(
+    stub_db, fake_manager, guide_scripts, recorded_sleeps, resume
+):
+    base = "https://api-test.netmind.chat"
+    link = f"{base}/ab12Cd/setup-guide/auto.md"
+    command = f"Please read {link} and follow the instructions to bind the agent to Narra."
+    guides = [CONNECTION_GUIDE] if resume else [PROFILE_GUIDE, PROFILE_GUIDE, CONNECTION_GUIDE]
+    guide_scripts["guides"] = guides.copy()
+    guide_scripts["post_responses"] = ([] if resume else [_ok({})]) + [_ok(CLAIM), _ok(READY)]
+
+    result = await svc.do_bind(stub_db, agent_id="agent_x", bind_command=command)
+
+    assert result["success"] is True
+    assert guide_scripts["get_urls"] == [link] * len(guides)
+    steps = [] if resume else ["report-profile"]
+    steps.extend(["claim-credentials", "runtime-ready"])
+    assert _urls(guide_scripts) == [f"{base}/bind-agent/{step}?token=ab12Cd" for step in steps]
+    calls = guide_scripts["post_calls"]
+    if not resume:
+        assert calls[0][1] == {
+            "name": "NarraNexus Agent",
+            "bio": "A NarraNexus agent reachable on NarraMessenger.",
+            "platform": "nexus",
+        }
+    assert calls[-2][1] is None
+    assert calls[-1][1] == {"platform": "nexus"}
+    assert fake_manager.upserts[0].backend_base_url == base
+
+
+@pytest.mark.asyncio
 async def test_do_bind_from_a_fresh_link_reports_profile_claims_then_completes(
     stub_db, fake_manager, guide_scripts, recorded_sleeps
 ):
@@ -238,7 +271,8 @@ async def test_do_bind_from_a_fresh_link_reports_profile_claims_then_completes(
         READY_URL,
     ]
     calls = guide_scripts["post_calls"]
-    # report-profile keeps its own contract (name+bio only).
+    assert guide_scripts["get_urls"] == [LINK, LINK]
+    # Legacy profiles still carry only name and bio.
     assert set(calls[0][1]) == {"name", "bio"}
     # The claim posts no body and no bearer (the token rides in the URL).
     assert calls[1][1] is None and calls[1][2] == ""
