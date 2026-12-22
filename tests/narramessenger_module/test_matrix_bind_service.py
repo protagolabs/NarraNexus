@@ -136,6 +136,7 @@ STATUS_EXAMPLES = {
     "bold prose": "Once **Status** `connected` is shown the bind is done.\n",
     "bold prose with a colon": "It then reads **Status**: `connected`.\n",
     "banner named in prose": "Wait until **Bind Flow Status**: `connected` appears.\n",
+    "banner named at a line wrap": "Wait until the guide shows\n**Bind Flow Status**: `connected`.\n",
     "list item that goes on": "- Status: `connected` means the bind is done.\n",
 }
 
@@ -185,6 +186,13 @@ async def test_a_malformed_or_huge_guide_is_an_error_envelope(
 
     assert result["success"] is False
     assert CLAIM_URL not in _urls(guide_scripts)
+
+
+NOTE_ABOVE_BANNER = "> Your session is ready.\n> **Bind Flow Status**: `waiting_connection`\n> Claim it now.\n"
+
+
+def test_flow_status_reads_a_banner_below_a_note_in_the_same_quote():
+    assert svc._flow_status("- **Status**: `profile_reported`\n\n" + NOTE_ABOVE_BANNER) == "waiting_connection"
 
 
 def test_flow_status_treats_an_unclosed_fence_as_code_to_the_end():
@@ -447,6 +455,19 @@ async def test_do_bind_reports_the_profile_first_when_a_guide_shows_status_examp
         CLAIM_URL,
         READY_URL,
     ]
+
+
+@pytest.mark.asyncio
+async def test_do_bind_claims_directly_when_the_banner_follows_a_note(
+    stub_db, fake_manager, guide_scripts, recorded_sleeps
+):
+    guide_scripts["guides"] = [NOTE_ABOVE_BANNER]
+    guide_scripts["post_responses"] = [_ok(CLAIM), _ok(READY)]
+
+    result = await svc.do_bind(stub_db, agent_id="agent_x", bind_command=LINK)
+
+    assert result["success"] is True
+    assert _urls(guide_scripts) == [CLAIM_URL, READY_URL]
 
 
 @pytest.mark.asyncio

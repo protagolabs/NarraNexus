@@ -82,18 +82,21 @@ _KNOWN_ERROR_CODES = frozenset({"WRONG_STATE"})
 # bound looked like before this was added.
 PLATFORM_TAG = "nexus"
 
-# The bind state machine's position as the guide renders it: a banner paragraph,
+# The bind state machine's position as the guide renders it: a banner line,
 # `> **Bind Flow Status**: `waiting_connection``, or a list item,
 # `- **Status**: `waiting_profile`` (legacy) / `- Status: ...` (auto). Nothing
 # may follow the value on the banner's line or anywhere in the list item, so a
-# sentence about a status never counts.
+# sentence about a status never counts. The banner may start any line of its
+# paragraph: Markdown joins it with a note written right above it.
 # Constrain the value to a bare identifier so it can be logged and named to the
 # user without reflecting free text.
 _FLOW_BANNER_RE = re.compile(
-    r"\*\*Bind Flow Status\*\*:[ \t]*`?(?P<status>[A-Za-z][A-Za-z0-9_]{0,39})(?![A-Za-z0-9_])\S*[ \t]*$", re.MULTILINE
+    r"^[ \t]*\*\*Bind Flow Status\*\*:[ \t]*`?(?P<status>[A-Za-z][A-Za-z0-9_]{0,39})"
+    r"(?![A-Za-z0-9_])\S*(?<![.,;:!?])[ \t]*$",
+    re.MULTILINE,
 )
 _STATUS_ITEM_RE = re.compile(
-    r"(?:\*\*Status\*\*|Status):[ \t]*(`?)(?P<status>[A-Za-z][A-Za-z0-9_]{0,39})\1\s*\Z"
+    r"\A(?:\*\*Status\*\*|Status):[ \t]*(`?)(?P<status>[A-Za-z][A-Za-z0-9_]{0,39})\1\s*\Z"
 )
 # Statuses at which the runtime credentials can be claimed. `connected` is a
 # session whose bind already completed: the claim decides (it is refused once
@@ -253,7 +256,7 @@ def _flow_status(md: str) -> str:
     blocks = _guide_blocks(md)
     for kind, pattern in (("paragraph", _FLOW_BANNER_RE), ("item", _STATUS_ITEM_RE)):
         for block_kind, text in blocks:
-            m = pattern.match(text) if block_kind == kind else None
+            m = pattern.search(text) if block_kind == kind else None
             if m:
                 return m.group("status")
     return ""

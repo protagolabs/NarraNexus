@@ -30,7 +30,9 @@ chat), `bind` (exactly one command) or `blocked` with a reason.
   query/fragment are normalised.
 - **`notAlone`** covers a second link, pending attachments, and any draft that is
   not, as a whole, one of the anchored `BIND_COMMAND` templates (the link alone,
-  NarraMessenger's own sentence, a few brief commands in English and Chinese).
+  NarraMessenger's own sentence, brief commands in English and Chinese such as
+  "bind this LINK" or "please help me bind LINK"). Optional words are spelled out
+  inside each template, so one command matches and a second one does not.
   A successful bind clears the whole draft, so everything in it has to be
   accounted for; matching word by word cannot tell a second instruction from the
   command. Add a template, never a word filter.

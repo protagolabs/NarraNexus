@@ -39,19 +39,29 @@ const WRAPPED_LINK = new RegExp(
   'g',
 );
 
-// The whole draft has to be one of these. The Chinese ones read: "[please]
-// [help me] bind [this agent | this link] LINK", "[please] use LINK [to] bind"
-// and "LINK [please] bind [this agent]".
+const EN_AGENT = '(?:(?:this|the|my) )?agent';
+const TO_NARRA = '(?:to narra(?:messenger)? )?';
+// In Chinese: "[please] [help me]", "bind [softener]", "[my | this] [agent | link]", "[to Narra]".
+const ZH_ASK = '(?:\u8bf7)?(?:\u5e2e\u6211)?';
+const ZH_BIND = '\u7ed1\u5b9a(?:\u4e00\u4e0b)?';
+const ZH_OBJECT = '(?:\u6211\u7684|\u8fd9\u4e2a|\u8be5)? ?(?:\u667a\u80fd\u4f53|\u94fe\u63a5|agent)?';
+const ZH_TO_NARRA = '(?: ?\u5230 ?narra(?:messenger)?)?';
+
+// The whole draft has to be one of these.
 const BIND_COMMAND = new RegExp(`^(?:${[
   LINK,
-  `please read ${LINK} and follow the instructions to bind the agent to narra`,
-  `(?:please )?bind (?:(?:this|the|my) (?:agent|link) |narra(?:messenger)? )?(?:(?:to narra(?:messenger)? )?(?:with|using|via) )?${LINK}`,
-  `(?:please )?(?:use|open) ${LINK} to bind (?:this|the|my) agent`,
+  `(?:please )?read ${LINK} and follow the instructions to bind ${EN_AGENT} to narra(?:messenger)?`,
+  `(?:please )?bind (?:(?:this|the|my) )?(?:(?:agent|link|narra(?:messenger)?) )?${TO_NARRA}(?:(?:with|using|via) )?${LINK}`,
+  `(?:please )?(?:use|open|follow) ${LINK} to bind(?: ${EN_AGENT})?(?: to narra(?:messenger)?)?`,
+  `(?:please )?(?:use|open|follow) (?:this|the) link to bind ${EN_AGENT} ${TO_NARRA}${LINK}`,
   `(?:narra )?(?:bind )?link ${LINK}`,
   `narra bind ${LINK}`,
-  `(?:\u8bf7)?(?:\u5e2e\u6211)?\u7ed1\u5b9a(?:\u8fd9\u4e2a)?(?:\u667a\u80fd\u4f53|\u94fe\u63a5)? ${LINK}`,
-  `(?:\u8bf7)?(?:\u5e2e\u6211)?\u7528 ${LINK} \u6765?\u7ed1\u5b9a`,
-  `${LINK} (?:\u8bf7)?(?:\u5e2e\u6211)?\u7ed1\u5b9a(?:\u8fd9\u4e2a\u667a\u80fd\u4f53)?`,
+  `${ZH_ASK}${ZH_BIND}${ZH_OBJECT}${ZH_TO_NARRA} ${LINK}`,
+  // "[please] use LINK to bind", "[please] take LINK and bind it"
+  `${ZH_ASK}[\u7528\u628a] ${LINK} \u6765?${ZH_BIND}${ZH_OBJECT}${ZH_TO_NARRA}`,
+  `${LINK} ${ZH_ASK}${ZH_BIND}${ZH_OBJECT}${ZH_TO_NARRA}`,
+  // "[please] read LINK and follow the instructions to bind"
+  `${ZH_ASK}\u9605\u8bfb ${LINK} \u5e76\u6309\u7167\u8bf4\u660e${ZH_BIND}${ZH_OBJECT}${ZH_TO_NARRA}`,
 ].join('|')})$`);
 
 /** Undo width variants, invisible characters, Markdown escapes and percent-encoding that would hide a link. */

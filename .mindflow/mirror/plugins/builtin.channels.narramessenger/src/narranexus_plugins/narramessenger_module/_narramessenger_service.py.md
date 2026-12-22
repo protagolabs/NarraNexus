@@ -22,7 +22,8 @@ statements: paragraphs (also quoted), the first paragraph of top-level bullets, 
 HTML blocks are other token types, so an example never counts however lists, quotes and fences nest.
 Nested bullets, ordered steps and later paragraphs of a bullet explain or illustrate and are left out.
 `_flow_status` takes the `Bind Flow Status` banner first, then a `**Status**:` / `Status:` bullet; the
-banner's line and the whole bullet must hold nothing after the value, so a sentence about a status never counts. An example read as
+banner's line and the whole bullet must hold nothing after the value, so a sentence about a status never counts.
+The banner may start any line of its paragraph, because Markdown joins it with a note written right above it. An example read as
 `connected` would skip report-profile and spend the claim on a session that is not ready.
 `_guide_shape` takes its headings from the same blocks. Inline parsing is off (labels are matched with
 their marks), and a document over `_GUIDE_MAX_CHARS` reads as having no status, because the host is

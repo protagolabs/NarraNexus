@@ -118,6 +118,8 @@ describe.each([false, true])('bind links never reach the model (streaming=%s)', 
   it.each([
     [`Please read ${LINK} and follow the instructions to bind the agent to Narra.`, LINK],
     [`\u7ed1\u5b9a\uff1a${LINK}\u3002`, LINK],
+    [`Bind this ${LINK}`, LINK],
+    [`\u8bf7\u5e2e\u6211\u7ed1\u5b9a\u4e00\u4e0b\uff1a${LINK}`, LINK],
     [`\`${LINK.replace('.md', '/auto.md')}\``, LINK.replace('.md', '/auto.md')],
   ])('confirms, then binds through the channel API: %s', async (text, url) => {
     h.bind.mockResolvedValue(BOUND);

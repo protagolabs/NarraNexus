@@ -56,6 +56,13 @@ describe('classifyBindDraft', () => {
   it.each([
     OFFICIAL,
     `Bind ${LINK}`,
+    `Bind this ${LINK}`,
+    `Please use this link to bind my agent to Narra: ${LINK}`,
+    `Follow ${LINK} to bind`,
+    `\u8bf7\u5e2e\u6211\u7ed1\u5b9a\u4e00\u4e0b\uff1a${LINK}`,
+    `\u5e2e\u6211\u628a${LINK}\u7ed1\u5b9a\u4e00\u4e0b\u3002`,
+    `\u7ed1\u5b9a\u6211\u7684\u667a\u80fd\u4f53\u5230 Narra ${LINK}`,
+    `\u8bf7\u9605\u8bfb ${LINK} \u5e76\u6309\u7167\u8bf4\u660e\u7ed1\u5b9a\u5230 Narra\u3002`,
     `please bind this agent: ${LINK}`,
     `Bind my agent to Narra with <${LINK}>.`,
     `Use "${LINK}" to bind this agent`,
@@ -78,6 +85,8 @@ describe('classifyBindDraft', () => {
     ['two sessions', `${LINK} ${LINK.replace('AbCd12', 'EfGh34')}`],
     ['two paths of one session', `${LINK} ${LINK.replace('/auto', '')}`],
     ['another URL', `${LINK} https://example.com/a`],
+    ['a second request after a short command', `Bind this ${LINK} and write the report`],
+    ['a second Chinese request after a short command', `\u8bf7\u5e2e\u6211\u7ed1\u5b9a\u4e00\u4e0b\uff1a${LINK} \u8bf7\u9605\u8bfb\u8bf4\u660e`],
     ['two commands', `Bind ${LINK}\nBind ${LINK}`],
     ['a second Chinese request', `\u7ed1\u5b9a ${LINK} \u5e76\u9605\u8bfb\u8bf4\u660e`],
   ])('asks for the link on its own: %s', (_name, text) => {
