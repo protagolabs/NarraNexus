@@ -10,7 +10,6 @@
  */
 
 import { useState } from 'react';
-import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { ArrowRight, UserPlus, Cloud } from 'lucide-react';
@@ -137,6 +136,8 @@ export function LoginPage() {
 
   const handleNetmindKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === 'Enter' && canSubmitNetmind) {
+      // The new modal focuses Cancel before the browser handles Enter.
+      e.preventDefault();
       void netmind.emailLogin(email.trim(), password);
     }
   };
@@ -332,16 +333,6 @@ export function LoginPage() {
         </button>
       </div>
 
-      {netmind.checking && createPortal(
-        <button
-          type="button"
-          onClick={netmind.cancel}
-          className="fixed bottom-2 left-1/2 z-[2147483647] -translate-x-1/2 rounded bg-white px-3 py-1 text-black"
-        >
-          reCAPTCHA · {t('common.cancel')}
-        </button>,
-        document.body,
-      )}
       {(netmind.error || error) && (
         <p
           className="text-xs animate-slide-up flex items-center gap-1.5"

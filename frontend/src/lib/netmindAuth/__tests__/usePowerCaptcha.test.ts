@@ -1,3 +1,4 @@
+import { desktopCaptchaOrigin } from '../../runtimeConfig';
 import { act, renderHook } from '@testing-library/react';
 import { afterEach, expect, test, vi } from 'vitest';
 import { powerSiteKey, usePowerCaptcha } from '../usePowerCaptcha';
@@ -51,7 +52,7 @@ test('only the current frame port can submit once, including after an active can
     location.origin, expect.any(Array));
   first.send('checking');
   await expect(result.current.verify()).resolves.toBeNull();
-  await act(async () => result.current.cancel());
+  await act(async () => { first.frame.closest('dialog')!.querySelector('button')!.click(); });
   await expect(first.pending).resolves.toBeNull();
   expect(first.frame.isConnected).toBe(false);
   const next = start();
@@ -84,4 +85,26 @@ test.each(['load', 'early', 'timeout', 'failed', 'unmount'])('cleans up on %s', 
     else await expect(pending).rejects.toThrow(['load', 'early'].includes(failure) ? 'unavailable' : failure);
   });
   expect(trigger()).toBeNull();
+});
+
+test('desktop verification is independent from Power aliases and paths', () => {
+  vi.stubEnv('VITE_NETMIND_AUTH_API', 'https://alias.example.com/v2');
+  vi.stubEnv('VITE_POWER_RECAPTCHA_ORIGIN', '');
+  expect(desktopCaptchaOrigin()).toBe('https://agent.narra.nexus');
+  vi.stubEnv('VITE_POWER_RECAPTCHA_ORIGIN', 'https://dev-agent.narra.nexus/');
+  expect(desktopCaptchaOrigin()).toBe('https://dev-agent.narra.nexus');
+  for (const invalid of ['http://example.com', 'https://example.com/v2', 'https://user@example.com']) {
+    vi.stubEnv('VITE_POWER_RECAPTCHA_ORIGIN', invalid);
+    expect(desktopCaptchaOrigin).toThrow();
+  }
+});
+
+test('the native cancel event releases the modal and its active attempt', async () => {
+  const { start } = setup();
+  const { frame, pending } = start();
+  const dialog = frame.closest('dialog')!;
+  expect(document.activeElement).toBe(dialog.querySelector('button'));
+  dialog.dispatchEvent(new Event('cancel'));
+  await expect(pending).resolves.toBeNull();
+  expect(dialog.isConnected).toBe(false);
 });

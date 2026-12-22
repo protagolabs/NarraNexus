@@ -164,7 +164,9 @@ class NetmindRegisterClient:
             payload = resp.json()
         except ValueError:
             raise RegistrationUpstreamError(f"netmind {path} returned non-JSON") from None
-        if not isinstance(payload, dict):
+        if not isinstance(payload, dict) or (
+            not isinstance(payload.get("success"), bool) and "errcode" not in payload
+        ):
             raise RegistrationUpstreamError(f"netmind {path} invalid envelope")
         code = payload.get("errcode", 0)
         if not resp.is_success or payload.get("success") is False or str(code) != "0":
@@ -184,6 +186,4 @@ class NetmindRegisterClient:
                 f"status={status} email={email} category={message}"
             )
             raise RegistrationError(message)
-        if payload.get("success") is not True and "errcode" not in payload:
-            raise RegistrationUpstreamError(f"netmind {path} missing outcome")
         return payload.get("data") or {}

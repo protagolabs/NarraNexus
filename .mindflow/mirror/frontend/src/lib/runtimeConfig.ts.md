@@ -1,8 +1,12 @@
 ---
 code_file: frontend/src/lib/runtimeConfig.ts
-last_verified: 2026-09-11
+last_verified: 2026-12-22
 stub: false
 ---
+
+## 2026-12-22 — Power authentication
+
+desktopCaptchaOrigin uses VITE_POWER_RECAPTCHA_ORIGIN, defaulting to https://agent.narra.nexus. Require an HTTPS origin without a path or credentials. Power API aliases do not affect this selection.
 
 # runtimeConfig.ts — runtime deploy-time config, injected via /config.js
 

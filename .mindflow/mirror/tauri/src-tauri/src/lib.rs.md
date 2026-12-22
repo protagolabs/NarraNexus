@@ -1,7 +1,11 @@
 ---
 code_file: tauri/src-tauri/src/lib.rs
-last_verified: 2026-09-03
+last_verified: 2026-12-22
 ---
+
+## 2026-12-22 — Power authentication
+
+Register cancel_netmind_oauth alongside open and take to discard the matching pending result and close its window.
 
 ## 2026-09-03（批 2d.2）— 注册 `plugin` scheme + 显式 CSP
 

@@ -4,6 +4,10 @@ last_verified: 2026-12-22
 stub: false
 ---
 
+## 2026-12-22 — Power authentication
+
+Only validation failures confined to proof fields return SIGNUP_INVALID_PROOF. All other input errors use SIGNUP_INVALID_INPUT. Neither code contains request values.
+
 ## 2026-12-22 — Power verification review
 
 Both signup handlers use a scoped APIRoute to replace validation errors with 422 SIGNUP_INVALID_INPUT. FastAPI may otherwise serialize the complete request, including credentials, for missing fields.

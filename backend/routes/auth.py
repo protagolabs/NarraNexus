@@ -336,8 +336,14 @@ class _SignupRoute(APIRoute):
         async def safe_signup(request: Request):
             try:
                 return await handle(request)
-            except RequestValidationError:
-                raise HTTPException(422, detail="SIGNUP_INVALID_INPUT") from None
+            except RequestValidationError as exc:
+                proof_fields = {"recaptchaToken", "recaptchaAction", "recaptchaKey"}
+                errors = exc.errors()
+                only_proof = errors and all(
+                    len(err["loc"]) >= 2 and err["loc"][1] in proof_fields for err in errors
+                )
+                code = "SIGNUP_INVALID_PROOF" if only_proof else "SIGNUP_INVALID_INPUT"
+                raise HTTPException(422, detail=code) from None
 
         return safe_signup
 

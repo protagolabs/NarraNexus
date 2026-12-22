@@ -15,7 +15,7 @@ import type { NetmindLoginResponse } from '@/types/api';
 import { NetmindApiError, netmindPost } from './request';
 import { baseRequestParams } from './constants';
 import { getNetmindConfig } from '@/lib/runtimeConfig';
-import { isTauri, openNetmindOAuth, takeNetmindOAuthResult } from '@/lib/tauri';
+import { isTauri, invokeTauri } from '@/lib/tauri';
 import { encryptPassword, generateRandomString } from './crypto';
 import type { AuthBindInfo, NetmindUser } from './types';
 
@@ -66,6 +66,7 @@ export function useNetmindAuth({ source, onSuccess }: Options = {}) {
     ((code: string, state: string) => Promise<void>) | null
   >(null);
   // Guards the desktop OAuth poll interval so a second click doesn't stack loops.
+  const attemptRef = useRef<string | null>(null);
   const oauthPollRef = useRef<number | null>(null);
   // The browser popup this page opened; the only window whose `auth` message counts.
   const oauthPopupRef = useRef<Window | null>(null);
@@ -78,10 +79,13 @@ export function useNetmindAuth({ source, onSuccess }: Options = {}) {
     [source, onSuccess],
   );
 
-  const { verify, checking, cancel } = usePowerCaptcha('login');
+  const { verify } = usePowerCaptcha('login');
   const signingIn = useRef(false);
   const abandonOAuth = useCallback(() => {
     oauthPopupRef.current = null;
+    const id = attemptRef.current;
+    attemptRef.current = null;
+    if (id) void invokeTauri('cancel_netmind_oauth', { attemptId: id }).catch(() => {});
     if (oauthPollRef.current !== null) window.clearInterval(oauthPollRef.current);
     oauthPollRef.current = null;
   }, []);
@@ -134,6 +138,7 @@ export function useNetmindAuth({ source, onSuccess }: Options = {}) {
 
   const startOAuth = useCallback((type: OAuthType) => {
     if (signingIn.current) return;
+    abandonOAuth();
     const { accountsUrl, authApi } = getNetmindConfig();
     sessionStorage.setItem('nm-oauth-type', type);
     const url = `${accountsUrl}/auth.html?authApi=${authApi}/user/loginMsg/${type}`;
@@ -146,29 +151,33 @@ export function useNetmindAuth({ source, onSuccess }: Options = {}) {
     // Desktop: the Rust bridge opens auth.html in a child webview and buffers
     // the {code,state} result. Poll for it (delivery that doesn't depend on a
     // live Tauri event listener). Stop on first result or after ~3 min.
-    void openNetmindOAuth(url);
-    if (oauthPollRef.current !== null) {
-      window.clearInterval(oauthPollRef.current);
-    }
+    const id = crypto.randomUUID();
+    attemptRef.current = id;
+    void invokeTauri('open_netmind_oauth', { url, attemptId: id }).then(() => {
+      // Cancellation may have arrived before native window creation.
+      if (attemptRef.current !== id) void invokeTauri('cancel_netmind_oauth', { attemptId: id }).catch(() => {});
+    }).catch(() => {
+      if (attemptRef.current !== id) return;
+      abandonOAuth();
+      setError(i18n.t('pages.login.connectionFailed'));
+    });
     let elapsed = 0;
     const iv = window.setInterval(async () => {
       elapsed += 800;
-      const raw = await takeNetmindOAuthResult();
-      if (oauthPollRef.current !== iv) return;
+      const raw = await invokeTauri<string | null>('take_netmind_oauth_result', { attemptId: id }).catch(() => null);
+      if (oauthPollRef.current !== iv || attemptRef.current !== id) return;
       if (raw) {
-        window.clearInterval(iv);
-        oauthPollRef.current = null;
+        abandonOAuth();
         const msg = decodeOAuthPayload(raw);
         if (msg?.type === 'auth' && msg.code && msg.state) {
           void handleAuthCallbackRef.current?.(msg.code, msg.state);
         }
       } else if (elapsed >= 180000) {
-        window.clearInterval(iv);
-        oauthPollRef.current = null;
+        abandonOAuth();
       }
     }, 800);
     oauthPollRef.current = iv;
-  }, []);
+  }, [abandonOAuth]);
 
   const handleAuthCallback = useCallback(
     async (code: string, state: string) => {
@@ -333,15 +342,13 @@ export function useNetmindAuth({ source, onSuccess }: Options = {}) {
     window.addEventListener('message', onMessage);
     return () => {
       window.removeEventListener('message', onMessage);
-      if (oauthPollRef.current !== null) {
-        window.clearInterval(oauthPollRef.current);
-        oauthPollRef.current = null;
-      }
     };
   }, [handleAuthCallback]);
 
+  useEffect(() => abandonOAuth, [abandonOAuth]);
+
   return {
-    loading, error, bindInfo, checking, cancel, abandonOAuth,
+    loading, error, bindInfo, abandonOAuth,
     emailLogin, startOAuth, handleAuthCallback, submitBind, closeBind,
     sendResetCode, resetPassword,
   };

@@ -17,7 +17,6 @@
  * adding a well-meaning debug line.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import { Check, X } from 'lucide-react';
 import { ApiError } from '@/lib/apiError';
@@ -51,7 +50,7 @@ export function SignUpDialog({ onClose, onRegistered }: Props) {
   const [confirm, setConfirm] = useState('');
   const [code, setCode] = useState('');
   const [sending, setSending] = useState(false);
-  const { verify, checking, cancel } = usePowerCaptcha('register');
+  const { verify } = usePowerCaptcha('register');
   const [submitting, setSubmitting] = useState(false);
   const [codeSent, setCodeSent] = useState(false);
   const [cooldown, setCooldown] = useState(0);
@@ -124,7 +123,9 @@ export function SignUpDialog({ onClose, onRegistered }: Props) {
       // the server, so the funnel is the only trace it gets (mirrors
       // useNetmindAuth's reportAuthFunnel). Only email + category go to
       // analytics — never the code (see this file's header).
-      const message = e instanceof ApiError ? 'signup_code_rejected' : 'connection_failed';
+      const status = e instanceof ApiError ? e.status : 0;
+      const message = status === 429 ? 'rate_limited' :
+        status >= 400 && status < 500 ? 'signup_code_rejected' : 'connection_failed';
       setError(t('pages.signup.sendFailed'));
       api.reportAuthFunnel('signup_send_code_failed', email.trim().toLowerCase(), message);
       // NOTE: this masks the UI only. Fully closing registration enumeration
@@ -150,10 +151,10 @@ export function SignUpDialog({ onClose, onRegistered }: Props) {
       // re-type them one second later would be theatre.
       await onRegistered(email.trim().toLowerCase(), password);
     } catch (e) {
-      if (e instanceof ApiError && (e.status === 422 || e.detail === 'Human verification failed. Please try again.')) {
+      if (e instanceof ApiError && (e.detail === 'SIGNUP_INVALID_PROOF' || e.detail === 'Human verification failed. Please try again.')) {
         setError(`reCAPTCHA — ${t('common.retry')}`);
       } else {
-        setError(e instanceof ApiError ? e.message : t('pages.signup.failed'));
+        setError(e instanceof ApiError && e.status !== 422 ? e.message : t('pages.signup.failed'));
       }
     } finally {
       setSubmitting(false);
@@ -322,16 +323,6 @@ export function SignUpDialog({ onClose, onRegistered }: Props) {
         >
           {submitting ? t('pages.signup.creating') : t('pages.signup.submit')}
         </Button>
-        {checking && createPortal(
-          <button
-            type="button"
-            onClick={cancel}
-            className="fixed bottom-2 left-1/2 z-[2147483647] -translate-x-1/2 rounded bg-white px-3 py-1 text-black"
-          >
-            reCAPTCHA · {t('common.cancel')}
-          </button>,
-          document.body,
-        )}
 
         <p className="text-center text-xs" style={{ color: 'var(--nm-ink50)' }}>
           <button

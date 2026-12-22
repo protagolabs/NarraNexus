@@ -4,6 +4,10 @@ last_verified: 2026-12-22
 stub: false
 ---
 
+## 2026-12-22 — Power authentication
+
+Prevent the default Enter action on Power submit so it cannot activate the newly focused cancel button. The verification hook owns the modal.
+
 ## 2026-12-22 — Power verification review
 
 Changing tabs, signing up or opening password recovery invalidates the previous OAuth callback. The cancel action remains below the challenge frame.

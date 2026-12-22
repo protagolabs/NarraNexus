@@ -4,6 +4,10 @@ last_verified: 2026-12-22
 stub: false
 ---
 
+## 2026-12-22 — Power authentication
+
+Only proof errors trigger a verification retry hint. Ordinary validation failures show the signup error. Code delivery uses fixed rejection or transport categories.
+
 ## 2026-12-22 — Power verification review
 
 Cancellation leaves the form intact. Verification errors and signup validation failures prompt a retry. Only fixed categories reach the send-code funnel.

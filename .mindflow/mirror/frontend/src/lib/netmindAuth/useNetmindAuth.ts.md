@@ -4,6 +4,10 @@ last_verified: 2026-12-22
 stub: false
 ---
 
+## 2026-12-22 — Power authentication
+
+Each native OAuth window, poll and cancellation carries the same attempt UUID through invokeTauri. A stale completion cannot drain a newer flow. Opening email verification abandons pending OAuth.
+
 ## 2026-12-22 — Power verification review
 
 Email, OAuth exchange and binding share one submission lock. Starting email invalidates popup and polling callbacks. Verification exceptions release the lock. Only fixed failure categories are reported.

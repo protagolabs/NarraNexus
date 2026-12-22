@@ -7,5 +7,8 @@
   {"status":200,"body":{"success":false,"errcode":0},"outcome":"rejected"},
   {"status":429,"body":{"success":false},"outcome":"unavailable"},
   {"status":502,"body":{"errcode":3},"outcome":"unavailable"},
-  {"status":503,"body":"not JSON","outcome":"unavailable"}
+  {"status":503,"body":"not JSON","outcome":"unavailable"},
+  {"status":200,"body":{},"outcome":"unavailable"},
+  {"status":200,"body":[],"outcome":"unavailable"},
+  {"status":400,"body":{},"outcome":"unavailable"}
 ]

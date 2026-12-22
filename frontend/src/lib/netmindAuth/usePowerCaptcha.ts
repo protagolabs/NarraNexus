@@ -1,7 +1,8 @@
 /** Power's Enterprise policy challenge. Each frame owns exactly one widget. */
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef } from 'react';
+import i18n from '@/i18n';
 import { isTauri } from '../tauri';
-import { getNetmindConfig } from '../runtimeConfig';
+import { desktopCaptchaOrigin } from '../runtimeConfig';
 
 type Action = 'login' | 'register';
 export type PowerProof<A extends Action> = {
@@ -30,12 +31,17 @@ export class CaptchaError extends Error {
 // The native main WebView never evaluates remote scripts. Only a hosted HTTPS
 // page receives a port, and neither credentials nor native handles cross it.
 function challenge(action: Action, siteKey: string, signal: AbortSignal): Promise<string | null> {
-  const origin = isTauri()
-    ? (getNetmindConfig().authApi === 'https://auth-api.netmind.ai'
-      ? 'https://agent.narra.nexus' : 'https://dev-agent.narra.nexus')
-    : location.origin;
+  const origin = isTauri() ? desktopCaptchaOrigin() : location.origin;
   return new Promise((resolve, reject) => {
+    const previous = document.activeElement;
+    const dialog = document.createElement('dialog');
+    dialog.setAttribute('aria-label', 'reCAPTCHA');
+    dialog.style.cssText = 'margin:auto;width:100%;height:100%;max-width:none;max-height:none;background:transparent;padding:0;border:0';
     const frame = document.createElement('iframe');
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.textContent = `reCAPTCHA · ${i18n.t('common.cancel')}`;
+    button.className = 'absolute bottom-2 left-1/2 -translate-x-1/2 rounded bg-white px-3 py-1 text-black';
     const { port1, port2 } = new MessageChannel();
     let checking = false;
     let finished = false;
@@ -50,7 +56,11 @@ function challenge(action: Action, siteKey: string, signal: AbortSignal): Promis
       port1.close();
       port2.close();
       // Destroy the entire SDK context, including any open challenge frames.
-      frame.remove();
+      dialog.close?.();
+      dialog.remove();
+      if (previous instanceof HTMLElement) requestAnimationFrame(() => {
+        if (previous.isConnected && document.activeElement === document.body) previous.focus();
+      });
       if (reason) reject(new CaptchaError(reason));
       else resolve(token);
     }
@@ -82,13 +92,21 @@ function challenge(action: Action, siteKey: string, signal: AbortSignal): Promis
       }
     };
     signal.addEventListener('abort', cancel);
-    document.body.appendChild(frame);
+    button.onclick = cancel;
+    dialog.oncancel = cancel;
+    dialog.append(frame, button);
+    document.body.appendChild(dialog);
+    try {
+      dialog.showModal?.();
+      button.focus();
+    } catch {
+      finish(null, 'unavailable');
+    }
   });
 }
 
 export function usePowerCaptcha<A extends Action>(action: A) {
   const active = useRef<AbortController | null>(null);
-  const [checking, setChecking] = useState(false);
   const cancel = useCallback(() => active.current?.abort(), []);
   useEffect(() => cancel, [cancel]);
 
@@ -96,7 +114,6 @@ export function usePowerCaptcha<A extends Action>(action: A) {
     if (active.current) return null;
     const controller = new AbortController();
     active.current = controller;
-    setChecking(true);
     try {
       const siteKey = powerSiteKey();
       const token = await challenge(action, siteKey, controller.signal);
@@ -104,9 +121,8 @@ export function usePowerCaptcha<A extends Action>(action: A) {
       return { recaptchaToken: token, recaptchaAction: action, recaptchaKey: siteKey };
     } finally {
       active.current = null;
-      setChecking(false);
     }
   }, [action]);
 
-  return { verify, checking, cancel };
+  return { verify };
 }

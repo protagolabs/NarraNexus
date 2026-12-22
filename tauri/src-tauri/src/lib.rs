@@ -97,6 +97,7 @@ pub fn run() {
             // See commands/netmind_oauth.rs.
             commands::netmind_oauth::open_netmind_oauth,
             commands::netmind_oauth::take_netmind_oauth_result,
+            commands::netmind_oauth::cancel_netmind_oauth,
             // Unified auto-updater (Owner spec 2026-05-27). One state
             // machine, three UI entry points (startup hook below, tray
             // menu, Settings button) all kick the same pipeline; every

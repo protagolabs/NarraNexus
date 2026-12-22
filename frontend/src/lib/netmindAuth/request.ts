@@ -43,6 +43,7 @@ export async function netmindPost<T = unknown>(
   if (token) headers['token'] = `Bearer ${token}`;
   const resp = await guardedFetch(`${authApi}${path}`, {
     method: 'POST',
+    redirect: 'error',
     headers,
     body: encodeForm(body),
   });
@@ -50,12 +51,14 @@ export async function netmindPost<T = unknown>(
     throw new Error(`NetMind HTTP ${resp.status}`);
   }
   const json = (await resp.json()) as { success?: boolean; errcode?: number | string; data?: T; msg?: string };
-  if (!json || typeof json !== 'object') throw new Error('Invalid NetMind response');
-  if (json.success === false || ('errcode' in json && ![0, '0'].includes(json.errcode!))) {
+  if (!json || typeof json !== 'object' || Array.isArray(json) ||
+      (typeof json.success !== 'boolean' && !('errcode' in json))) {
+    throw new Error('Invalid NetMind response');
+  }
+  if (!resp.ok || json.success === false || ('errcode' in json && ![0, '0'].includes(json.errcode!))) {
     // A real rejection from the upstream (bad credentials, etc.) — mark it so
     // callers can mask it without also masking transport failures above.
     throw new NetmindApiError(json.msg || 'NetMind request failed');
   }
-  if (!resp.ok) throw new Error(`NetMind HTTP ${resp.status}`);
   return json.data as T;
 }

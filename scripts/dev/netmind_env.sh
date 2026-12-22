@@ -38,7 +38,7 @@
 # nexus_netmind_env returns non-zero on an unknown NEXUS_NETMIND_ENV; the
 # caller aborts.
 
-NEXUS_NETMIND_VARS="NARRANEXUS_ENABLE_POWER_LOGIN NETMIND_USE_SUBSCRIPTION_ENABLED NETMIND_AUTH_API_URL BILLING_API_BASE NETMIND_KEY_API_BASE NETMIND_INFERENCE_BASE VITE_ENABLE_POWER_LOGIN VITE_NETMIND_AUTH_API VITE_NETMIND_ACCOUNTS_URL VITE_NETMIND_SYS_CODE VITE_NETMIND_REGISTER_URL"
+NEXUS_NETMIND_VARS="NARRANEXUS_ENABLE_POWER_LOGIN NETMIND_USE_SUBSCRIPTION_ENABLED NETMIND_AUTH_API_URL BILLING_API_BASE NETMIND_KEY_API_BASE NETMIND_INFERENCE_BASE VITE_ENABLE_POWER_LOGIN VITE_NETMIND_AUTH_API VITE_NETMIND_ACCOUNTS_URL VITE_NETMIND_SYS_CODE VITE_NETMIND_REGISTER_URL VITE_POWER_RECAPTCHA_SITE_KEY VITE_POWER_RECAPTCHA_ORIGIN"
 
 NEXUS_NETMIND_FLAG_VARS="NARRANEXUS_ENABLE_POWER_LOGIN VITE_ENABLE_POWER_LOGIN"
 
@@ -55,9 +55,10 @@ nexus_netmind_env() {
         return 0
     fi
 
-    local auth accounts register billing key inference
+    local auth accounts register billing key inference captcha_origin
     case "${NEXUS_NETMIND_ENV:-prod}" in
         prod)
+            captcha_origin="https://agent.narra.nexus"
             auth="https://auth-api.netmind.ai"
             accounts="https://accounts.netmind.ai"
             register="https://www.netmind.ai/sign/register"
@@ -66,6 +67,7 @@ nexus_netmind_env() {
             inference="https://api.netmind.ai/inference-api"
             ;;
         dev)
+            captcha_origin="https://dev-agent.narra.nexus"
             auth="https://userauth.protago-dev.com"
             accounts="https://accounts.protago-dev.com"
             register="https://netmind-power-site.protago-dev.com/sign/register"
@@ -86,6 +88,7 @@ nexus_netmind_env() {
     export NETMIND_KEY_API_BASE="${NETMIND_KEY_API_BASE:-$key}"
     export NETMIND_INFERENCE_BASE="${NETMIND_INFERENCE_BASE:-$inference}"
     export VITE_ENABLE_POWER_LOGIN="${VITE_ENABLE_POWER_LOGIN:-true}"
+    export VITE_POWER_RECAPTCHA_ORIGIN="${VITE_POWER_RECAPTCHA_ORIGIN:-$captcha_origin}"
     export VITE_NETMIND_AUTH_API="${VITE_NETMIND_AUTH_API:-$auth}"
     export VITE_NETMIND_ACCOUNTS_URL="${VITE_NETMIND_ACCOUNTS_URL:-$accounts}"
     export VITE_NETMIND_SYS_CODE="${VITE_NETMIND_SYS_CODE:-f925fc2c}"
@@ -106,6 +109,8 @@ nexus_netmind_env_cmd() {
         if [ -n "$value" ]; then
             printf -v quoted '%q' "$value"
             out+="export $var=$quoted; "
+        elif [[ "$var" == VITE_POWER_RECAPTCHA_SITE_KEY ]]; then
+            out+="unset $var; "
         fi
     done
     printf '%s' "$out"

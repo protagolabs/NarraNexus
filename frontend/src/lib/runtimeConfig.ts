@@ -251,3 +251,14 @@ export function getWebAnalyticsConfig(): WebAnalyticsConfig {
   if (_isOfficialAnalyticsHost()) return { gtmId: _CLOUD_GTM_ID };
   return { gtmId: '' };
 }
+
+
+/** Desktop verification is hosted independently of Power API aliases or paths. */
+export function desktopCaptchaOrigin(): string {
+  const value = import.meta.env.VITE_POWER_RECAPTCHA_ORIGIN?.trim() || 'https://agent.narra.nexus';
+  const url = new URL(value);
+  if (url.protocol !== 'https:' || url.origin + '/' !== url.href) {
+    throw new Error('Invalid Power verification origin');
+  }
+  return url.origin;
+}

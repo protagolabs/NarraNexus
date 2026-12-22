@@ -4,6 +4,10 @@ last_verified: 2026-12-22
 stub: false
 ---
 
+## 2026-12-22 — Power authentication
+
+The verification iframe and focused cancel button share a native modal dialog. Escape and explicit cancellation release the frame. Restore focus after the form is enabled again. The low-score test key is localhost-only.
+
 ## 2026-12-22 — Power verification review
 
 Each submission owns an iframe and a single MessageChannel. The target origin is exact. The desktop uses a hosted HTTPS page without local bridge access. Dropping the frame destroys the entire SDK context on completion, timeout, cancellation or unmount. Blank keys fall through from config.js (powerRecaptchaSiteKey) to Vite and then the shared public default. The runtime injection is provided by deploy PR #100.

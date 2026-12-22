@@ -1,3 +1,4 @@
+import { ApiError } from '@/lib/apiError';
 /**
  * @file_name: SignUpDialog.test.tsx
  * @description: Signup form behaviour.
@@ -66,7 +67,7 @@ test('the code is capped at 6 characters', () => {
   expect(codeField().value).toBe('ABCDEF');
 });
 
-test('submit stays disabled until every field is valid', async () => {
+async function submitVerifiedSignup() {
   const onRegistered = renderDialog();
   const submit = screen.getByRole('button', { name: /pages.signup.submit/i });
   expect(submit).toBeDisabled();
@@ -101,6 +102,22 @@ test('submit stays disabled until every field is valid', async () => {
   expect(mockSignup).toHaveBeenCalledWith('a@b.com', 'Aa1!aaaa', 'A1B2C3', {
     recaptchaToken: 'signup-proof', recaptchaAction: 'register', recaptchaKey: params.siteKey,
   });
+  return onRegistered;
+}
+
+test.each([
+  ['SIGNUP_INVALID_INPUT', 'pages.signup.failed'],
+  ['SIGNUP_INVALID_PROOF', 'reCAPTCHA — common.retry'],
+])('handles %s without echoing the raw error', async (detail, text) => {
+  mockSignup.mockRejectedValue(new ApiError(422, 'raw response', detail));
+  const onRegistered = await submitVerifiedSignup();
+  expect(await screen.findByText(text)).toBeTruthy();
+  expect(onRegistered).not.toHaveBeenCalled();
+  expect(screen.queryByText('raw response')).toBeNull();
+});
+
+test('submit stays disabled until every field is valid', async () => {
+  const onRegistered = await submitVerifiedSignup();
   await vi.waitFor(() => expect(onRegistered).toHaveBeenCalled());
 });
 

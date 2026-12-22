@@ -4,6 +4,10 @@ last_verified: 2026-12-22
 stub: false
 ---
 
+## 2026-12-22 — Power authentication
+
+POST sets redirect to error. Arrays and envelopes missing both a Boolean success and an errcode are transport failures.
+
 ## 2026-12-22 — Power verification review
 
 Classify HTTP 408, 429 and 5xx before parsing the envelope. Only numeric or string zero is a valid explicit success code. The shared response fixture covers both web and proxy behavior.

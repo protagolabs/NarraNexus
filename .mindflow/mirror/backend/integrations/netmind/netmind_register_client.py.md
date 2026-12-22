@@ -4,6 +4,10 @@ last_verified: 2026-12-22
 stub: false
 ---
 
+## 2026-12-22 — Power authentication
+
+Treat arrays and missing success indicators as transport failures. Registration and login share response fixtures.
+
 ## 2026-12-22 — Power reCAPTCHA Enterprise
 
 仅 registerUser 附带验证三字段，保留表单编码。拒绝非零 errcode，日志和错误提示脱敏上游回显的凭证。

@@ -19,6 +19,7 @@ describe('netmindPost', () => {
     const [url, init] = f.mock.calls[0];
     expect(url).toBe('https://nm.test/user/emailLogin');
     expect((init as RequestInit).method).toBe('POST');
+    expect(init?.redirect).toBe('error');
     expect((init as RequestInit).headers).toMatchObject({
       'Content-Type': 'application/x-www-form-urlencoded',
     });

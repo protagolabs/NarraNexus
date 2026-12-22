@@ -169,7 +169,7 @@ def test_signup_requires_register_proof(client, monkeypatch, proof):
         "email": "a@b.com", "password": GOOD_PW, "verify_code": "123456", **proof,
     })
     assert response.status_code == 422
-    assert response.json() == {"detail": "SIGNUP_INVALID_INPUT"}
+    assert response.json() == {"detail": "SIGNUP_INVALID_PROOF"}
     stub.register.assert_not_called()
 
 
@@ -180,4 +180,5 @@ def test_signup_invalid_field_never_echoes_input(client, invalid):
         "email": "a@b.com", "password": GOOD_PW, "verify_code": "123456", **PROOF, **invalid,
     })
     assert response.status_code == 422
-    assert response.json() == {"detail": "SIGNUP_INVALID_INPUT"}
+    expected = "SIGNUP_INVALID_PROOF" if "recaptchaToken" in invalid else "SIGNUP_INVALID_INPUT"
+    assert response.json() == {"detail": expected}
