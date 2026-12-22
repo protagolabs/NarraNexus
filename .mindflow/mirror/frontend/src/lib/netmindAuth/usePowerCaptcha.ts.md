@@ -4,6 +4,10 @@ last_verified: 2026-12-22
 stub: false
 ---
 
+## 2026-12-22 — Verification menu ownership
+
+Each desktop attempt has a monotonically increasing generation assigned before asynchronous listener registration. Form recovery never waits for native IPC. A failed menu cleanup produces a fixed console warning. The browser regression test delays both installation and removal across immediate retries.
+
 ## 2026-12-22 — Verification shortcuts
 
 The macOS host handles Command+Period to cancel and Command+Shift+Period to focus the visible cancel button even when the provider frame owns keyboard focus. Per-attempt event names and disposal isolate retries. The DOM Escape path covers the outer and hosted documents only. Run tests/e2e/power_challenge_keyboard.py against a built frontend with Playwright to check nested frame focus using a simulated native bridge.

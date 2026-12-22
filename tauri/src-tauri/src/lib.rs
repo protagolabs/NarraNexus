@@ -259,10 +259,7 @@ pub fn run() {
             Ok(())
         })
         .on_menu_event(|app, event| {
-            let name: &str = event.id.as_ref();
-            if name.starts_with("power-cancel-") || name.starts_with("power-focus-") {
-                let _ = app.emit_to("main", name, ());
-            }
+            commands::power_challenge::dispatch(app, event.id.as_ref());
         })
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { .. } = event {

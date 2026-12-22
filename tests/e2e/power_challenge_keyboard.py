@@ -58,10 +58,24 @@ def main():
             HTMLDialogElement.prototype.showModal = undefined;
             Object.defineProperty(navigator, 'platform', {value: 'MacIntel'});
             window.handlers = {};
+            window.menus = new Set();
+            window.latest = 0;
             window.__TAURI__ = {
                 core: {invoke: async (cmd, args) => {
-                    if (cmd === 'power_challenge_menu')
-                        window.menu = args.enabled ? args.attempt : null;
+                    if (cmd !== 'power_challenge_menu') return;
+                    if (window.delay === (args.enabled ? 'install' : 'remove')) {
+                        window.delay = null;
+                        await new Promise(resolve => window.resume = resolve);
+                    }
+                    if (args.generation < latest) return;
+                    window.latest = args.generation;
+                    if (args.enabled) {
+                        menus.add('power-verification');
+                        window.menu = args.attempt;
+                    } else if (window.menu === args.attempt) {
+                        menus.delete('power-verification');
+                        window.menu = null;
+                    }
                 }},
                 event: {listen: async (key, fn) => {
                     handlers[key] = fn;
@@ -81,6 +95,30 @@ def main():
                 page.keyboard.press("Enter")
             page.wait_for_function("!document.querySelector('dialog') && !window.menu")
             assert page.evaluate("Object.keys(handlers).length === 0")
+            assert password.input_value() == "example-only"
+        for delayed in ("install", "remove"):
+            page.evaluate("delay => window.delay = delay", delayed)
+            password.press("Enter")
+            if delayed == "install":
+                page.wait_for_function("!!window.resume")
+            else:
+                page.wait_for_function("!!window.menu")
+            page.locator("dialog button").click()
+            page.wait_for_function("!!window.resume")
+            old = page.evaluate("window.menu")
+            password.press("Enter")
+            grid.focus()
+            page.wait_for_function("old => !!window.menu && window.menu !== old", arg=old)
+            current = page.evaluate("window.menu")
+            page.evaluate("() => { window.resume(); window.resume = null; }")
+            page.wait_for_function("Object.keys(handlers).length === 2")
+            assert page.evaluate("menus.size") == 1
+            assert page.evaluate("window.menu") == current
+            page.evaluate("handlers['power-focus-' + menu]()")
+            assert page.evaluate("document.activeElement === document.querySelector('dialog button')")
+            grid.focus()
+            page.evaluate("handlers['power-cancel-' + menu]()")
+            page.wait_for_function("!document.querySelector('dialog') && menus.size === 0")
             assert password.input_value() == "example-only"
         assert not [url for url in posts if url.endswith("/user/emailLogin")]
         browser.close()

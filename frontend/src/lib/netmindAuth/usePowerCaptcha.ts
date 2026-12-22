@@ -30,7 +30,10 @@ export class CaptchaError extends Error {
 
 // macOS menu shortcuts are handled by the application even while focus is
 // inside a cross-origin challenge. Each listener belongs to one submission.
+let lastGeneration = 0;
 async function desktopControls(button: HTMLButtonElement, cancel: () => void) {
+  const generation = Math.max(lastGeneration + 1, Date.now() * 1000);
+  lastGeneration = generation;
   const attempt = Array.from(crypto.getRandomValues(new Uint8Array(16)),
     b => b.toString(16).padStart(2, '0')).join('');
   const remove = await listenTauri('power-cancel-' + attempt, cancel);
@@ -38,11 +41,13 @@ async function desktopControls(button: HTMLButtonElement, cancel: () => void) {
   const cleanup = () => {
     remove?.();
     removeFocus?.();
-    void invokeTauri('power_challenge_menu', { attempt, enabled: false }).catch(() => {});
+    void invokeTauri('power_challenge_menu', { attempt, generation, enabled: false }).catch(() => {
+      console.warn('Could not remove verification menu');
+    });
   };
   try {
     if (!remove || !removeFocus) throw new Error('Native event channel unavailable');
-    await invokeTauri('power_challenge_menu', { attempt, enabled: true });
+    await invokeTauri('power_challenge_menu', { attempt, generation, enabled: true });
     button.textContent += ' (⌘.)';
     button.setAttribute('aria-keyshortcuts', 'Meta+.');
     return cleanup;

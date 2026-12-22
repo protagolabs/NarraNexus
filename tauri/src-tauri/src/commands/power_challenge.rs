@@ -1,10 +1,29 @@
 //! Route keyboard cancellation outside WebKit, including nested Google frames.
 use tauri::menu::{MenuItem, Submenu};
 
+mod owner;
+
+use std::sync::{LazyLock, Mutex};
+use tauri::{Emitter, Manager};
+
+static OWNER: LazyLock<Mutex<owner::Owner>> = LazyLock::new(Default::default);
+const MENU: &str = "power-verification";
+
+pub fn dispatch(app: &tauri::AppHandle, name: &str) {
+    if !matches!(name, "power-cancel" | "power-focus") {
+        return;
+    }
+    let attempt = OWNER.lock().ok().and_then(|slot| slot.attempt.clone());
+    if let Some(attempt) = attempt {
+        let _ = app.emit_to("main", &format!("{name}-{attempt}"), ());
+    }
+}
+
 #[tauri::command]
 pub async fn power_challenge_menu(
     window: tauri::WebviewWindow,
     attempt: String,
+    generation: u64,
     enabled: bool,
 ) -> Result<(), String> {
     if window.label() != "main"
@@ -13,19 +32,47 @@ pub async fn power_challenge_menu(
     {
         return Err("invalid verification context".into());
     }
-    use tauri::Manager;
-    let app = window.app_handle();
+    // Mutate the owner and the single AppKit menu on the same event loop.
+    let app = window.app_handle().clone();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    window
+        .run_on_main_thread(move || {
+            let result = update(&app, generation, attempt, enabled);
+            if let Err(error) = &result {
+                log::warn!("verification menu update failed: {error}");
+            }
+            let _ = tx.send(result);
+        })
+        .map_err(|e| e.to_string())?;
+    rx.await.map_err(|e| e.to_string())?
+}
+
+fn update(
+    app: &tauri::AppHandle,
+    generation: u64,
+    attempt: String,
+    enabled: bool,
+) -> Result<(), String> {
     let menu = app.menu().ok_or("application menu unavailable")?;
-    let id = format!("power-verification-{attempt}");
-    if !enabled {
-        if let Some(item) = menu.get(id.as_str()) {
+    if !OWNER
+        .lock()
+        .map_err(|_| "verification menu unavailable")?
+        .update(generation, attempt, enabled)
+    {
+        return Ok(());
+    }
+    if let Some(item) = menu.get(MENU) {
+        if !enabled {
             menu.remove(&item).map_err(|e| e.to_string())?;
         }
         return Ok(());
     }
+    if !enabled {
+        return Ok(());
+    }
     let cancel = MenuItem::with_id(
         app,
-        format!("power-cancel-{attempt}"),
+        "power-cancel",
         "Cancel Verification",
         true,
         Some("CmdOrCtrl+Period"),
@@ -33,13 +80,13 @@ pub async fn power_challenge_menu(
     .map_err(|e| e.to_string())?;
     let focus = MenuItem::with_id(
         app,
-        format!("power-focus-{attempt}"),
+        "power-focus",
         "Focus Cancel Button",
         true,
         Some("CmdOrCtrl+Shift+Period"),
     )
     .map_err(|e| e.to_string())?;
-    let submenu = Submenu::with_id_and_items(app, id, "Verification", true, &[&cancel, &focus])
+    let submenu = Submenu::with_id_and_items(app, MENU, "Verification", true, &[&cancel, &focus])
         .map_err(|e| e.to_string())?;
     menu.append(&submenu).map_err(|e| e.to_string())
 }
