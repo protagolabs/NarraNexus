@@ -123,6 +123,7 @@ class NetmindRegisterClient:
                 "email": email,
                 "password": password,
                 "verifyCode": verify_code,
+                "ckType": 1,  # Power requires Enterprise verification.
                 "recaptchaToken": recaptcha_token,
                 "recaptchaKey": recaptcha_key,
                 "recaptchaAction": "register",

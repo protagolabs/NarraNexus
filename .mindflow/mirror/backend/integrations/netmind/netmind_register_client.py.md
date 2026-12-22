@@ -43,3 +43,7 @@ stub: false
 ## 2026-12-22 — Untrusted errors
 
 Upstream messages can echo escaped or truncated credentials. Log only request metadata, status and fixed categories. Never include response snippets or exception text. Treat HTTP 408, 429 and 5xx as service errors. A refusal inside a 200 response still fails registration.
+
+## 2026-12-22 — Power contract confirmation
+
+Power requires ckType=1 alongside a fresh Enterprise proof. The application sets this constant directly and never accepts a caller-supplied override.

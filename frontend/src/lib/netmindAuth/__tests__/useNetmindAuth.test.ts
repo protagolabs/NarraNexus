@@ -42,7 +42,7 @@ describe('useNetmindAuth.emailLogin', () => {
     expect(netmindPost).toHaveBeenCalledWith('/user/emailLogin', expect.objectContaining({
       email: 'a@b.com', recaptchaAction: 'login', recaptchaToken: 'proof', recaptchaKey: 'key',
     }));
-    expect(netmindPost.mock.calls[0][1]).not.toHaveProperty('ckType');
+    expect(netmindPost.mock.calls[0][1]).toHaveProperty('ckType', 1);
     expect(netmindLogin).toHaveBeenCalledWith('nm-tok', undefined);
     expect(onSuccess).toHaveBeenCalledWith(expect.objectContaining({ success: true }), 'nm-tok');
   });

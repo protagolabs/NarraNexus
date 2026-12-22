@@ -377,7 +377,7 @@ async def test_register_forwards_proof_and_rejects_errcode(log_lines):
         )
     assert bodies == [{
         "email": ["a@b.com"], "password": [GOOD_PW], "verifyCode": ["424242"],
-        "subscribeFlag": ["1"], "recaptchaToken": ["private-proof"],
+        "subscribeFlag": ["1"], "ckType": ["1"], "recaptchaToken": ["private-proof"],
         "recaptchaKey": ["key"], "recaptchaAction": ["register"],
     }]
     assert "private-proof" not in str(exc.value) + "".join(log_lines)

@@ -190,3 +190,7 @@ NetMind、②exchange（打我们后端,服务端已落 [login-funnel]）、③o
 R2 的 mirror 声称「测试钉住」但只有 emailLogin 有用例（review 指出）。补齐：
 OAuth 直连失败→上报 netmind_oauth_failed;OAuth 成功但 exchange 失败→只
 setError 零上报（recvre9LlfwXAP 要区分的那个桶,不能错标）。
+
+## 2026-12-22 — Power contract confirmation
+
+Power requires ckType=1 alongside a fresh Enterprise proof. The application sets this constant directly and never accepts a caller-supplied override.

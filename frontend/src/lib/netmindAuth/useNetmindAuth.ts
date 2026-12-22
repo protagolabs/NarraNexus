@@ -105,6 +105,7 @@ export function useNetmindAuth({ source, onSuccess }: Options = {}) {
           password: encryptPassword(password, signStr),
           signStr,
           ...proof,
+          ckType: 1, // Power requires Enterprise verification.
         });
         if (!data?.loginToken) throw new Error('Missing login token');
         stage = 'exchange';
