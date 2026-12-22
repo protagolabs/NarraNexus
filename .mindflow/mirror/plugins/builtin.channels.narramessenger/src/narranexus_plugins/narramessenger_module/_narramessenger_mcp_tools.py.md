@@ -1,7 +1,7 @@
 ---
 code_file: plugins/builtin.channels.narramessenger/src/narranexus_plugins/narramessenger_module/_narramessenger_mcp_tools.py
 stub: false
-last_verified: 2026-09-09
+last_verified: 2026-12-22
 ---
 
 
@@ -198,7 +198,7 @@ in the room".
 ## Why it exists
 
 The agent-callable MCP tools for NarraMessenger. Registered on the module's
-FastMCP server (port 7833) via `register_narramessenger_mcp_tools`.
+FastMCP server (mounted on the shared MCP host, no port of its own) via `register_narramessenger_mcp_tools`.
 
 ## Tools
 
