@@ -2315,14 +2315,13 @@ class ApiClient {
     });
     if (!resp.ok) {
       // Try to parse a structured error so callers can act on it (B6 sensitive zip flow)
-      let detail: any = null;
-      try { detail = (await resp.json()).detail; } catch {}
-      const err: any = new Error(
-        detail?.message || `Export failed: ${resp.status}`
-      );
-      if (detail?.error_code) err.code = detail.error_code;
-      if (detail?.hits) err.hits = detail.hits;
-      err.status = resp.status;
+      const body = await resp.json().catch(() => null);
+      const detail = body?.detail;
+      const err = Object.assign(new Error(detail?.message || `Export failed: ${resp.status}`), {
+        status: resp.status,
+        ...(detail?.error_code && { code: detail.error_code }),
+        ...(detail?.hits && { hits: detail.hits }),
+      });
       throw err;
     }
     const cd = resp.headers.get('Content-Disposition') || '';
@@ -2516,7 +2515,6 @@ export function installMockApi(impl: MockApi): void {
 
 export const api: ApiClient = MOCK_ENABLED
   ? (() => {
-      // eslint-disable-next-line no-console
       console.info(
         '%c[MOCK]',
         'background:#111214;color:#fff;padding:2px 6px;border-radius:0;',

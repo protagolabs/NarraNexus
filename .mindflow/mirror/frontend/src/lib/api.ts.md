@@ -6,6 +6,8 @@ stub: false
 
 ## 2026-12-22 — Power reCAPTCHA Enterprise
 
+导出失败仍保留 HTTP 状态和可选的错误详情，非 JSON 响应使用状态码提示。
+
 signup 将注册表单和 register 凭证一同发给后端，发送邮箱验证码不携带凭证。
 
 ## 2026-10-30 — `deleteFile` 按段编码
