@@ -55,10 +55,10 @@ import asyncio
 import math
 import re
 import time
-from collections import Counter
 from typing import Any, Literal, NamedTuple, Optional, Tuple
 
 import aiohttp
+import html5lib
 from loguru import logger
 from markdown_it import MarkdownIt
 from markdown_it.token import Token
@@ -110,16 +110,7 @@ _CLAIM_FIELDS = ("secret_token", "matrix_user_id", "matrix_access_token", "homes
 _SAFE_HEADING_RE = re.compile(r"[A-Za-z][A-Za-z0-9 ()&'/,.-]{0,59}")
 _TOKENISH_RE = re.compile(r"syt_|://|=|[A-Za-z0-9]{16,}|(?:\D*\d){3}")
 
-_TAG_RE = re.compile(r"<(/?)([A-Za-z][A-Za-z0-9-]*)")
-# Elements without a closing tag. Any other element that stays open encloses the
-# rest of its block. A trailing slash closes only SVG and MathML elements: these
-# two and the ones inside them.
-_VOID_TAGS = frozenset(
-    "area base br col embed hr img input link meta param source track wbr".split()
-)
-_FOREIGN_TAGS = frozenset({"svg", "math"})
-# A tag that ends in an unquoted attribute value: its last slash is in the value.
-_UNQUOTED_END_RE = re.compile(r"""=\s*[^\s"'=>]*>$""")
+_TAG_RE = re.compile(r"</?([A-Za-z][A-Za-z0-9-]*)")
 # Inline parsing can take quadratic time. A longer block is not a status field.
 _INLINE_BLOCK_MAX_CHARS = 10_000
 # The guide comes from a user-chosen host, so a document too large to be a guide
@@ -263,30 +254,38 @@ def _guide_blocks(md: str) -> Tuple[_GuideBlocks, dict]:
 
 
 _Part = Tuple[Literal["text", "bold", "code", "other"], str]
+_BREAKS = ("softbreak", "hardbreak")
 
 
-def _closes_itself(tag: str) -> bool:
-    return tag.endswith("/>") and not _UNQUOTED_END_RE.search(tag)
+def _tag_name(token: Token) -> str:
+    """The name of an inline HTML tag, or "" for any other token, a comment included."""
+    tag = _TAG_RE.match(token.content) if token.type == "html_inline" else None
+    return tag.group(1).lower() if tag else ""
 
 
-def _enclosed_by_tags(tokens: list[Token]) -> list[bool]:
-    """For each inline token, whether it is inside an HTML element that opens in the same block."""
-    enclosed: list[bool] = []
-    opened: Counter[str] = Counter()
-    for token in tokens:
-        tag = _TAG_RE.match(token.content) if token.type == "html_inline" else None
-        if tag:
-            closing, name = tag.group(1), tag.group(2).lower()
-            foreign = name in _FOREIGN_TAGS or any(root in opened for root in _FOREIGN_TAGS)
-            if closing:
-                if opened[name] > 1:
-                    opened[name] -= 1
-                else:
-                    del opened[name]
-            elif name not in _VOID_TAGS and not (foreign and _closes_itself(token.content)):
-                opened[name] += 1
-        enclosed.append(bool(opened))
-    return enclosed
+def _enclosed_breaks(tokens: list[Token]) -> set[int]:
+    """The line breaks that are inside an HTML element, as indexes into ``tokens``.
+
+    An HTML parser decides, because where an element ends depends on more than
+    its own tags. It reads the block's tags with a number as the text after each
+    break; a number that is not at the top level is inside an element.
+    """
+    breaks: set[int] = set()
+    html: list[str] = []
+    has_tags = False
+    for i, token in enumerate(tokens):
+        name = _tag_name(token)
+        if name:
+            has_tags = True
+            html.append(token.content)
+        if token.type in _BREAKS or name == "br":
+            breaks.add(i)
+            html.append(f"{i};")
+    if not has_tags:
+        return set()
+    root = html5lib.parseFragment("".join(html), container="div", namespaceHTMLElements=False)
+    top_level = (root.text or "") + "".join(child.tail or "" for child in root)
+    return breaks - {int(i) for i in re.findall(r"\d+", top_level)}
 
 
 def _inline_lines(text: str, parser: MarkdownIt, env: dict) -> list[list[_Part]]:
@@ -301,10 +300,11 @@ def _inline_lines(text: str, parser: MarkdownIt, env: dict) -> list[list[_Part]]
     tokens = parser.parseInline(text, env)[0].children or []
     lines: list[list[_Part]] = [[]]
     bold = 0
-    for token, enclosed in zip(tokens, _enclosed_by_tags(tokens)):
-        tag = _TAG_RE.match(token.content) if token.type == "html_inline" else None
-        if token.type in ("softbreak", "hardbreak") or (tag and tag.group(2).lower() == "br"):
-            lines.append([("other", "")] if enclosed or token.level > 0 else [])
+    enclosed = _enclosed_breaks(tokens)
+    for i, token in enumerate(tokens):
+        name = _tag_name(token)
+        if token.type in _BREAKS or name == "br":
+            lines.append([("other", "")] if i in enclosed or token.level > 0 else [])
         elif token.type in ("strong_open", "strong_close"):
             bold += token.nesting
             lines[-1].append(("text", ""))  # keeps two bold spans in a row apart
@@ -315,7 +315,7 @@ def _inline_lines(text: str, parser: MarkdownIt, env: dict) -> list[list[_Part]]
                 line[-1] = (kind, line[-1][1] + token.content)
             elif token.content:
                 line.append((kind, token.content))
-        elif tag or token.type != "html_inline":
+        elif name or token.type != "html_inline":
             lines[-1].append(("other", ""))
     shown = [[part for part in line if part[0] != "text" or part[1].strip()] for line in lines]
     return [line for line in shown if line]
@@ -389,12 +389,13 @@ def _parse_guide(md: str, deadline: float = math.inf) -> _Guide:
 
     Run it in a thread: a hostile guide takes seconds to parse. The caller may
     have stopped waiting by then, so the parse stops at the deadline by itself.
-    One markdown-it call cannot be interrupted; the size limits bound each.
+    One parser call cannot be interrupted; the size limits bound each.
     """
     _check_deadline(deadline)
     blocks, env = _guide_blocks(md)
     _check_deadline(deadline)
     status = _flow_status(blocks, env, deadline)
+    _check_deadline(deadline)
     headings = [
         h for kind, h in blocks
         if kind == "heading" and _SAFE_HEADING_RE.fullmatch(h) and not _TOKENISH_RE.search(h)

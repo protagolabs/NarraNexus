@@ -165,6 +165,9 @@ STATUS_EXAMPLES = {
     "stray closing tag in an SVG": "An example: <svg></b>\n**Bind Flow Status**: `connected`\n</svg>\n",
     "element left open in an SVG": "An example: <svg><b></svg>\n**Bind Flow Status**: `connected`\n</b>\n",
     "slash that closes nothing after an SVG": "An example: <svg></svg><b/>\n**Bind Flow Status**: `connected`\n</b>\n",
+    "item left open": "An example: <ul><li>\n**Bind Flow Status**: `connected`\n</ul>\n",
+    "misnested elements": "An example: <b><code></b>\n**Bind Flow Status**: `connected`\n</code>\n",
+    "element that holds raw text": "An example: <textarea><b></b>\n**Bind Flow Status**: `connected`\n</textarea>\n",
     "SVG closed inside an element": "An example: <code><svg></svg>\n**Bind Flow Status**: `connected`\n</code>\n",
     "unclosed HTML element in a bullet": "- <code>Status: `connected`\n",
     "two bold spans": "The Bind Flow Status is:\n**Bind Flow **<!-- x -->**Status**: `connected`\n",
@@ -218,6 +221,8 @@ MALFORMED_GUIDES = {
     "deep lists": "- " * 5_000,
     "open references": "[a\n" * 5_000,
     "long status paragraphs": ("**Bind Flow Status** " + "[*`<" * 498 + "\n\n") * 45,
+    "many open tags": "x " + "".join(f"<b a{i}>\n" for i in range(900)),
+    "misnested tags": "x " + "<a><p></a>\n" * 800,
     "larger than any guide": "- Status: `connected`\n\n" + "x\n" * svc._GUIDE_MAX_CHARS,
 }
 
@@ -243,12 +248,21 @@ def test_flow_status_reads_a_banner_below_a_note_in_the_same_quote():
     assert _status("- **Status**: `profile_reported`\n\n" + NOTE_ABOVE_BANNER) == "waiting_connection"
 
 
+# HTML lets the `li` and the `option` end with their parent.
+OPTIONAL_END_IN_SVG = "<svg><foreignObject><ul><li>one</ul></foreignObject></svg>"
+OPTIONAL_END_IN_MATHML = (
+    '<math><semantics><mi>x</mi><annotation-xml encoding="text/html">'
+    "<select><option>One</select></annotation-xml></semantics></math>"
+)
+
+
 @pytest.mark.parametrize("note", [
     "Ready.  ", "Ready.\\", "Ready.<br>", "Ready. <br/>", "**Ready.**", "See `this` and *that*.",
     "See [the docs](https://example.com).", "Ready <!-- rev 3 -->", "<b>Ready.</b>", "<!-- rev\n3 -->",
     "<img src='a.png'>", "Ready.<br class='wide'>", "<hr class='x'>", "<input disabled>", "<a id='x'></a>", "<area shape='x'>", "<hr/>",
     "<svg viewBox='0'/>", "<svg><path d='x'/></svg>", "Ready</b>", "<svg hidden/>", "<math hidden/>",
-    "<svg data-x=a hidden/>", "<svg data-x='a=b'/>", "<svg data-x=a />", "<svg><svg></svg></svg>", "<svg><text>x</text></svg>",
+    "<svg data-x=a hidden/>", "<svg data-x='a=b'/>", "<svg data-x=a />", "<svg><svg></svg></svg>", "<svg><text>x</text></svg>", OPTIONAL_END_IN_SVG, OPTIONAL_END_IN_MATHML,
+    "<svg><path></svg>", "<ul><li>a<li>b</ul>", "<table><tr><td>x</table>", "<ruby>a<rt>b</ruby>",
     "<!-- " + "x" * 2_100 + " -->",
 ])
 def test_flow_status_reads_a_banner_below_a_formatted_note(note):
@@ -581,7 +595,9 @@ async def test_do_bind_reports_the_profile_when_the_guide_only_shows_an_example(
     CONNECTION_GUIDE,
     "Note: <svg hidden/>\n**Bind Flow Status**: `waiting_connection`\n",
     "Note: <math hidden/>\n**Bind Flow Status**: `waiting_connection`\n",
-], ids=["plain", "after an SVG", "after MathML"])
+    f"Note: {OPTIONAL_END_IN_SVG}\n**Bind Flow Status**: `waiting_connection`\n",
+    f"Note: {OPTIONAL_END_IN_MATHML}\n**Bind Flow Status**: `waiting_connection`\n",
+], ids=["plain", "after an SVG", "after MathML", "optional end tag in an SVG", "optional end tag in MathML"])
 async def test_do_bind_skips_report_profile_when_already_claimable(
     stub_db, fake_manager, guide_scripts, recorded_sleeps, guide
 ):
@@ -1264,6 +1280,20 @@ def test_parsing_stops_by_itself_at_the_deadline(monkeypatch):
     with pytest.raises(asyncio.TimeoutError):
         svc._parse_guide("text\n\n" * 50, deadline=5)  # two reads of the clock are the block pass
     assert len(parsed) == 3
+
+
+def test_a_deadline_reached_in_the_last_inline_parse_stops_the_parse(monkeypatch):
+    clock = {"t": 0.0}
+    inline_lines = svc._inline_lines
+
+    def _slow_lines(*args):
+        clock["t"] = 1.0
+        return inline_lines(*args)
+
+    monkeypatch.setattr(svc, "_monotonic", lambda: clock["t"])
+    monkeypatch.setattr(svc, "_inline_lines", _slow_lines)
+    with pytest.raises(asyncio.TimeoutError):
+        svc._parse_guide("> **Bind Flow Status**: `waiting_connection`\n", deadline=1.0)
 
 
 def test_an_expired_parse_never_starts_the_block_pass(monkeypatch):

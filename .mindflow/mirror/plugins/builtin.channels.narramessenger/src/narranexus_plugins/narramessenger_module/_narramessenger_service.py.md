@@ -27,10 +27,9 @@ The banner may start any line of its paragraph, because Markdown joins it with a
 `_inline_lines` splits a block into lines of typed parts (text, bold, code) from the inline tokens, and
 `_field_value` matches those parts. Never join them back into a string: an escaped `\*\*` would then pass for
 bold. Comments are dropped, a code span is one part, and a line inside an HTML element, a link or emphasis is
-not a field. An element that never closes encloses the rest of its block, except void
-elements (`_VOID_TAGS`). A trailing `/>` closes only an `svg` or `math` tag and tags inside one, as in HTML, and
-not when the slash ends an unquoted attribute value. Open tags are counted by name, so a nested element does not
-end the outer one of the same name. Two bold spans in a row stay two parts. Link definitions from the
+not a field. Where an element ends is `html5lib`'s answer
+(`_enclosed_breaks`): optional end tags, void and self-closing tags, SVG and MathML follow the HTML standard there,
+so do not add tag lists here. It runs only for a block that has inline tags. Two bold spans in a row stay two parts. Link definitions from the
 block pass go into the inline pass. An example read as
 `connected` would skip report-profile and spend the claim on a session that is not ready.
 `_parse_guide` returns the status with `shape`, the log line built from the same blocks, so nothing is parsed
@@ -39,9 +38,9 @@ twice. The host is user-chosen, so a block over
 runs in a thread, each call with its own parser. `_read_guide` puts fetch, thread queue and parse under the one
 `_STATUS_DEADLINE_S` clock, for the first read too, and refuses a result that arrives after it: a late status must
 not start a claim the caller has given up on. The parse checks the same deadline before and after the block
-pass and at every block, because a cancelled wait does not stop a running or queued thread; one markdown-it call
+pass and at every block and before the log line, because a cancelled wait does not stop a running or queued thread; one parser call
 is the most that still runs, bounded by the two size limits. There is no total budget and no raw-text pre-filter: a budget let
-a long note hide the banner after it, and raw text can spell the label with entities. markdown-it-py is declared in the root
+a long note hide the banner after it, and raw text can spell the label with entities. markdown-it-py and html5lib are declared in the root
 `pyproject.toml` next to the other channel libraries.
 
 A connected session skips profile submission and must still claim and persist credentials before success.
