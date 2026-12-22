@@ -19,7 +19,7 @@ import { flushSync } from 'react-dom';
 import { Card, Button, ScrollArea } from '@/components/ui';
 import { Dialog, DialogContent, DialogFooter } from '@/components/ui/Dialog';
 import { BracketEmptyState, BracketLoading } from '@/components/nm';
-import { useChatChannelBind } from '@/components/awareness/useChatChannelBind';
+import { useChatChannelBind } from '@/components/awareness/channelBind/useChatChannelBind';
 import { OnboardingJourney } from './OnboardingJourney';
 import { ChatHeader } from './ChatHeader';
 import { ComposerModelBadge } from './ComposerModelBadge';
@@ -883,7 +883,7 @@ export function ChatPanel({ onAgentComplete }: ChatPanelProps = {}) {
   // reads the agent's instructions) BEFORE the composer clears and
   // `startStreaming` flips `isLoading`, so a second Enter in that window used
   // to run the whole path again and send the same message twice.
-  const channelBind = useChatChannelBind();
+  const channelBind = useChatChannelBind(agentId);
   const submittingRef = useRef(false);
   const handleSubmit = async () => {
     if (submittingRef.current) return;
@@ -900,17 +900,14 @@ export function ChatPanel({ onAgentComplete }: ChatPanelProps = {}) {
     const hasContent = trimmed.length > 0 || pendingAttachments.length > 0;
     if (!hasContent || !agentId || !userId || uploadingCount > 0) return;
 
-    // Resolve one-time channel commands before steering or encoding a model turn.
-    const bind = channelBind.matchBind(trimmed);
-    if (bind) {
-      const composer = composerRef.current;
-      await bind(agentId, currentAgent?.name || agentId, () => {
-        if (composer && composer === composerRef.current && composer.getText().trim() === trimmed) {
-          composer.clear();
-        }
-      });
-      return;
-    }
+    // Deal with one-time bind links before steering or encoding a model turn.
+    // Not awaited: a bind must not hold the submit lock, other agents can send meanwhile.
+    if (channelBind.intercept({
+      agentId,
+      agentName: currentAgent?.name || agentId,
+      text: trimmed,
+      hasAttachments: pendingAttachments.length > 0,
+    })) return;
 
     const content = trimmed;
 

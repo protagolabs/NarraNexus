@@ -296,6 +296,10 @@
       "modelFramework": "Modèle & framework",
       "switchAgent": "Changer d'agent"
     },
+    "bindLink": {
+      "unrecognized": "Non envoyé. Copiez à nouveau le lien de liaison complet depuis NarraMessenger.",
+      "notAlone": "Non envoyé. Envoyez un seul lien de liaison, sans texte ni pièce jointe."
+    },
     "composerPrivacyHint": "Évitez de partager des informations personnelles sensibles.",
     "capabilities": {
       "subtitle": "Quels modules participent aux tours de cet agent. Les modules intégrés sont activés par défaut ; ceux installés par des plugins restent désactivés jusqu'à ce que vous les activiez. Les changements s'appliquent à la prochaine exécution.",
@@ -2498,14 +2502,9 @@
     }
   },
   "officeWatch": {
-    "liveBadge": "LIVE",
-    "close": "Fermer l'aperçu",
-    "desktopUnsupported": "L'aperçu en direct n'est pas encore disponible dans l'application de bureau.",
-    "desktopHint": "Ouvrez NarraNexus dans un navigateur pour voir l'aperçu en direct du document.",
     "loading": "Ouverture de l'aperçu en direct…",
     "loadError": "Impossible d'ouvrir l'aperçu en direct.",
-    "retry": "Réessayer",
-    "livePreview": "Aperçu en direct"
+    "retry": "Réessayer"
   },
   "common": {
     "close": "Fermer",

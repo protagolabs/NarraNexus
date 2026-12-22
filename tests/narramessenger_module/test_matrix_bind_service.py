@@ -19,6 +19,8 @@ Locks the contract of the live setup guide (re-probed 2026-11-03):
 """
 from __future__ import annotations
 
+import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -107,6 +109,47 @@ def test_auto_status_skips_examples_and_prefers_authoritative_banner():
     assert svc._flow_status("- Status: `connected extra`") == ""
 
 
+# Each example shows `connected` while the session itself is `waiting_profile`.
+STATUS_EXAMPLES = {
+    "indented code": "\n    - Status: `connected`\n",
+    "indented banner": "\n    **Bind Flow Status**: `connected`\n",
+    "tab-indented code": "\n\t- Status: `connected`\n",
+    "short fence inside a longer one": "````md\n```\n- Status: `connected`\n```\n- Status: `connected`\n````\n",
+    "other character inside a fence": "```\n~~~\n- Status: `connected`\n```\n",
+    "closing run with trailing text": "```\n``` not closed\n- Status: `connected`\n```\n",
+    "over-indented closing run": "```\n    ```\n- Status: `connected`\n```\n",
+    "indented fence": "   ~~~\n- Status: `connected`\n   ~~~~\n",
+    "quoted fence": "> ```\n> **Bind Flow Status**: `connected`\n> ```\n",
+    "bold prose": "Once **Status** `connected` is shown the bind is done.\n",
+    "bold prose with a colon": "It then reads **Status**: `connected`.\n",
+    "banner named in prose": "Wait until **Bind Flow Status**: `connected` appears.\n",
+    "list item that goes on": "- Status: `connected` means the bind is done.\n",
+}
+
+
+def _with_status_example(guide: str, example: str) -> str:
+    return f"{example}\n{guide}\n{example}"
+
+
+@pytest.mark.parametrize("example", STATUS_EXAMPLES.values(), ids=STATUS_EXAMPLES.keys())
+@pytest.mark.parametrize("item", ["- **Status**: `waiting_profile`", "- Status: `waiting_profile`"])
+def test_flow_status_ignores_examples_and_prose(example, item):
+    assert svc._flow_status(_with_status_example(f"## Bind Session\n{item}\n", example)) == "waiting_profile"
+
+
+def test_flow_status_reads_on_after_a_closed_or_quoted_fence():
+    item = "- Status: `waiting_profile`\n"
+    assert svc._flow_status("```\nx\n`````  \n" + item) == "waiting_profile"
+    # The quote ends, and an unclosed fence inside it ends with it.
+    assert svc._flow_status("> ```\n> x\n" + item) == "waiting_profile"
+    # Not a fence: a backtick info string cannot contain backticks.
+    assert svc._flow_status("``` a `b`\n" + item) == "waiting_profile"
+
+
+def test_flow_status_treats_an_unclosed_fence_as_code_to_the_end():
+    assert svc._flow_status("````\n- Status: `connected`\n```\n- Status: `connected`\n") == ""
+
+
 def test_flow_status_is_parsed_as_bare_identifier():
     # Free text after the status never rides along (it may be shown to the user).
     md = "> **Bind Flow Status**: `pending<script>alert(1)</script>`"
@@ -134,6 +177,43 @@ def test_flow_status_skips_fenced_examples():
         "## Bind Session\n- **Status**: `waiting_profile`\n"
     )
     assert svc._flow_status(md) == "waiting_profile"
+
+
+# Shared with frontend/src/components/awareness/channelBind/__tests__/bindDraft.test.ts.
+BIND_LINKS = json.loads((Path(__file__).parent / "bind_link_cases.json").read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize("text, url", BIND_LINKS["valid"])
+def test_parse_bind_command_reads_every_shared_valid_form(text, url):
+    token, base, is_auto = svc._parse_bind_command(text)
+    assert f"{base}/{token}/setup-guide{'/auto' if is_auto else ''}.md" == url
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text", BIND_LINKS["invalid"] + [
+    "https://api.netmind.chat/AbCd12/setup-guide.md https://api.netmind.chat/EfGh34/setup-guide.md",
+])
+async def test_unusable_guide_link_is_refused_without_a_request_or_an_echo(
+    stub_db, fake_manager, guide_scripts, log_lines, text
+):
+    result = await svc.do_bind(stub_db, agent_id="agent_x", bind_command=text)
+
+    assert result["success"] is False
+    assert "full bind link" in result["error"]
+    assert guide_scripts["get_urls"] == [] and guide_scripts["post_calls"] == []
+    joined = "\n".join(log_lines)
+    assert "bind failed at parse-link" in joined
+    assert "AbCd12" not in joined + result["error"]
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("AbCd12", ("AbCd12", "https://api.netmind.chat", False)),
+    ("narra bind AbCd12", ("AbCd12", "https://api.netmind.chat", False)),
+    ("https://narra.example.org/AbCd12/setup-guide/auto.md", ("AbCd12", "https://narra.example.org", True)),
+    ("", ("", "https://api.netmind.chat", False)),
+])
+def test_parse_bind_command_keeps_loose_and_custom_host_input(text, expected):
+    assert svc._parse_bind_command(text) == expected
 
 
 def test_parse_claim_requires_every_field():
@@ -306,6 +386,24 @@ async def test_do_bind_from_a_fresh_link_reports_profile_claims_then_completes(
     assert cred.nexus_principal_id == "00000000-0000-0000-0000-000000000000"
     assert cred.nexus_profile_id == "prof-9"
     assert cred.enabled is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("example", STATUS_EXAMPLES.values(), ids=STATUS_EXAMPLES.keys())
+async def test_do_bind_reports_the_profile_first_when_a_guide_shows_status_examples(
+    stub_db, fake_manager, guide_scripts, recorded_sleeps, example
+):
+    guide_scripts["guides"] = [_with_status_example(g, example) for g in (PROFILE_GUIDE, CONNECTION_GUIDE)]
+    guide_scripts["post_responses"] = [_ok({}), _ok(CLAIM), _ok(READY)]
+
+    result = await svc.do_bind(stub_db, agent_id="agent_x", bind_command=LINK)
+
+    assert result["success"] is True
+    assert _urls(guide_scripts) == [
+        "https://api.netmind.chat/bind-agent/report-profile?token=yGO3BL",
+        CLAIM_URL,
+        READY_URL,
+    ]
 
 
 @pytest.mark.asyncio
@@ -913,6 +1011,11 @@ def test_guide_shape_drops_fenced_comments_and_token_shaped_headings():
     assert "yGO3BL" not in shape and "://" not in shape
     assert "deadbeef" not in shape
     assert "Authentication" in shape and "Narra Messenger Agent Integration" in shape
+
+
+def test_guide_shape_drops_headings_inside_nested_and_indented_code():
+    md = "# Guide\n````\n```\n# inner example\n```\n# outer example\n````\n## Authentication\n"
+    assert svc._guide_shape(md).endswith("headings=['Guide', 'Authentication']")
 
 
 @pytest.mark.asyncio

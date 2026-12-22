@@ -81,17 +81,18 @@ _KNOWN_ERROR_CODES = frozenset({"WRONG_STATE"})
 # bound looked like before this was added.
 PLATFORM_TAG = "nexus"
 
-# The bind state machine's position as the guide renders it: the pre-profile
-# guide says `- **Status**: `waiting_profile`` under "Bind Session", the
-# connected one `> **Bind Flow Status**: `waiting_connection``. Auto guides
-# also use plain list items. Constrain the value to a bare identifier so it
-# can be logged and named to the user without reflecting free text.
-_AUTO_STATUS_RE = re.compile(
-    r"^[ \t]*-[ \t]+Status:[ \t]*`([A-Za-z][A-Za-z0-9_]{0,39})`[ \t]*\r?$",
-    re.MULTILINE,
+# The bind state machine's position as the guide renders it: a banner,
+# `> **Bind Flow Status**: `waiting_connection``, or a list item,
+# `- **Status**: `waiting_profile`` (legacy) / `- Status: ...` (auto). Both are
+# anchored to the line start so a sentence that mentions a status never counts.
+# Constrain the value to a bare identifier so it can be logged and named to the
+# user without reflecting free text.
+_FLOW_BANNER_RE = re.compile(
+    r"^[ >]*\*\*Bind Flow Status\*\*:[ \t]*`?([A-Za-z][A-Za-z0-9_]{0,39})", re.MULTILINE
 )
-_FLOW_STATUS_RE = re.compile(
-    r"\*\*(?:Bind Flow )?Status\*\*\W{0,4}`?([A-Za-z][A-Za-z0-9_]{0,39})"
+_STATUS_ITEM_RE = re.compile(
+    r"^ {0,3}-[ \t]+(?:\*\*Status\*\*|Status):[ \t]*(`?)([A-Za-z][A-Za-z0-9_]{0,39})\1[ \t]*$",
+    re.MULTILINE,
 )
 # Statuses at which the runtime credentials can be claimed. `connected` is a
 # session whose bind already completed: the claim decides (it is refused once
@@ -100,13 +101,17 @@ _CLAIMABLE_STATUSES = frozenset({"waiting_connection", "connected"})
 # Fields the claim response must carry, each a non-empty string.
 _CLAIM_FIELDS = ("secret_token", "matrix_user_id", "matrix_access_token", "homeserver_url")
 # `## Heading` lines — the guide's section layout, logged when the session
-# never reaches the credential step so an upstream format change is visible in logs. Fenced code
-# blocks are stripped first (their `# comment` lines would match, and the
-# guide's examples carry tokens), and only plain-prose headings are kept.
-_FENCE_RE = re.compile(r"(```|~~~).*?(\1|\Z)", re.DOTALL)
+# never reaches the credential step so an upstream format change is visible in
+# logs. Read from `_prose` only (code blocks have `# comment` lines, and the
+# guide's examples carry tokens), and only plain-text headings are kept.
 _HEADING_RE = re.compile(r"^#{1,3}\s+(.+?)\s*$", re.MULTILINE)
 _SAFE_HEADING_RE = re.compile(r"[A-Za-z][A-Za-z0-9 ()&'/,.-]{0,59}")
 _TOKENISH_RE = re.compile(r"syt_|://|=|[A-Za-z0-9]{16,}|(?:\D*\d){3}")
+
+# CommonMark code blocks. A backtick fence cannot have a backtick in its info string.
+_FENCE_OPEN_RE = re.compile(r" {0,3}(`{3,}(?=[^`]*$)|~{3,})")
+_INDENTED_CODE_RE = re.compile(r" {4}| {0,3}\t")
+_QUOTE_PREFIX_RE = re.compile(r"(?: {0,3}> ?)*")
 
 # report-profile advances the session to ``waiting_connection``, but the guide
 # served right after it can still be the previous state, so the re-fetch waits
@@ -130,24 +135,45 @@ _STATUS_DEADLINE_S = 12.0
 _sleep = asyncio.sleep
 _monotonic = time.monotonic
 
-# `.../<token>/setup-guide...` inside a pasted link
-_URL_TOKEN_RE = re.compile(
-    r"https?://([A-Za-z0-9_.\-]+)/([A-Za-z0-9_\-]+)/setup-guide(?P<auto>/auto\.md\b)?", re.IGNORECASE
+# One URL inside a pasted command. Quotes, brackets, Markdown marks and
+# non-ASCII text end it, and so does the start of the next URL.
+_URL_RE = re.compile(r"https?://(?:(?!https?://)[A-Za-z0-9_\-./~:%?#@!$&+,;=])+", re.IGNORECASE)
+_URL_TRAILING_PUNCTUATION = ".,;:!?_~"
+_GUIDE_HINT_RE = re.compile(r"(?:/|%2F)setup-guide", re.IGNORECASE)
+_GUIDE_URL_RE = re.compile(
+    r"(?i:https?)://([A-Za-z0-9_.\-]+)/([A-Za-z0-9_\-]+)/setup-guide(/auto)?\.md"
 )
+
+
+class _InvalidGuideLink(ValueError):
+    """The pasted text has a setup-guide link that cannot be used as it stands."""
+
+
+def _parse_guide_url(url: str) -> Optional[Tuple[str, str, bool]]:
+    """``(token, backend_base_url, is_auto)`` of one guide URL, or None for any other path."""
+    bare = re.split(r"[?#]", url.rstrip(_URL_TRAILING_PUNCTUATION), maxsplit=1)[0]
+    m = _GUIDE_URL_RE.fullmatch(bare)
+    return (m.group(2), f"https://{m.group(1).lower()}", bool(m.group(3))) if m else None
 
 
 def _parse_bind_command(bind_command: str) -> Tuple[str, str, bool]:
     """Extract ``(token, backend_base_url, is_auto)`` from a pasted command/link.
 
-    Accepts a full auto guide URL or legacy URL (``https://host/<token>/setup-guide.md``) or a looser
-    ``narra bind <token>`` / bare-token paste. Defaults the base URL to
-    ``api.netmind.chat`` when only a bare token is given.
+    Accepts a guide URL (``https://host/<token>/setup-guide.md`` or
+    ``.../setup-guide/auto.md``) or a looser ``narra bind <token>`` / bare-token
+    paste, which defaults the base URL to ``api.netmind.chat``.
+
+    Raises ``_InvalidGuideLink`` unless a pasted guide link names exactly one
+    session by an exact path: guessing would bind through a link the user did
+    not paste. The frontend's ``bindDraft.ts`` reads the same link forms.
     """
     s = (bind_command or "").strip()
-    m = _URL_TOKEN_RE.search(s)
-    if m:
-        host, token = m.group(1), m.group(2)
-        return token, f"https://{host}", bool(m.group("auto"))
+    if _GUIDE_HINT_RE.search(s):
+        links = {_parse_guide_url(url) for url in _URL_RE.findall(s) if _GUIDE_HINT_RE.search(url)}
+        link = links.pop() if len(links) == 1 else None
+        if link is None:
+            raise _InvalidGuideLink
+        return link
     # Looser paste: take the last token-looking word that isn't noise.
     words = re.findall(r"[A-Za-z0-9_\-]{4,64}", s)
     skip = {"narra", "bind", "agent", "agents", "setup", "guide", "https",
@@ -173,23 +199,46 @@ async def _agent_profile(db, agent_id: str) -> Tuple[str, str]:
     return name, bio
 
 
+def _prose(md: str) -> str:
+    """The guide without its fenced and indented code blocks (CommonMark rules).
+
+    A fence closes on a run of its own character at least as long as the opening
+    one, or where the block quote holding it ends; unclosed, it runs to the end.
+    """
+    prose: list[str] = []
+    fence, depth = "", 0
+    for line in md.splitlines():
+        if fence:
+            quote = re.match(rf"(?: {{0,3}}> ?){{{depth}}}", line)
+            if quote:
+                closing = rf" {{0,3}}{fence[0]}{{{len(fence)},}}[ \t]*"
+                if re.fullmatch(closing, line[quote.end():]):
+                    fence = ""
+                continue
+            fence = ""
+        prefix = _QUOTE_PREFIX_RE.match(line).group()
+        body = line[len(prefix):]
+        opening = _FENCE_OPEN_RE.match(body)
+        if opening:
+            fence, depth = opening.group(1), prefix.count(">")
+        elif not _INDENTED_CODE_RE.match(body):
+            prose.append(line)
+    return "\n".join(prose)
+
+
 def _flow_status(md: str) -> str:
     """The guide's bind status as a bare identifier, or "" when it shows none.
 
-    Fenced code blocks are skipped (an example could carry a ``**Status**``
-    line), and the specific ``Bind Flow Status`` label wins over a bare
-    ``Status`` wherever each appears, so the result never depends on which
-    block NarraMessenger renders first.
+    The ``Bind Flow Status`` banner wins over a ``Status`` list item wherever
+    each appears, so the result never depends on which block NarraMessenger
+    renders first.
     """
-    prose = _FENCE_RE.sub("", md or "")
-    matches = list(_FLOW_STATUS_RE.finditer(prose))
-    for m in matches:
-        if m.group(0).startswith("**Bind Flow"):
-            return m.group(1)
-    if matches:
-        return matches[0].group(1)
-    auto = _AUTO_STATUS_RE.search(prose)
-    return auto.group(1) if auto else ""
+    prose = _prose(md)
+    banner = _FLOW_BANNER_RE.search(prose)
+    if banner:
+        return banner.group(1)
+    item = _STATUS_ITEM_RE.search(prose)
+    return item.group(2) if item else ""
 
 
 def _parse_claim(data: dict) -> Optional[dict[str, str]]:
@@ -215,16 +264,15 @@ def _guide_shape(md: str) -> str:
     """A secret-free description of a guide for the log: size, status, sections.
 
     Never includes a value from the guide body — only the length, the
-    identifier-shaped flow status and the prose section headings (fenced
+    identifier-shaped flow status and the prose section headings (code
     blocks stripped, headings limited to a plain-text alphabet, anything
     token-shaped dropped).
     """
     if not md:
         return "empty"
     status = _flow_status(md) or "?"
-    prose = _FENCE_RE.sub("", md)
     headings = [
-        h for h in _HEADING_RE.findall(prose)
+        h for h in _HEADING_RE.findall(_prose(md))
         if _SAFE_HEADING_RE.fullmatch(h) and not _TOKENISH_RE.search(h)
     ][:12]
     return f"len={len(md)} flow_status={status} headings={headings}"
@@ -402,7 +450,14 @@ async def do_bind(db, agent_id: str, bind_command: str) -> dict[str, Any]:
     failure is logged with the step it happened at (``_fail``).
     """
     started = _monotonic()
-    token, base_url, is_auto = _parse_bind_command(bind_command)
+    try:
+        token, base_url, is_auto = _parse_bind_command(bind_command)
+    except _InvalidGuideLink:
+        return _fail(
+            agent_id, "parse-link",
+            "This is not a complete NarraMessenger bind link. Paste one full "
+            "bind link exactly as shown under My Agents → Bind Agents.",
+        )
     if not token:
         return _fail(
             agent_id, "parse-link",

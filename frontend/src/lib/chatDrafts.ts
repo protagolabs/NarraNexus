@@ -46,6 +46,31 @@ export function setChatDraft(agentId: string, value: string): void {
   writeAll(map);
 }
 
+/** The text of a mounted composer, which is newer than the stored draft. */
+interface LiveDraft {
+  getText: () => string;
+  clear: () => void;
+}
+
+const liveDrafts = new Map<string, LiveDraft>();
+
+/** Make a mounted composer the owner of its agent's draft. Returns the release function. */
+export function registerLiveDraft(agentId: string, draft: LiveDraft): () => void {
+  liveDrafts.set(agentId, draft);
+  return () => {
+    if (liveDrafts.get(agentId) === draft) liveDrafts.delete(agentId);
+  };
+}
+
+/** Drop an agent's draft once its text was consumed, unless it has been edited since. */
+export function discardChatDraft(agentId: string, consumed: string): void {
+  const live = liveDrafts.get(agentId);
+  const current = live ? live.getText() : getChatDraft(agentId);
+  if (current.trim() !== consumed.trim()) return;
+  if (live) live.clear();
+  else setChatDraft(agentId, '');
+}
+
 // ── team rooms ─────────────────────────────────────────────────────────────
 //
 // The room composer had no draft at all: switching rooms or navigating away

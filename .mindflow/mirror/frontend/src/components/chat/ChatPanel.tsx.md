@@ -4,9 +4,12 @@ last_verified: 2026-12-22
 stub: false
 ---
 
-## 2026-12-22 — Channel setup commands
+## 2026-12-22 — bind links leave before steer and send
 
-Check for channel setup before steer, studio encoding, and history. Cancel and errors preserve the draft. On success clear only the same unchanged composer.
+`submitOnce` offers each draft, with whether attachments are pending, to [[useChatChannelBind.ts]]
+before steer, studio encoding and history. The call is not awaited: a bind and its dialogs must not
+hold `submittingRef`, or another agent could not send meanwhile. The pending line shows only while
+the selected agent's own bind is running.
 
 ## 2026-09-11 — the header's Model & framework panel is back (OWNER-REQUIRED)
 

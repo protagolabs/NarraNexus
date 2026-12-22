@@ -1,8 +1,14 @@
 ---
 code_file: frontend/src/lib/chatDrafts.ts
-last_verified: 2026-08-14
+last_verified: 2026-12-22
 stub: false
 ---
+
+## 2026-12-22 — 已消费的草稿按 agent 丢弃
+
+`discardChatDraft(agentId, consumed)`：绑定链接用掉之后，只清**提交它的那个 agent** 的草稿，且只在
+文本没再改过时才清。输入框挂载着就以它的文本为准（`registerLiveDraft`，由 [[Composer.tsx]] 登记），
+否则比较 localStorage 里的那份。只改存储不够：挂载中的输入框会在卸载时把旧文本写回去。
 
 # chatDrafts.ts — 半句话不该因为你离开就没了
 

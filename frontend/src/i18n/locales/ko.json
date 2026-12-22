@@ -296,6 +296,10 @@
       "modelFramework": "모델 및 프레임워크",
       "switchAgent": "에이전트 전환"
     },
+    "bindLink": {
+      "unrecognized": "전송하지 않았습니다. NarraMessenger에서 전체 바인딩 링크를 다시 복사하세요.",
+      "notAlone": "전송하지 않았습니다. 글이나 첨부 없이 바인딩 링크 하나만 보내세요."
+    },
     "composerPrivacyHint": "민감한 개인정보는 공유하지 마세요.",
     "capabilities": {
       "subtitle": "이 에이전트의 턴에 참여할 모듈을 선택합니다. 내장 모듈은 기본적으로 켜져 있고, 플러그인이 설치한 모듈은 직접 켤 때까지 꺼져 있습니다. 변경 사항은 다음 실행부터 적용됩니다.",
@@ -2497,14 +2501,9 @@
     }
   },
   "officeWatch": {
-    "liveBadge": "LIVE",
-    "close": "미리보기 닫기",
-    "desktopUnsupported": "데스크톱 앱에서는 실시간 미리보기를 아직 사용할 수 없습니다.",
-    "desktopHint": "브라우저에서 NarraNexus를 열면 실시간 문서 미리보기를 볼 수 있습니다.",
     "loading": "실시간 미리보기를 여는 중…",
     "loadError": "실시간 미리보기를 열 수 없습니다.",
-    "retry": "다시 시도",
-    "livePreview": "실시간 미리보기"
+    "retry": "다시 시도"
   },
   "common": {
     "close": "닫기",

@@ -361,6 +361,10 @@
       "switchAgent": "切换 agent",
       "viewProfile": "查看 Agent 资料"
     },
+    "bindLink": {
+      "unrecognized": "未发送。请从 NarraMessenger 重新复制完整的绑定链接。",
+      "notAlone": "未发送。请单独发送一个绑定链接，不带其他文字或附件。"
+    },
     "composerPrivacyHint": "请勿分享敏感个人信息。",
     "steer": {
       "sendTitle": "并入本次运行(回车)",
@@ -2998,14 +3002,9 @@
     }
   },
   "officeWatch": {
-    "liveBadge": "LIVE",
-    "close": "关闭预览",
-    "desktopUnsupported": "桌面应用暂不支持实时预览。",
-    "desktopHint": "在浏览器中打开 NarraNexus 查看文档实时预览。",
     "loading": "正在打开实时预览…",
     "loadError": "无法打开实时预览。",
-    "retry": "重试",
-    "livePreview": "实时预览"
+    "retry": "重试"
   },
   "marketplace": {
     "tabs": {

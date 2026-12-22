@@ -4,9 +4,26 @@ stub: false
 last_verified: 2026-12-22
 ---
 
-## 2026-12-22 — Chat binding
+## 2026-12-22 — exact guide links, status outside code
 
-Parse unbolded status bullets from auto guides outside fenced examples. A connected session skips profile submission and must still claim and persist credentials before success.
+**Links.** `_parse_bind_command` takes the whole URL and accepts only `/<token>/setup-guide.md` and
+`/<token>/setup-guide/auto.md`; the query and outer punctuation are dropped. Text with a
+`/setup-guide` link of any other shape, or with links to different sessions, raises
+`_InvalidGuideLink`, and `do_bind` fails at `parse-link` with a fixed message that contains neither
+the link nor the token. It never falls through to the bare-token reading, which would pick a word out
+of the URL. Bare tokens, `narra bind <token>` and other hosts work as before (the host is
+user-chosen and egress-gated). The composer's [[bindDraft.ts]] reads the same forms;
+`tests/narramessenger_module/bind_link_cases.json` runs in both suites.
+
+**Status.** `_prose` removes code blocks line by line with CommonMark rules (closing run of the same
+character and at least the opening length, up to 3 spaces of indent, unclosed runs to the end, a
+quoted fence ends with its quote, indented code). `_flow_status` reads the `Bind Flow Status` banner
+first, then a `- **Status**:` / `- Status:` list item. Both are anchored to the line, and the list item
+must hold nothing but the value, so a sentence about a status never counts. An example read as
+`connected` would skip report-profile and spend the claim on a session that is not ready.
+`_guide_shape` reads headings from the same `_prose`.
+
+A connected session skips profile submission and must still claim and persist credentials before success.
 
 ## 2026-12-21 — Auto bind links
 
@@ -19,7 +36,7 @@ Auto links use the same /setup-guide/auto.md path for the initial read and polli
 **Why.** NarraMessenger changed the connected guide: it no longer prints any credential ("This guide never prints the bearer"). Its "Narra CLI Local Handoff" section instead has the agent `POST /bind-agent/claim-credentials?token=<bind_token>` (no body), whose JSON carries `secret_token` (the Narra bearer), `matrix_user_id`, `matrix_access_token` and `homeserver_url`. The claim is accepted **once** per bind link; a retry is accepted for 10 minutes. Probed against the live api.netmind.chat on 2026-11-03 with a real bind link.
 
 **What changed.**
-- All regex credential scraping is gone (`_BEARER_RE`, `_MATRIX_ACCESS_TOKEN_RE`, `_HOMESERVER_RE`, `_MATRIX_USER_RE`, `_parse_setup_guide`). The guide is read only for its status (`_flow_status`). `_FLOW_STATUS_RE` matches both layouts — the pre-profile `- **Status**: `waiting_profile`` and the connected `> **Bind Flow Status**: `waiting_connection`` — and `_flow_status` skips fenced blocks and prefers the `Bind Flow Status` label over a bare `Status` wherever each appears, so block order never decides (the live connected guide has only the banner, but a layout that keeps the Bind Session block above it must not read as `waiting_profile`).
+- All regex credential scraping is gone (`_BEARER_RE`, `_MATRIX_ACCESS_TOKEN_RE`, `_HOMESERVER_RE`, `_MATRIX_USER_RE`, `_parse_setup_guide`). The guide is read only for its status (`_flow_status`). It reads both layouts — the pre-profile `- **Status**: `waiting_profile`` and the connected `> **Bind Flow Status**: `waiting_connection`` — skips code blocks and prefers the `Bind Flow Status` label over a bare `Status` wherever each appears, so block order never decides (the live connected guide has only the banner, but a layout that keeps the Bind Session block above it must not read as `waiting_profile`).
 - `do_bind` drives the state machine by status: not in `_CLAIMABLE_STATUSES` (`waiting_connection`, `connected`) → report-profile → `_await_claimable` (the same bounded re-read as before, now waiting for the status instead of a bearer) → claim → homeserver egress gate → runtime-ready → upsert.
 - `_parse_claim` requires all four fields as non-empty strings; anything less fails at step `claim-credentials` before runtime-ready, so the remote side is never completed with a credential we cannot use. The log names the fields that arrived as non-empty strings (never values).
 - The claim response is parsed in memory and **never logged**; the incomplete-claim log names which fields arrived, never their values.
@@ -41,7 +58,7 @@ Auto links use the same /setup-guide/auto.md path for the initial read and polli
 
 **Why.** The bearer appears in the setup guide once the bind session reaches `waiting_connection`. `do_bind` POSTed report-profile and re-read the guide **once, immediately** (the whole bind took 128–239 ms), so a guide still rendering the previous state turned into a failed bind. `_await_bearer` now re-reads it with growing delays (`_REVEAL_DELAYS`) and stops as soon as the bearer shows up; a guide that already has the bearer skips the wait entirely. The wait gives up at `_REVEAL_DEADLINE_S` (14 s measured from the start of `do_bind`, fetches included, leaving ~6 s for runtime-ready and the upsert; it logs at info why it ended — each re-read runs under `wait_for` with the remaining time, which is safe because a read has no side effects): the cloud `narra_bind` MCP tool reaches this through `HttpStore` (`module_system/data_access/channel_store.py`) with a 20 s HTTP budget, and a wait that outlived it would report a bind that actually succeeded as a timeout. It bounds the wait only: runtime-ready still runs under the session's 25 s timeout, so a late bearer followed by a slow runtime-ready can still pass 20 s (rare; the retry finds the bearer at once and completes). runtime-ready is deliberately not cut short either — cancelling it mid-request can leave the remote side bound and ours not. When the time left is no longer than the next delay the wait ends instead of sleeping for nothing. Do NOT put a timeout around all of `do_bind` instead — cancelling between runtime-ready and the upsert leaves the remote side bound and ours not. An empty re-read (404/5xx) keeps the last guide that did arrive, so the status the user is told is not lost. runtime-ready is still only called once the bearer is in hand, so a session that never releases it is never completed remotely and nothing is persisted.
 
-**What the user sees when it still fails.** `_not_revealed_message` names the guide's `Bind Flow Status` (parsed by `_FLOW_STATUS_RE`, anchored to the rendered `**Bind Flow Status**` label, as a bare identifier — at most 40 `[A-Za-z0-9_]` chars, so upstream free text can never ride along) and tells them to confirm on the NarraMessenger side or generate a new link.
+**What the user sees when it still fails.** `_not_revealed_message` names the guide's `Bind Flow Status` (parsed by `_flow_status`, anchored to the rendered `**Bind Flow Status**` label, as a bare identifier — at most 40 `[A-Za-z0-9_]` chars, so upstream free text can never ride along) and tells them to confirm on the NarraMessenger side or generate a new link.
 
 **Logging.** Every failure returns through `_fail(agent_id, step, message, detail)`, which logs the step (`parse-link`, `egress-gate`, `setup-guide`, `report-profile`, `reveal-bearer`, `homeserver-gate`, `runtime-ready`, `connect-gate`, `network`, `matrix-access-token`). When the bearer or the Matrix token is missing, the detail is `_guide_shape(guide)`: length, flow status, whether the word `Bearer` occurs, and the prose section headings. Fenced code blocks (``` and ~~~) are stripped first (their `# comment` lines look like headings and the guide's examples carry the bind token / Matrix token), headings must fit a plain-text alphabet, and anything token-shaped (`syt_`, `://`, `=`, 16+ alphanumerics, 3+ digits — catches a UUID-style token) is dropped — so an upstream format change shows up in the log instead of having to be guessed. A non-OK report-profile that is let through (WRONG_STATE / no code) is logged at info with its status. Anything that can carry caller- or host-controlled text is bounded: the report-profile code at 100 chars, the connect-gate message at 200 with the bind token replaced, and a network failure logs **only the exception class** — aiohttp's messages embed the request URL, which carries the bind token (`Connection timeout to host https://…/<token>/setup-guide.md`).
 
@@ -184,7 +201,7 @@ DB. Here WE always pick Direct Matrix and always write the row.
 
 - **Single input = a pasted bind command/link.** `_parse_bind_command` extracts
   the `<token>` from either guide URL (and derives the base URL
-  from the host), or falls back to the last token-looking word for a looser
+  from the host), refuses any other setup-guide link, or falls back to the last token-looking word for a looser
   `narra bind <token>` paste, defaulting the base to `api.netmind.chat`.
 - **Flow** (current, 2026-12-21): GET setup-guide → if its status is not yet
   `waiting_connection`, `report-profile` (the agent's name+bio from the `agents`
@@ -203,7 +220,7 @@ DB. Here WE always pick Direct Matrix and always write the row.
 ## Gotchas
 
 - **The status label is the only thing still read from the markdown**
-  (`_FLOW_STATUS_RE`) — if NarraMessenger renames it, binds fail at
+  (`_FLOW_BANNER_RE`, `_STATUS_ITEM_RE`) — if NarraMessenger renames it, binds fail at
   `await-connection` and the log's `_guide_shape` shows the new layout.
 - **The bind state machine may require human confirmation** on the
   NarraMessenger side before `waiting_connection`. If so, `do_bind` returns an

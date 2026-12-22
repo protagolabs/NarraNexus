@@ -361,6 +361,10 @@
       "switchAgent": "Switch agent",
       "viewProfile": "View agent profile"
     },
+    "bindLink": {
+      "unrecognized": "Not sent. Copy the full bind link from NarraMessenger again.",
+      "notAlone": "Not sent. Send one bind link on its own, without text or files."
+    },
     "composerPrivacyHint": "Avoid sharing sensitive personal information.",
     "steer": {
       "sendTitle": "Send into this run (Enter)",
@@ -2998,14 +3002,9 @@
     }
   },
   "officeWatch": {
-    "liveBadge": "LIVE",
-    "close": "Close preview",
-    "desktopUnsupported": "Live preview is not yet available in the desktop app.",
-    "desktopHint": "Open NarraNexus in a browser to see the live document preview.",
     "loading": "Opening live preview…",
     "loadError": "Could not open the live preview.",
-    "retry": "Retry",
-    "livePreview": "Live preview"
+    "retry": "Retry"
   },
   "marketplace": {
     "tabs": {
