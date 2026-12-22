@@ -98,6 +98,7 @@ pub fn run() {
             commands::netmind_oauth::open_netmind_oauth,
             commands::netmind_oauth::take_netmind_oauth_result,
             commands::netmind_oauth::cancel_netmind_oauth,
+            commands::power_challenge::power_challenge_menu,
             // Unified auto-updater (Owner spec 2026-05-27). One state
             // machine, three UI entry points (startup hook below, tray
             // menu, Settings button) all kick the same pipeline; every
@@ -256,6 +257,12 @@ pub fn run() {
 
             log::info!("NarraNexus started, DB: {}", db_path.display());
             Ok(())
+        })
+        .on_menu_event(|app, event| {
+            let name: &str = event.id.as_ref();
+            if name.starts_with("power-cancel-") || name.starts_with("power-focus-") {
+                let _ = app.emit_to("main", name, ());
+            }
         })
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { .. } = event {

@@ -4,6 +4,10 @@ last_verified: 2026-12-22
 stub: false
 ---
 
+## 2026-12-22 — Verification shortcuts
+
+The macOS host handles Command+Period to cancel and Command+Shift+Period to focus the visible cancel button even when the provider frame owns keyboard focus. Per-attempt event names and disposal isolate retries. The DOM Escape path covers the outer and hosted documents only. Run tests/e2e/power_challenge_keyboard.py against a built frontend with Playwright to check nested frame focus using a simulated native bridge.
+
 ## 2026-12-22 — Power authentication
 
 On WebViews without showModal, use an explicit overlay with focus containment, temporary aria-hidden for siblings and a capture-phase Escape handler. The hosted document can also cancel through its private channel.

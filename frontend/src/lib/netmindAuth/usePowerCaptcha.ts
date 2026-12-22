@@ -1,7 +1,7 @@
 /** Power's Enterprise policy challenge. Each frame owns exactly one widget. */
 import { useCallback, useEffect, useRef } from 'react';
 import i18n from '@/i18n';
-import { isTauri } from '../tauri';
+import { invokeTauri, isTauri, listenTauri } from '../tauri';
 import { desktopCaptchaOrigin } from '../runtimeConfig';
 
 type Action = 'login' | 'register';
@@ -28,6 +28,30 @@ export class CaptchaError extends Error {
   }
 }
 
+// macOS menu shortcuts are handled by the application even while focus is
+// inside a cross-origin challenge. Each listener belongs to one submission.
+async function desktopControls(button: HTMLButtonElement, cancel: () => void) {
+  const attempt = Array.from(crypto.getRandomValues(new Uint8Array(16)),
+    b => b.toString(16).padStart(2, '0')).join('');
+  const remove = await listenTauri('power-cancel-' + attempt, cancel);
+  const removeFocus = await listenTauri('power-focus-' + attempt, () => button.focus());
+  const cleanup = () => {
+    remove?.();
+    removeFocus?.();
+    void invokeTauri('power_challenge_menu', { attempt, enabled: false }).catch(() => {});
+  };
+  try {
+    if (!remove || !removeFocus) throw new Error('Native event channel unavailable');
+    await invokeTauri('power_challenge_menu', { attempt, enabled: true });
+    button.textContent += ' (⌘.)';
+    button.setAttribute('aria-keyshortcuts', 'Meta+.');
+    return cleanup;
+  } catch (error) {
+    cleanup();
+    throw error;
+  }
+}
+
 // The native main WebView never evaluates remote scripts. Only a hosted HTTPS
 // page receives a port, and neither credentials nor native handles cross it.
 function challenge(action: Action, siteKey: string, signal: AbortSignal): Promise<string | null> {
@@ -47,6 +71,15 @@ function challenge(action: Action, siteKey: string, signal: AbortSignal): Promis
     let finished = false;
     let timer = window.setTimeout(() => finish(null, 'unavailable'), 15_000);
     const cancel = () => finish(null);
+    let releaseControls: (() => void) | undefined;
+    if (isTauri() && /Mac/.test(navigator.platform)) {
+      void desktopControls(button, cancel).then(cleanup => {
+        if (finished) cleanup();
+        else releaseControls = cleanup;
+      }).catch(() => {
+        // Keep the visible button and DOM keyboard paths on older launchers.
+      });
+    }
 
     // Older WKWebView lacks native dialog support and inert. Keep focus and
     // assistive navigation inside the overlay until the attempt settles.
@@ -64,6 +97,7 @@ function challenge(action: Action, siteKey: string, signal: AbortSignal): Promis
     function finish(token: string | null, reason?: CaptchaError['reason']) {
       if (finished) return;
       finished = true;
+      releaseControls?.();
       signal.removeEventListener('abort', cancel);
       window.clearTimeout(timer);
       port1.close();
