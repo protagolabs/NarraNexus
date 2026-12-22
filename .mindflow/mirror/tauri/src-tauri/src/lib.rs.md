@@ -3,6 +3,10 @@ code_file: tauri/src-tauri/src/lib.rs
 last_verified: 2026-12-22
 ---
 
+## 2026-12-22 — Native reservation
+
+Register the synchronous reserve_power_challenge command alongside the menu command.
+
 ## 2026-12-22 — Verification menu ownership
 
 Delegate native verification menu events to power_challenge::dispatch to resolve the active attempt at dispatch time.

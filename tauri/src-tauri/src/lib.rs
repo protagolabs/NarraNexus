@@ -98,6 +98,7 @@ pub fn run() {
             commands::netmind_oauth::open_netmind_oauth,
             commands::netmind_oauth::take_netmind_oauth_result,
             commands::netmind_oauth::cancel_netmind_oauth,
+            commands::power_challenge::reserve_power_challenge,
             commands::power_challenge::power_challenge_menu,
             // Unified auto-updater (Owner spec 2026-05-27). One state
             // machine, three UI entry points (startup hook below, tray

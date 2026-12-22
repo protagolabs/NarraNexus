@@ -54,24 +54,32 @@ def main():
         password = page.locator("input[type=password]").first
         page.locator("input[type=email]").first.fill("local@example.test")
         password.fill("example-only")
-        page.evaluate("""() => {
+        bridge = """() => {
             HTMLDialogElement.prototype.showModal = undefined;
             Object.defineProperty(navigator, 'platform', {value: 'MacIntel'});
             window.handlers = {};
             window.menus = new Set();
-            window.latest = 0;
+            window.latest = Number(sessionStorage.latest || 0);
             window.__TAURI__ = {
                 core: {invoke: async (cmd, args) => {
+                    if (cmd === 'reserve_power_challenge') {
+                        sessionStorage.allocated = Number(sessionStorage.allocated || 0) + 1;
+                        return Number(sessionStorage.allocated);
+                    }
                     if (cmd !== 'power_challenge_menu') return;
+                    if (window.rejectInstall && args.enabled) return false;
                     if (window.delay === (args.enabled ? 'install' : 'remove')) {
                         window.delay = null;
                         await new Promise(resolve => window.resume = resolve);
                     }
-                    if (args.generation < latest) return;
+                    if (args.generation < latest) return false;
+                    if (args.enabled && args.generation !== Number(sessionStorage.allocated)) return false;
+                    sessionStorage.latest = args.generation;
                     window.latest = args.generation;
                     if (args.enabled) {
                         menus.add('power-verification');
                         window.menu = args.attempt;
+                        return true;
                     } else if (window.menu === args.attempt) {
                         menus.delete('power-verification');
                         window.menu = null;
@@ -82,7 +90,8 @@ def main():
                     return () => delete handlers[key];
                 }}
             };
-        }""")
+        }"""
+        page.evaluate(bridge)
         for command in ("focus", "cancel"):
             password.press("Enter")
             grid = page.frame_locator("dialog iframe").frame_locator("iframe").locator("button")
@@ -120,6 +129,24 @@ def main():
             page.evaluate("handlers['power-cancel-' + menu]()")
             page.wait_for_function("!document.querySelector('dialog') && menus.size === 0")
             assert password.input_value() == "example-only"
+        # Keep simulated native ownership while reloading a fresh JS document.
+        before = page.evaluate("latest")
+        page.reload()
+        page.locator("input[type=email]").first.fill("local@example.test")
+        password.fill("example-only")
+        page.evaluate(bridge)
+        page.evaluate("() => { const now = Date.now(); Date.now = () => now - 60000; }")
+        password.press("Enter")
+        grid.focus()
+        page.wait_for_selector('dialog button[aria-keyshortcuts="Meta+."]')
+        assert page.evaluate("latest") > before
+        page.evaluate("handlers['power-cancel-' + menu]()")
+        page.wait_for_function("!document.querySelector('dialog') && menus.size === 0")
+        page.evaluate("window.rejectInstall = true")
+        password.press("Enter")
+        grid.focus()
+        assert page.locator("dialog button").get_attribute("aria-keyshortcuts") is None
+        page.locator("dialog button").click()
         assert not [url for url in posts if url.endswith("/user/emailLogin")]
         browser.close()
 

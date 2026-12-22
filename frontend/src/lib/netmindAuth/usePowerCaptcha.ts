@@ -30,10 +30,10 @@ export class CaptchaError extends Error {
 
 // macOS menu shortcuts are handled by the application even while focus is
 // inside a cross-origin challenge. Each listener belongs to one submission.
-let lastGeneration = 0;
-async function desktopControls(button: HTMLButtonElement, cancel: () => void) {
-  const generation = Math.max(lastGeneration + 1, Date.now() * 1000);
-  lastGeneration = generation;
+async function desktopControls(button: HTMLButtonElement, cancel: () => void, done: () => boolean) {
+  // Reserve before awaiting listener registration. The counter survives reloads.
+  const generation = await invokeTauri<number>('reserve_power_challenge');
+  if (done()) return () => {};
   const attempt = Array.from(crypto.getRandomValues(new Uint8Array(16)),
     b => b.toString(16).padStart(2, '0')).join('');
   const remove = await listenTauri('power-cancel-' + attempt, cancel);
@@ -47,7 +47,9 @@ async function desktopControls(button: HTMLButtonElement, cancel: () => void) {
   };
   try {
     if (!remove || !removeFocus) throw new Error('Native event channel unavailable');
-    await invokeTauri('power_challenge_menu', { attempt, generation, enabled: true });
+    if (done()) return cleanup;
+    const installed = await invokeTauri<boolean>('power_challenge_menu', { attempt, generation, enabled: true });
+    if (installed !== true || done()) return cleanup;
     button.textContent += ' (⌘.)';
     button.setAttribute('aria-keyshortcuts', 'Meta+.');
     return cleanup;
@@ -78,7 +80,7 @@ function challenge(action: Action, siteKey: string, signal: AbortSignal): Promis
     const cancel = () => finish(null);
     let releaseControls: (() => void) | undefined;
     if (isTauri() && /Mac/.test(navigator.platform)) {
-      void desktopControls(button, cancel).then(cleanup => {
+      void desktopControls(button, cancel, () => finished).then(cleanup => {
         if (finished) cleanup();
         else releaseControls = cleanup;
       }).catch(() => {

@@ -4,6 +4,10 @@ last_verified: 2026-12-22
 stub: false
 ---
 
+## 2026-12-22 — Native reservation
+
+Request a native reservation before registering listeners. The application process owns ordering across page reloads. Only an affirmative installation response enables the shortcut hint.
+
 ## 2026-12-22 — Verification menu ownership
 
 Each desktop attempt has a monotonically increasing generation assigned before asynchronous listener registration. Form recovery never waits for native IPC. A failed menu cleanup produces a fixed console warning. The browser regression test delays both installation and removal across immediate retries.

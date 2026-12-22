@@ -19,13 +19,25 @@ pub fn dispatch(app: &tauri::AppHandle, name: &str) {
     }
 }
 
+// Synchronous so IPC reserves the order before any asynchronous listener setup.
+#[tauri::command]
+pub fn reserve_power_challenge(window: tauri::WebviewWindow) -> Result<u64, String> {
+    if window.label() != "main" {
+        return Err("invalid verification context".into());
+    }
+    Ok(OWNER
+        .lock()
+        .map_err(|_| "verification menu unavailable")?
+        .reserve())
+}
+
 #[tauri::command]
 pub async fn power_challenge_menu(
     window: tauri::WebviewWindow,
     attempt: String,
     generation: u64,
     enabled: bool,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     if window.label() != "main"
         || attempt.len() != 32
         || !attempt.bytes().all(|c| c.is_ascii_hexdigit())
@@ -52,23 +64,23 @@ fn update(
     generation: u64,
     attempt: String,
     enabled: bool,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let menu = app.menu().ok_or("application menu unavailable")?;
     if !OWNER
         .lock()
         .map_err(|_| "verification menu unavailable")?
         .update(generation, attempt, enabled)
     {
-        return Ok(());
+        return Ok(false);
     }
     if let Some(item) = menu.get(MENU) {
         if !enabled {
             menu.remove(&item).map_err(|e| e.to_string())?;
         }
-        return Ok(());
+        return Ok(enabled);
     }
     if !enabled {
-        return Ok(());
+        return Ok(false);
     }
     let cancel = MenuItem::with_id(
         app,
@@ -88,5 +100,6 @@ fn update(
     .map_err(|e| e.to_string())?;
     let submenu = Submenu::with_id_and_items(app, MENU, "Verification", true, &[&cancel, &focus])
         .map_err(|e| e.to_string())?;
-    menu.append(&submenu).map_err(|e| e.to_string())
+    menu.append(&submenu).map_err(|e| e.to_string())?;
+    Ok(true)
 }
