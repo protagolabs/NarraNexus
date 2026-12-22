@@ -1,7 +1,7 @@
 ---
 code_file: plugins/builtin.channels.narramessenger/src/narranexus_plugins/narramessenger_module/
 stub: false
-last_verified: 2026-11-19
+last_verified: 2026-12-22
 ---
 
 ## Why it exists
@@ -14,15 +14,22 @@ NarraMessenger（前身 NexusMatrix）是 NetMind 基于 Matrix 的 IM 平台。
 
 - **传输是 Matrix 原生（Direct Matrix）。** trigger 用 matrix-nio 对 homeserver 做持续的 `/sync`
   long-poll 收消息，回复和主动外发都是 `room_send`。早期版本走过 Narra 的 Gateway 轮询 + `/chat/send`
-  （纯 HTTP、没有 Matrix client），2026-07 起整体换成 Matrix，Gateway trigger 已删除；
-  代码或旧文档里若还提到 Gateway 传输，都是历史。
+  （纯 HTTP、没有 Matrix client），2026-07 起整体换成 Matrix，我们这边的 Gateway trigger 已删除。
+  NarraMessenger 侧的 `POST /api/agent-gateway/connect` 仍是它支持的 fallback，只是我们的绑定流程不再走它。
 - **每条要回复的消息先过 Narra 的 `authorize-event`**，失败即拒（fail-closed）。群里不 @ 的消息只进记忆、不回复。
 - **房间是不是 1:1** 先看 Narra 写的 `ai.netmind.room_creation.v1` 状态，再退回到「有效成员数」
   （要排除每个托管房间里都有的 appservice 机器人）。
 - **附件走 Matrix 媒体**：入站经鉴权下载后落到 workspace，出站用 `narra_send_media`。
 - **绑定用 claim**：`narra_bind` 向 Narra 领取一次凭据（secret token + Matrix 身份），不从 setup guide 里抓。
+- **绑定的两个出网目标都要过公网 URL 闸**：bind link 由用户粘贴，homeserver URL 来自 claim 响应，
+  两者都可能被攻击者控制。云端请求前都要过 `assert_public_http_url_in_cloud`，连接固定到校验过的地址，
+  并且从不跟随重定向；桌面/本地模式不设这道闸。新增任何绑定期外呼都要接上它，
+  见 `_narramessenger_service.py.md`。
 - **narra-cli 由平台提供**：模型只通过 `narra_cli` MCP 工具调用，token 和 endpoint 按绑定注入，
   模型自己不安装、不配置。
+- **`narra_cli` 透传先过命令安全层**：首个 token 必须在 `ALLOWED_DOMAINS` 白名单里，`configure` / `doctor` / `im send` 拒绝，
+  agent 自带的 `--token` / `--token-file` / `--endpoint` 一律拒绝（否则会覆盖注入，把 bearer 发到任意 host）。
+  真正的注入防线是 `shlex.split` + `shell=False`。见 `_narra_command_security.py.md`。
 - **语音通话**是一个独立子系统，在 `voice/` 子包里（Narra RTC 语音契约，当前做到 v15 的回复绑定和控制面）。
 
 ## Files
@@ -35,9 +42,14 @@ NarraMessenger（前身 NexusMatrix）是 NetMind 基于 Matrix 的 IM 平台。
 - `narramessenger_context_builder.py` — 每轮的 prompt 组装和 turn envelope。
 - `descriptor.py` — 渠道描述符：凭据 schema、回复工具登记、trigger / service 的引用。
 - `contribution.py` — 清单里点名的贡献表（modules / triggers）。
-- `routes.py` / `plugin_hooks.py` — 后端路由（绑定、状态、语音预热）和后端 hook。
+- `routes.py` — 只有来电预热的两条机器对机器路由（`POST /api/narramessenger/prewarm`、
+  `GET /api/narramessenger/prewarm/status`），由 NarraMessenger 后端在语音呼叫振铃时调用。
+  绑定、凭据查看和解绑走通用的 `/api/channels/narramessenger/…` 路由，不在这个文件里。
+- `plugin_hooks.py` — 只实现 `onWillExportManagedChannels`（Manyfold 凭据导出）。
+- `narra_cli_client.py` — 启动 narra-cli 的唯一入口：定位二进制、注入 token 和 endpoint、把 CWD 设为 agent workspace。
 - `api.py` — 这个插件包对其他包公开的 facade。
 - `voice/` — 语音通话子系统，见 `voice/__init__.py.md`。
 - `resources/` — 随包分发的静态资源（精简版 narra-cli 命令参考）。
 
-MCP server 名是 `narramessenger_module`。端口不在这个包里声明。
+MCP server 名是 `narramessenger_module`。平台不按模块分端口：host 在同一个 `MCP_PORT` 上
+把每个 server 挂到 `/mcp/<server_name>`（见 `module_runner.py`）。

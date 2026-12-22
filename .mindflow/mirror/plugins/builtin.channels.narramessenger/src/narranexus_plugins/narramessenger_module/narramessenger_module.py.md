@@ -1,7 +1,7 @@
 ---
 code_file: plugins/builtin.channels.narramessenger/src/narranexus_plugins/narramessenger_module/narramessenger_module.py
 stub: false
-last_verified: 2026-11-19
+last_verified: 2026-12-22
 ---
 
 ## 2026-11-19 — import 路径跟随 `voice/` 子包
@@ -283,7 +283,8 @@ behaviour), and `build_extra_data` (trust signal + threaded ids). Mirrors
 - **Calls**: `NarramessengerClient.chat_send`, `NarramessengerCredentialManager`.
 - **Fed by**: `NarramessengerTrigger._maybe_claim_owner` (owner identity —
   see that trigger's mirror doc for the write side of the X2/X3 fix).
-- **MCP**: port 7833, server name `narramessenger_module`.
+- **MCP**: server name `narramessenger_module`, mounted at `/mcp/narramessenger_module` on the
+  shared `MCP_PORT` (no module owns a port).
 
 ## Gotchas
 
