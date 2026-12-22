@@ -4,6 +4,10 @@ last_verified: 2026-12-22
 stub: false
 ---
 
+## 2026-12-22 — Power verification review
+
+Both signup handlers use a scoped APIRoute to replace validation errors with 422 SIGNUP_INVALID_INPUT. FastAPI may otherwise serialize the complete request, including credentials, for missing fields.
+
 ## 2026-12-22 — Power reCAPTCHA Enterprise
 
 注册请求要求非空 recaptchaToken、recaptchaKey 和固定的 register 动作。凭证由 Power 校验，注册限流和邮箱验证码仍独立生效。

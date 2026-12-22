@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>reCAPTCHA</title>
+<body>
+<button type="button" hidden disabled class="g-recaptcha" data-callback="verified"
+        data-error-callback="failed" data-expired-callback="failed"></button>
+<script>
+  // One isolated browsing context per submission. Only the embedding page
+  // receives results, over the private port it transferred to this frame.
+  function start(event) {
+    if (parent === window || event.source !== parent || !event.ports[0]) return;
+    if (event.origin !== location.origin &&
+        !/^(tauri:\/\/localhost|https?:\/\/tauri\.localhost|http:\/\/(localhost|127\.0\.0\.1)(:\d+)?)$/.test(event.origin)) return;
+    const { action, siteKey } = event.data || {};
+    if (!['login', 'register'].includes(action) || !/^[\w-]+$/.test(siteKey)) return;
+    window.removeEventListener('message', start);
+    const port = event.ports[0];
+    const button = document.querySelector('button');
+    button.dataset.sitekey = siteKey;
+    button.dataset.action = action;
+    const observer = new MutationObserver(() => {
+      if (button.disabled) return;
+      observer.disconnect();
+      port.postMessage({ phase: 'checking' });
+      button.click();
+    });
+    observer.observe(button, { attributes: true, attributeFilter: ['disabled'] });
+    window.verified = token => port.postMessage({ phase: 'verified', token });
+    window.failed = () => port.postMessage({ phase: 'failed' });
+    const script = document.createElement('script');
+    script.onerror = () => port.postMessage({ phase: 'unavailable' });
+    script.src = 'https://www.recaptcha.net/recaptcha/enterprise.js?' +
+      new URLSearchParams({ render: siteKey });
+    document.head.append(script);
+  }
+  window.addEventListener('message', start);
+</script>
+</body>
+</html>

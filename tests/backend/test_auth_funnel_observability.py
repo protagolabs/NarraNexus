@@ -3,7 +3,7 @@
 "why couldn't fresh accounts log in" (browser->NetMind failures invisible to
 the server). These tests pin the three closures:
 
-  1. every upstream refusal is logged with the upstream's own msg —
+  1. every signup refusal is logged with a fixed category —
      and never with the password or the verification code,
   2. a rejected NetMind login token carries upstream status/msg in the
      exception (never the token) so the route's 401 log can bucket them,
@@ -74,7 +74,7 @@ def _register_client_with(handler) -> NetmindRegisterClient:
 
 
 @pytest.mark.asyncio
-async def test_upstream_refusal_is_logged_with_upstream_msg(log_lines):
+async def test_upstream_refusal_is_logged_by_category(log_lines):
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(
             200, json={"success": False, "msg": "verification code error"}
@@ -105,7 +105,7 @@ async def test_refusal_log_never_contains_password_or_code(log_lines):
 
 
 @pytest.mark.asyncio
-async def test_upstream_5xx_logs_a_body_snippet(log_lines):
+async def test_upstream_5xx_logs_only_status(log_lines):
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(502, text="<html>bad gateway from CDN</html>")
 
@@ -115,8 +115,8 @@ async def test_upstream_5xx_logs_a_body_snippet(log_lines):
     with pytest.raises(RegistrationUpstreamError):
         await _register_client_with(handler).send_code("a@b.com")
     joined = "\n".join(log_lines)
-    assert "[signup-funnel] upstream 5xx" in joined
-    assert "bad gateway" in joined
+    assert "[signup-funnel] upstream unavailable" in joined and "502" in joined
+    assert "bad gateway" not in joined
 
 
 # ── 2. rejected login tokens carry upstream detail, never the token ────────
@@ -381,3 +381,53 @@ async def test_register_forwards_proof_and_rejects_errcode(log_lines):
         "recaptchaKey": ["key"], "recaptchaAction": ["register"],
     }]
     assert "private-proof" not in str(exc.value) + "".join(log_lines)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [200, 400, 502])
+@pytest.mark.parametrize("as_json", [True, False])
+async def test_registration_never_relays_error_body(log_lines, status, as_json):
+    from backend.integrations.netmind.netmind_register_client import RegistrationUpstreamError
+
+    def handler(request):
+        excerpt = "verification code error partial-proof %40secret"
+        if as_json:
+            return httpx.Response(status, json={"success": False, "msg": excerpt})
+        return httpx.Response(status, text=excerpt)
+
+    with pytest.raises((RegistrationError, RegistrationUpstreamError)) as exc:
+        await _register_client_with(handler).register(
+            "a@b.com", GOOD_PW, "424242", recaptcha_token="partial-proof-full", recaptcha_key="key"
+        )
+    output = "".join(log_lines) + str(exc.value)
+    assert "partial-proof" not in output and "%40secret" not in output
+
+
+def _power_cases():
+    import json
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[2] / "frontend/src/lib/netmindAuth/__tests__/powerResponses.json"
+    return json.loads(path.read_text())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", _power_cases())
+async def test_shared_power_response_contract(case):
+    from backend.integrations.netmind.netmind_register_client import RegistrationUpstreamError
+
+    def handler(request):
+        if isinstance(case["body"], str):
+            return httpx.Response(case["status"], text=case["body"])
+        return httpx.Response(case["status"], json=case["body"])
+
+    try:
+        await _register_client_with(handler).register(
+            "a@b.com", GOOD_PW, "123456", recaptcha_key="key", recaptcha_token="token"
+        )
+        verdict = "ok"
+    except RegistrationError:
+        verdict = "rejected"
+    except RegistrationUpstreamError:
+        verdict = "unavailable"
+    assert verdict == case["outcome"]

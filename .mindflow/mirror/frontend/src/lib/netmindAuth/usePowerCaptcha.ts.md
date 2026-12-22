@@ -4,6 +4,10 @@ last_verified: 2026-12-22
 stub: false
 ---
 
+## 2026-12-22 — Power verification review
+
+Each submission owns an iframe and a single MessageChannel. The target origin is exact. The desktop uses a hosted HTTPS page without local bridge access. Dropping the frame destroys the entire SDK context on completion, timeout, cancellation or unmount. Blank keys fall through from config.js (powerRecaptchaSiteKey) to Vite and then the shared public default. The runtime injection is provided by deploy PR #100.
+
 ## 2026-12-22 — Power reCAPTCHA Enterprise
 
 验证按提交加载。Google 解除策略按钮禁用后才能触发挑战。每轮独立回调，加载上限 15 秒，挑战上限 120 秒。取消、卸载和超时都释放本轮绑定，迟到的结果不能授权下一次登录。

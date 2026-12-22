@@ -10,6 +10,7 @@
  */
 
 import { useState } from 'react';
+import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { ArrowRight, UserPlus, Cloud } from 'lucide-react';
@@ -185,6 +186,7 @@ export function LoginPage() {
             role="tab"
             aria-selected={active}
             onClick={() => {
+              netmind.abandonOAuth?.();
               setAuthTab(key);
               setError('');
             }}
@@ -323,15 +325,22 @@ export function LoginPage() {
         <button
           type="button"
           disabled={netmind.loading}
-          onClick={() => setShowForgot(true)}
+          onClick={() => { netmind.abandonOAuth?.(); setShowForgot(true); }}
           className="text-xs opacity-60 hover:opacity-100 transition-opacity"
         >
           {t('pages.login.forgotPassword')}
         </button>
       </div>
 
-      {netmind.checking && (
-        <button type="button" onClick={netmind.cancel}>reCAPTCHA · {t('common.cancel')}</button>
+      {netmind.checking && createPortal(
+        <button
+          type="button"
+          onClick={netmind.cancel}
+          className="fixed bottom-2 left-1/2 z-[2147483647] -translate-x-1/2 rounded bg-white px-3 py-1 text-black"
+        >
+          reCAPTCHA · {t('common.cancel')}
+        </button>,
+        document.body,
       )}
       {(netmind.error || error) && (
         <p
@@ -395,7 +404,7 @@ export function LoginPage() {
           login form with no indication of what had happened. */}
       <Button
         variant="secondary"
-        onClick={() => setShowSignUp(true)}
+        onClick={() => { netmind.abandonOAuth?.(); setShowSignUp(true); }}
         disabled={netmind.loading}
         className="w-full"
       >

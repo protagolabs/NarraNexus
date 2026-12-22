@@ -4,10 +4,11 @@ import { useNetmindAuth } from '../useNetmindAuth';
 import { NetmindApiError } from '../request';
 import { getNetmindConfig } from '@/lib/runtimeConfig';
 
+const verifyLogin = vi.fn(async () => ({
+  recaptchaAction: 'login', recaptchaToken: 'proof', recaptchaKey: 'key',
+}));
 vi.mock('../usePowerCaptcha', () => ({
-  usePowerCaptcha: (action: string) => ({
-    verify: async () => ({ recaptchaAction: action, recaptchaToken: 'proof', recaptchaKey: 'key' }),
-  }),
+  usePowerCaptcha: () => ({ verify: verifyLogin }),
 }));
 
 const netmindPost = vi.fn();
@@ -59,7 +60,7 @@ describe('useNetmindAuth.emailLogin', () => {
     // The browser->NetMind failure must be reported server-side — this call
     // is the only trace the funnel gets (Base recvre9LlfwXAP).
     expect(reportAuthFunnel).toHaveBeenCalledWith(
-      'netmind_email_login_failed', 'a@b.com', 'Invalid password',
+      'netmind_email_login_failed', 'a@b.com', 'credentials_rejected',
     );
   });
 
@@ -87,14 +88,14 @@ describe('useNetmindAuth.emailLogin', () => {
 
 describe('useNetmindAuth.handleAuthCallback reporting split', () => {
   test('a NetMind-direct callback rejection reports netmind_oauth_failed', async () => {
-    // An upstream rejection (NetmindApiError) keeps its message; a transport
+    // An upstream rejection (NetmindApiError) gets a fixed message; a transport
     // failure would show connectionFailed. Both still report to the funnel.
     netmindPost.mockRejectedValue(new NetmindApiError('oauth upstream down'));
     const { result } = renderHook(() => useNetmindAuth());
     await act(async () => { await result.current.handleAuthCallback('code', 'state'); });
-    expect(result.current.error).toBe('oauth upstream down');
+    expect(result.current.error).not.toBe('oauth upstream down');
     expect(reportAuthFunnel).toHaveBeenCalledWith(
-      'netmind_oauth_failed', undefined, 'oauth upstream down',
+      'netmind_oauth_failed', undefined, 'request_rejected',
     );
   });
 
@@ -143,9 +144,9 @@ describe('useNetmindAuth password reset', () => {
     });
     expect(result.current.error).not.toMatch(/not registered/i);
     expect(result.current.error).toMatch(/pages\.login\.resetCodeInvalid|invalid or has expired/i);
-    // The real reason is this step's only server-side trace.
+    // The category is this step's only server-side trace.
     expect(reportAuthFunnel).toHaveBeenCalledWith(
-      'netmind_reset_password_failed', 'a@b.com', 'email not registered',
+      'netmind_reset_password_failed', 'a@b.com', 'request_rejected',
     );
   });
 
@@ -167,9 +168,9 @@ describe('useNetmindAuth password reset', () => {
     // Registered vs not-registered must look identical: advance either way, no error.
     expect(advanced).toBe(true);
     expect(result.current.error).toBe('');
-    // Real reason still reaches the funnel.
+    // Only the safe category reaches the funnel.
     expect(reportAuthFunnel).toHaveBeenCalledWith(
-      'netmind_reset_code_failed', 'probe@x.com', 'email not registered',
+      'netmind_reset_code_failed', 'probe@x.com', 'request_rejected',
     );
   });
 
@@ -223,6 +224,18 @@ describe('useNetmindAuth OAuth popup message', () => {
     const { result } = renderHook(() => useNetmindAuth());
     return { popup, open, result };
   }
+
+  test('starting email invalidates the open OAuth popup even if verification fails', async () => {
+    const { popup, result } = setup();
+    act(() => result.current.startOAuth('GOOGLE'));
+    verifyLogin.mockRejectedValueOnce(new Error('unavailable'));
+    await act(async () => { await result.current.emailLogin('a@b.com', 'pw'); });
+    await post({ origin: accounts(), source: popup, data: AUTH });
+    expect(netmindPost).not.toHaveBeenCalled();
+    expect(result.current.loading).toBe(false);
+    await act(async () => { await result.current.emailLogin('a@b.com', 'pw'); });
+    expect(netmindLogin).toHaveBeenCalledTimes(1);
+  });
 
   async function post(init: MessageEventInit) {
     await act(async () => {

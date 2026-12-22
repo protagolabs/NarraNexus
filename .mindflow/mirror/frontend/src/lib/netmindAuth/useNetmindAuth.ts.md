@@ -4,6 +4,10 @@ last_verified: 2026-12-22
 stub: false
 ---
 
+## 2026-12-22 — Power verification review
+
+Email, OAuth exchange and binding share one submission lock. Starting email invalidates popup and polling callbacks. Verification exceptions release the lock. Only fixed failure categories are reported.
+
 ## 2026-12-22 — Power reCAPTCHA Enterprise
 
 验证提示复用通用操作译文，避免在首屏加载额外的登录专属文案。
@@ -20,7 +24,7 @@ popup 被拦（null）或还没打开时什么都不接受。已确认线上 `ac
 
 ## 2026-08-12 — 登录失败模糊文案（防账户枚举，Mark item 2）
 
-`emailLogin` 的第一段（浏览器直连 NetMind `/user/emailLogin`）catch 里,**区分两类失败**（复审 item 1）:只有**上游明确拒绝**（`e instanceof NetmindApiError`,即信封 `success:false`,见 [[request.ts]]）才遮成 `i18n.t('pages.login.invalidCredentials')`——它对「user not found」vs「wrong password」给不同文案可枚举邮箱;而**传输失败**（断网/DNS/502 网关页,裸 `TypeError`/`SyntaxError`）走 `connectionFailed`,不能把「服务挂了」误报成「你密码错了」。**真实上游 message 两类都照旧进 `api.reportAuthFunnel`**。⚠ 根因在 NetMind 侧（文案是它给的）;这里是客户端遮蔽。MS OAuth 过多 scope（item 4）属 NetMind auth.html 构造,本仓改不了,未动。`useNetmindAuth.test`/`useNetmindAuth.emailLogin.test.ts` 覆盖两分支（credential 遮蔽 + transport 显 connectionFailed + 漏斗拿到原文）。
+`emailLogin` 的第一段（浏览器直连 NetMind `/user/emailLogin`）catch 里,**区分两类失败**（复审 item 1）:只有**上游明确拒绝**（`e instanceof NetmindApiError`,即信封 `success:false`,见 [[request.ts]]）才遮成 `i18n.t('pages.login.invalidCredentials')`——它对「user not found」vs「wrong password」给不同文案可枚举邮箱;而**传输失败**（断网/DNS/502 网关页,裸 `TypeError`/`SyntaxError`）走 `connectionFailed`,不能把「服务挂了」误报成「你密码错了」。**只有固定的错误类别进入 `api.reportAuthFunnel`**。⚠ 根因在 NetMind 侧（文案是它给的）;这里是客户端遮蔽。MS OAuth 过多 scope（item 4）属 NetMind auth.html 构造,本仓改不了,未动。`useNetmindAuth.test`/`useNetmindAuth.emailLogin.test.ts` 覆盖两分支（credential 遮蔽 + transport 显 connectionFailed + 漏斗只拿到错误类别）。
 
 **复审三轮 item 3——忘记密码枚举收口（遮文案不够,还得遮"结果"）**:`sendResetCode` 改**恒定成功语义**——上游拒绝(`NetmindApiError`,如"email not registered")也 `return true`+清 error 让 UI 照常推进到验证码步骤,只有**传输失败**才 `return false`+`connectionFailed`；否则"是否推进到下一步"这个布尔比文案更好自动化枚举。`resetPassword` 的上游拒绝**一律遮成同一句** `pages.login.resetCodeInvalid`（"验证码无效/过期,请重取"——把"wrong code"与"email not registered"抹成同一句,可行动又不泄存在性）,transport→`connectionFailed`。`handleAuthCallback`/`submitBind` 保 transport 分流。`exchange`(自家后端)原样。funnel 仍留痕(`netmind_reset_code_failed`,后端白名单已在同 PR 补,见 [[auth]]）。**残留**:攻击者直连 NetMind 端点仍可枚举——那是 NetMind/后端统一响应的活,与 send-code follow-up 同批。`resetCodeInvalid` 新键 10 locale 齐。
 

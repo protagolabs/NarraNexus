@@ -6,7 +6,7 @@
  * "invalid email or password" so NetMind's distinct "user not found" vs "wrong
  * password" text can't enumerate registered emails. A TRANSPORT failure
  * (offline / 502) must instead show "connection failed" — not falsely tell the
- * user their password is wrong. Either way the real message reaches the funnel.
+ * user their password is wrong. Either way only a safe category reaches the funnel.
  */
 import { act, renderHook } from '@testing-library/react';
 import { beforeEach, expect, test, vi } from 'vitest';
@@ -53,11 +53,11 @@ test('an upstream rejection shows a generic message, not the enumerating text', 
   // The upstream "User not found" must NOT reach the user (no account enumeration).
   expect(result.current.error).toBeTruthy();
   expect(result.current.error).not.toMatch(/user not found/i);
-  // But the real message still goes to the funnel for internal diagnosis.
+  // But the safe category still goes to the funnel for internal diagnosis.
   expect(reportAuthFunnel).toHaveBeenCalledWith(
     'netmind_email_login_failed',
     'probe@example.com',
-    'User not found',
+    'credentials_rejected',
   );
 });
 
@@ -91,6 +91,6 @@ test('captcha refusal prompts retry and redacts an echoed proof', async () => {
   await act(async () => { await result.current.emailLogin('a@b.com', 'pw'); });
   expect(result.current.error).toMatch(/reCAPTCHA — (common.retry|retry)/i);
   expect(reportAuthFunnel).toHaveBeenCalledWith(
-    'netmind_email_login_failed', 'a@b.com', 'reCAPTCHA failed: [redacted]',
+    'netmind_email_login_failed', 'a@b.com', 'verification_failed',
   );
 });

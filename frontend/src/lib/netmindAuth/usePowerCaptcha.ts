@@ -1,95 +1,105 @@
-/** Power uses Enterprise policy-based challenges bound to a disabled HTML button. */
+/** Power's Enterprise policy challenge. Each frame owns exactly one widget. */
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { isTauri } from '../tauri';
+import { getNetmindConfig } from '../runtimeConfig';
 
-export type PowerProof<A extends 'login' | 'register'> = {
+type Action = 'login' | 'register';
+export type PowerProof<A extends Action> = {
   recaptchaToken: string;
   recaptchaAction: A;
   recaptchaKey: string;
 };
 
-const siteKey = (import.meta.env.VITE_POWER_RECAPTCHA_SITE_KEY ??
-  '6LfHh48tAAAAAElfIyPiZpSXAe8atduqKa74ot_F').trim();
-let sequence = 0;
+export function powerSiteKey(): string {
+  const runtime = (window as unknown as {
+    __NARRANEXUS_CONFIG__?: { powerRecaptchaSiteKey?: unknown };
+  }).__NARRANEXUS_CONFIG__?.powerRecaptchaSiteKey;
+  return (typeof runtime === 'string' && runtime.trim()) ||
+    import.meta.env.VITE_POWER_RECAPTCHA_SITE_KEY?.trim() ||
+    '6LfHh48tAAAAAElfIyPiZpSXAe8atduqKa74ot_F';
+}
 
-// Give each submission its own binding. A late callback from a cancelled
-// challenge must never authorize another submission, even for the same action.
-function challenge(action: 'login' | 'register', signal: AbortSignal): Promise<string> {
-  return new Promise((resolve) => {
-    const button = document.createElement('button');
-    const script = document.createElement('script');
-    const name = 'powerRecaptcha' + ++sequence;
-    const callbacks = window as unknown as Record<string, unknown>;
-    button.type = 'button';
-    button.hidden = button.disabled = true;
-    button.className = 'g-recaptcha';
-    button.dataset.sitekey = siteKey;
-    button.dataset.action = action;
-    button.dataset.callback = name;
-    button.dataset.errorCallback = name + 'Error';
+export class CaptchaError extends Error {
+  readonly reason: 'unavailable' | 'failed' | 'timeout';
+  constructor(reason: CaptchaError['reason']) {
+    super(reason);
+    this.reason = reason;
+  }
+}
 
-    // Enterprise inserts badge frames outside the trigger. Leave any
-    // existing widgets alone and release this round's frames on completion.
-    const badgeSelector = 'body > div > .grecaptcha-badge';
-    const existing = new Set(document.querySelectorAll(badgeSelector));
-    let finished = false;
+// The native main WebView never evaluates remote scripts. Only a hosted HTTPS
+// page receives a port, and neither credentials nor native handles cross it.
+function challenge(action: Action, siteKey: string, signal: AbortSignal): Promise<string | null> {
+  const origin = isTauri()
+    ? (getNetmindConfig().authApi === 'https://auth-api.netmind.ai'
+      ? 'https://agent.narra.nexus' : 'https://dev-agent.narra.nexus')
+    : location.origin;
+  return new Promise((resolve, reject) => {
+    const frame = document.createElement('iframe');
+    const { port1, port2 } = new MessageChannel();
     let checking = false;
-    const cancel = () => finish('');
-    const observer = new MutationObserver(() => {
-      if (button.disabled) return;
-      observer.disconnect();
-      checking = true;
-      window.clearTimeout(timer);
-      timer = window.setTimeout(cancel, 120_000);
-      button.click();
-    });
-    let timer = window.setTimeout(cancel, 15_000);
-    function finish(token: string) {
+    let finished = false;
+    let timer = window.setTimeout(() => finish(null, 'unavailable'), 15_000);
+    const cancel = () => finish(null);
+
+    function finish(token: string | null, reason?: CaptchaError['reason']) {
       if (finished) return;
       finished = true;
-      document.querySelectorAll(badgeSelector).forEach((badge) => {
-        if (!existing.has(badge)) badge.remove();
-      });
-      window.clearTimeout(timer);
-      observer.disconnect();
       signal.removeEventListener('abort', cancel);
-      delete callbacks[name];
-      delete callbacks[name + 'Error'];
-      button.remove();
-      script.remove();
-      resolve(token);
+      window.clearTimeout(timer);
+      port1.close();
+      port2.close();
+      // Destroy the entire SDK context, including any open challenge frames.
+      frame.remove();
+      if (reason) reject(new CaptchaError(reason));
+      else resolve(token);
     }
-    callbacks[name] = (token: string) => {
-      if (checking) finish(token?.trim() || '');
+
+    port1.onmessage = ({ data }) => {
+      if (finished) return;
+      if (data?.phase === 'checking' && !checking) {
+        checking = true;
+        window.clearTimeout(timer);
+        timer = window.setTimeout(() => finish(null, 'timeout'), 120_000);
+      } else if (checking && data?.phase === 'verified' &&
+                 typeof data.token === 'string' && data.token.trim()) {
+        finish(data.token.trim());
+      } else {
+        finish(null, checking ? 'failed' : 'unavailable');
+      }
     };
-    callbacks[name + 'Error'] = cancel;
+    frame.title = 'reCAPTCHA';
+    frame.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms');
+    frame.style.cssText = 'position:fixed;inset:0 0 52px;width:100%;height:calc(100% - 52px);border:0;z-index:2147483646';
+    frame.src = origin + '/power-captcha.html';
+    frame.onerror = () => finish(null, 'unavailable');
+    frame.onload = () => {
+      if (finished) return;
+      try {
+        frame.contentWindow!.postMessage({ siteKey, action }, origin, [port2]);
+      } catch {
+        finish(null, 'unavailable');
+      }
+    };
     signal.addEventListener('abort', cancel);
-    observer.observe(button, { attributes: true, attributeFilter: ['disabled'] });
-    script.async = true;
-    script.onerror = cancel;
-    script.src = 'https://www.recaptcha.net/recaptcha/enterprise.js?' +
-      new URLSearchParams({ render: siteKey });
-    document.body.appendChild(button);
-    try {
-      document.head.appendChild(script);
-    } catch {
-      cancel();
-    }
+    document.body.appendChild(frame);
   });
 }
 
-export function usePowerCaptcha<A extends 'login' | 'register'>(action: A) {
+export function usePowerCaptcha<A extends Action>(action: A) {
   const active = useRef<AbortController | null>(null);
   const [checking, setChecking] = useState(false);
   const cancel = useCallback(() => active.current?.abort(), []);
   useEffect(() => cancel, [cancel]);
 
   const verify = useCallback(async (): Promise<PowerProof<A> | null> => {
-    if (active.current || !siteKey) return null;
+    if (active.current) return null;
     const controller = new AbortController();
     active.current = controller;
     setChecking(true);
     try {
-      const token = await challenge(action, controller.signal);
+      const siteKey = powerSiteKey();
+      const token = await challenge(action, siteKey, controller.signal);
       if (!token || controller.signal.aborted) return null;
       return { recaptchaToken: token, recaptchaAction: action, recaptchaKey: siteKey };
     } finally {

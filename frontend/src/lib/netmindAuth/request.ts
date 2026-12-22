@@ -46,8 +46,12 @@ export async function netmindPost<T = unknown>(
     headers,
     body: encodeForm(body),
   });
+  if (resp.status >= 500 || resp.status === 408 || resp.status === 429 || resp.redirected) {
+    throw new Error(`NetMind HTTP ${resp.status}`);
+  }
   const json = (await resp.json()) as { success?: boolean; errcode?: number | string; data?: T; msg?: string };
-  if (json?.success === false || Number(json?.errcode ?? 0) !== 0) {
+  if (!json || typeof json !== 'object') throw new Error('Invalid NetMind response');
+  if (json.success === false || ('errcode' in json && ![0, '0'].includes(json.errcode!))) {
     // A real rejection from the upstream (bad credentials, etc.) — mark it so
     // callers can mask it without also masking transport failures above.
     throw new NetmindApiError(json.msg || 'NetMind request failed');

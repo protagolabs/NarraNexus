@@ -37,3 +37,23 @@ test('rejects nonzero Power errcode even with HTTP 200', async () => {
   mockFetch({ errcode: '42', msg: 'captcha failed' });
   await expect(netmindPost('/user/emailLogin', {})).rejects.toThrow('captcha failed');
 });
+
+test.each([429, 500, 503])('HTTP %i is a service failure even with a rejection body', async status => {
+  vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(
+    JSON.stringify({ success: false, errcode: 7, msg: 'bad password' }), { status },
+  ));
+  await expect(netmindPost('/user/emailLogin', {})).rejects.toThrow('NetMind HTTP');
+});
+
+import cases from './powerResponses.json';
+import { NetmindApiError } from '../request';
+
+test.each(cases)('Power envelope $status $body -> $outcome', async ({ status, body, outcome }) => {
+  vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(
+    typeof body === 'string' ? body : JSON.stringify(body), { status },
+  ));
+  const verdict = await netmindPost('/user/emailLogin', {}).then(
+    () => 'ok', e => e instanceof NetmindApiError ? 'rejected' : 'unavailable',
+  );
+  expect(verdict).toBe(outcome);
+});

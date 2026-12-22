@@ -169,4 +169,15 @@ def test_signup_requires_register_proof(client, monkeypatch, proof):
         "email": "a@b.com", "password": GOOD_PW, "verify_code": "123456", **proof,
     })
     assert response.status_code == 422
+    assert response.json() == {"detail": "SIGNUP_INVALID_INPUT"}
     stub.register.assert_not_called()
+
+
+@pytest.mark.parametrize("invalid", [{"verify_code": "too-long-secret"}, {"password": ["secret"]},
+                                     {"recaptchaToken": {"secret": "private"}}])
+def test_signup_invalid_field_never_echoes_input(client, invalid):
+    response = client.post("/api/auth/signup", json={
+        "email": "a@b.com", "password": GOOD_PW, "verify_code": "123456", **PROOF, **invalid,
+    })
+    assert response.status_code == 422
+    assert response.json() == {"detail": "SIGNUP_INVALID_INPUT"}

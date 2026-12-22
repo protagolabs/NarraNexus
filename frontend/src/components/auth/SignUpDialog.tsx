@@ -17,8 +17,10 @@
  * adding a well-meaning debug line.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import { Check, X } from 'lucide-react';
+import { ApiError } from '@/lib/apiError';
 import { usePowerCaptcha } from '@/lib/netmindAuth/usePowerCaptcha';
 import { Button, FormField, TextInput } from '@/components/nm';
 import { api } from '@/lib/api';
@@ -120,9 +122,9 @@ export function SignUpDialog({ onClose, onRegistered }: Props) {
       // already registered" would let the send-code form enumerate accounts.
       // But DON'T discard the reason — a transport failure never even reaches
       // the server, so the funnel is the only trace it gets (mirrors
-      // useNetmindAuth's reportAuthFunnel). Only email + message go to
+      // useNetmindAuth's reportAuthFunnel). Only email + category go to
       // analytics — never the code (see this file's header).
-      const message = e instanceof Error ? e.message : 'send code failed';
+      const message = e instanceof ApiError ? 'signup_code_rejected' : 'connection_failed';
       setError(t('pages.signup.sendFailed'));
       api.reportAuthFunnel('signup_send_code_failed', email.trim().toLowerCase(), message);
       // NOTE: this masks the UI only. Fully closing registration enumeration
@@ -137,18 +139,22 @@ export function SignUpDialog({ onClose, onRegistered }: Props) {
     setError('');
     setSubmitting(true);
     try {
-      const proof = await verify();
-      if (!proof) {
+      const proof = await verify().catch(() => {
         setError(`reCAPTCHA — ${t('common.retry')}`);
-        return;
-      }
+        return null;
+      });
+      if (!proof) return;
       const res = await api.signup(email.trim().toLowerCase(), password, code.trim(), proof);
       if (res?.success === false) throw new Error(res.error || '');
       // Hand the credentials straight to the page's sign-in — asking someone to
       // re-type them one second later would be theatre.
       await onRegistered(email.trim().toLowerCase(), password);
     } catch (e) {
-      setError(e instanceof Error && e.message ? e.message : t('pages.signup.failed'));
+      if (e instanceof ApiError && (e.status === 422 || e.detail === 'Human verification failed. Please try again.')) {
+        setError(`reCAPTCHA — ${t('common.retry')}`);
+      } else {
+        setError(e instanceof ApiError ? e.message : t('pages.signup.failed'));
+      }
     } finally {
       setSubmitting(false);
     }
@@ -316,8 +322,15 @@ export function SignUpDialog({ onClose, onRegistered }: Props) {
         >
           {submitting ? t('pages.signup.creating') : t('pages.signup.submit')}
         </Button>
-        {checking && (
-          <button type="button" onClick={cancel}>reCAPTCHA · {t('common.cancel')}</button>
+        {checking && createPortal(
+          <button
+            type="button"
+            onClick={cancel}
+            className="fixed bottom-2 left-1/2 z-[2147483647] -translate-x-1/2 rounded bg-white px-3 py-1 text-black"
+          >
+            reCAPTCHA · {t('common.cancel')}
+          </button>,
+          document.body,
         )}
 
         <p className="text-center text-xs" style={{ color: 'var(--nm-ink50)' }}>

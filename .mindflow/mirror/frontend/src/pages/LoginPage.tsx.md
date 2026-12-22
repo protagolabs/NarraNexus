@@ -4,6 +4,10 @@ last_verified: 2026-12-22
 stub: false
 ---
 
+## 2026-12-22 — Power verification review
+
+Changing tabs, signing up or opening password recovery invalidates the previous OAuth callback. The cancel action remains below the challenge frame.
+
 ## 2026-12-22 — Power reCAPTCHA Enterprise
 
 验证提示复用通用操作译文，避免在首屏加载额外的登录专属文案。

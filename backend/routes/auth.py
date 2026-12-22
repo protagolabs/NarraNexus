@@ -19,6 +19,8 @@ import jwt
 from time import monotonic
 from uuid import uuid4
 from fastapi import APIRouter, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.routing import APIRoute
 from pydantic import BaseModel, EmailStr, Field
 from loguru import logger
 
@@ -325,7 +327,25 @@ def _register_client():
     return NetmindRegisterClient()
 
 
-@router.post("/signup/send-code")
+class _SignupRoute(APIRoute):
+    """Never serialize FastAPI validation inputs, which may include the whole form."""
+
+    def get_route_handler(self):
+        handle = super().get_route_handler()
+
+        async def safe_signup(request: Request):
+            try:
+                return await handle(request)
+            except RequestValidationError:
+                raise HTTPException(422, detail="SIGNUP_INVALID_INPUT") from None
+
+        return safe_signup
+
+
+_signup_router = APIRouter(route_class=_SignupRoute)
+
+
+@_signup_router.post("/signup/send-code")
 async def send_signup_code(payload: SendSignupCodeRequest, request: Request) -> dict:
     """Email a 6-digit registration code.
 
@@ -367,7 +387,7 @@ async def send_signup_code(payload: SendSignupCodeRequest, request: Request) -> 
     return {"success": True}
 
 
-@router.post("/signup")
+@_signup_router.post("/signup")
 async def register_account(payload: SignupRequest, request: Request) -> dict:
     """Create a NetMind account from our own signup form.
 
@@ -439,6 +459,9 @@ async def register_account(payload: SignupRequest, request: Request) -> dict:
         if not created:
             _signup_ip_limiter.refund(ip)
     return {"success": True}
+
+
+router.include_router(_signup_router)
 
 
 # The browser talks to NetMind DIRECTLY for the login step (emailLogin /
