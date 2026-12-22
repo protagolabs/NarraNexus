@@ -54,11 +54,13 @@ from __future__ import annotations
 import asyncio
 import re
 import time
+from itertools import accumulate
 from typing import Any, Literal, Optional, Tuple
 
 import aiohttp
 from loguru import logger
 from markdown_it import MarkdownIt
+from markdown_it.token import Token
 
 from narranexus.platform.utils import deployment_mode
 from narranexus.platform.utils.safe_http import egress_connector
@@ -86,16 +88,15 @@ PLATFORM_TAG = "nexus"
 # `> **Bind Flow Status**: `waiting_connection``, or a list item,
 # `- **Status**: `waiting_profile`` (legacy) / `- Status: ...` (auto). Nothing
 # may follow the value on the banner's line or anywhere in the list item, so a
-# sentence about a status never counts. The banner may start any line of its
+# sentence about a status never counts. The banner may be any line of its
 # paragraph: Markdown joins it with a note written right above it.
-# Constrain the value to a bare identifier so it can be logged and named to the
-# user without reflecting free text.
-_FLOW_BANNER_RE = re.compile(
-    r"\*\*Bind Flow Status\*\*:[ \t]*`?(?P<status>[A-Za-z][A-Za-z0-9_]{0,39})(?![A-Za-z0-9_])\S*(?<![.,;:!?])"
-)
-_STATUS_ITEM_RE = re.compile(
-    r"(?:\*\*Status\*\*|Status):[ \t]*(`?)(?P<status>[A-Za-z][A-Za-z0-9_]{0,39})\1"
-)
+_BANNER_LABEL = "Bind Flow Status"
+_ITEM_LABEL = "Status"
+# The value is a bare identifier, so it can be logged and named to the user
+# without reflecting free text. A banner value may run on without a space; only
+# its identifier is kept.
+_ITEM_VALUE_RE = re.compile(r"([A-Za-z][A-Za-z0-9_]{0,39})")
+_BANNER_VALUE_RE = re.compile(r"([A-Za-z][A-Za-z0-9_]{0,39})(?:[^\sA-Za-z0-9_](?:\S*[^\s.,;:!?])?)?(?<![.,;:!?])")
 # Statuses at which the runtime credentials can be claimed. `connected` is a
 # session whose bind already completed: the claim decides (it is refused once
 # the claim window has passed, and the user is told to make a new link).
@@ -108,14 +109,14 @@ _CLAIM_FIELDS = ("secret_token", "matrix_user_id", "matrix_access_token", "homes
 _SAFE_HEADING_RE = re.compile(r"[A-Za-z][A-Za-z0-9 ()&'/,.-]{0,59}")
 _TOKENISH_RE = re.compile(r"syt_|://|=|[A-Za-z0-9]{16,}|(?:\D*\d){3}")
 
-# Block structure only. `_visible_lines` parses the inline text of the few
-# blocks that can hold a status.
+# Block structure only. `_inline_lines` parses the inline text of the few blocks
+# that can hold a status.
 _MARKDOWN = MarkdownIt("commonmark").disable("inline")
 _INLINE_MARKDOWN = MarkdownIt("commonmark")
-# Longer than any status paragraph; keeps inline parsing of a hostile guide cheap.
-_STATUS_BLOCK_MAX_CHARS = 2_000
-_LINE_BREAK_TAG_RE = re.compile(r"<br\s*/?>", re.IGNORECASE)
-_VOID_TAG_RE = re.compile(r"<(?:img|wbr)\b.*|.*/>", re.IGNORECASE | re.DOTALL)
+_TAG_RE = re.compile(r"<(/?)([A-Za-z][A-Za-z0-9-]*)")
+# Inline parsing can take quadratic time, so the text it gets per guide is limited.
+_INLINE_BLOCK_MAX_CHARS = 10_000
+_INLINE_TOTAL_MAX_CHARS = 20_000
 # The guide comes from a user-chosen host and is parsed on the event loop, so a
 # document too large to be a guide reads as having no status.
 _GUIDE_MAX_CHARS = 100_000
@@ -223,17 +224,23 @@ async def _agent_profile(db, agent_id: str) -> Tuple[str, str]:
     return name, bio
 
 
-def _guide_blocks(md: str) -> list[Tuple[Literal["paragraph", "item", "heading"], str]]:
+_GuideBlocks = list[Tuple[Literal["paragraph", "item", "heading"], str]]
+
+
+def _guide_blocks(md: str) -> Tuple[_GuideBlocks, dict]:
     """The guide's own statements, in order: paragraphs, top-level bullets, headings.
 
     Read from the CommonMark block structure, so code never counts wherever it
     is nested. A bullet counts only by its first paragraph at the top level:
-    deeper ones explain or illustrate, they are not the session block.
+    deeper ones explain or illustrate, they are not the session block. Also
+    returns the parse environment, which holds the link definitions that the
+    inline text refers to.
     """
-    blocks: list[Tuple[Literal["paragraph", "item", "heading"], str]] = []
+    blocks: _GuideBlocks = []
+    env: dict = {}
     if len(md) > _GUIDE_MAX_CHARS:
-        return blocks
-    tokens = _MARKDOWN.parse(md)
+        return blocks, env
+    tokens = _MARKDOWN.parse(md, env)
     path: list[str] = []
     for i, token in enumerate(tokens):
         if token.nesting > 0:
@@ -247,41 +254,82 @@ def _guide_blocks(md: str) -> list[Tuple[Literal["paragraph", "item", "heading"]
                 blocks.append(("item", token.content))
             elif path in (["h1"], ["h2"], ["h3"]):
                 blocks.append(("heading", token.content))
-    return blocks
+    return blocks, env
 
 
-def _visible_lines(text: str) -> list[str]:
-    """The lines of a block's inline Markdown that stand on their own as shown.
+_Part = Tuple[Literal["text", "bold", "code", "other"], str]
 
-    Bold and code keep their marks, so a label is told from a code sample and a
-    multi-line code span is one line. HTML comments are dropped. A line that
-    starts or ends inside an HTML element, a link or emphasis is left out: it is
-    part of a larger piece of text, not a field.
+
+def _enclosed_by_tags(tokens: list[Token]) -> list[bool]:
+    """For each inline token, whether an HTML element opens before and closes after it.
+
+    A tag that never closes encloses nothing, which covers void elements.
     """
-    lines: list[str] = []
-    line, standalone, tags = "", True, 0
-    for token in _INLINE_MARKDOWN.parseInline(text)[0].children or []:
-        if token.type in ("softbreak", "hardbreak") or _LINE_BREAK_TAG_RE.fullmatch(token.content):
-            inside = token.level > 0 or tags > 0
-            if standalone and not inside:
-                lines.append(line.strip())
-            line, standalone = "", not inside
-        elif token.type == "html_inline":
-            if not token.content.startswith("<!--"):
-                standalone = False
-                if not _VOID_TAG_RE.fullmatch(token.content):
-                    tags = max(0, tags + (-1 if token.content.startswith("</") else 1))
+    opened: dict[str, list[int]] = {}
+    change = [0] * (len(tokens) + 1)
+    for i, token in enumerate(tokens):
+        tag = _TAG_RE.match(token.content) if token.type == "html_inline" else None
+        if not tag:
+            continue
+        starts = opened.setdefault(tag.group(2).lower(), [])
+        if not tag.group(1):
+            starts.append(i)
+        elif starts:
+            change[starts.pop()] += 1
+            change[i] -= 1
+    return [depth > 0 for depth in accumulate(change[:-1])]
+
+
+def _inline_lines(text: str, env: dict) -> list[list[_Part]]:
+    """The non-blank lines a block shows, each as its text, bold and code parts.
+
+    Read from inline tokens, so an escaped or quoted mark is only text, and a
+    code span is one part. HTML comments are not shown. Anything else is an
+    ``other`` part, and so is the start of a line that begins inside an HTML
+    element, a link or emphasis: neither can be part of a status field.
+    """
+    tokens = _INLINE_MARKDOWN.parseInline(text, env)[0].children or []
+    lines: list[list[_Part]] = [[]]
+    bold = 0
+    for token, enclosed in zip(tokens, _enclosed_by_tags(tokens)):
+        tag = _TAG_RE.match(token.content) if token.type == "html_inline" else None
+        if token.type in ("softbreak", "hardbreak") or (tag and tag.group(2).lower() == "br"):
+            lines.append([("other", "")] if enclosed or token.level > 0 else [])
         elif token.type in ("strong_open", "strong_close"):
-            line += "**"
-        elif token.type == "code_inline":
-            line += f"`{token.content}`"
-        elif token.type == "text":
-            line += token.content
-        else:
-            standalone = False
-    if standalone:
-        lines.append(line.strip())
-    return lines
+            bold += token.nesting
+        elif token.type in ("text", "code_inline"):
+            kind = "code" if token.type == "code_inline" else "bold" if bold else "text"
+            line = lines[-1]
+            if line and line[-1][0] == kind != "code":
+                line[-1] = (kind, line[-1][1] + token.content)
+            elif token.content:
+                line.append((kind, token.content))
+        elif tag or token.type != "html_inline":
+            lines[-1].append(("other", ""))
+    shown = [[part for part in line if part[0] != "text" or part[1].strip()] for line in lines]
+    return [line for line in shown if line]
+
+
+def _field_value(line: list[_Part], label: str, *, plain_label: bool) -> str:
+    """The value of a ``**label**: value`` line, or "" for any other line.
+
+    ``plain_label`` also accepts ``label: value`` without the bold.
+    """
+    (kind, first), rest = line[0], line[1:]
+    if (kind, first) == ("bold", label):
+        if not rest or rest[0][0] != "text":
+            return ""
+        after, rest = rest[0][1], rest[1:]
+    elif plain_label and kind == "text" and first.lstrip().startswith(label):
+        after = first.lstrip()[len(label):]
+    else:
+        return ""
+    if not after.startswith(":"):
+        return ""
+    value = after[1:].strip()
+    if not rest:
+        return value
+    return rest[0][1] if not value and len(rest) == 1 and rest[0][0] == "code" else ""
 
 
 def _flow_status(md: str) -> str:
@@ -291,17 +339,23 @@ def _flow_status(md: str) -> str:
     each appears, so the result never depends on which block NarraMessenger
     renders first.
     """
-    blocks = _guide_blocks(md)
-    for kind, pattern in (("paragraph", _FLOW_BANNER_RE), ("item", _STATUS_ITEM_RE)):
-        for block_kind, text in blocks:
-            if block_kind != kind or "Status" not in text or len(text) > _STATUS_BLOCK_MAX_CHARS:
+    blocks, env = _guide_blocks(md)
+    budget = _INLINE_TOTAL_MAX_CHARS
+    for wanted, label, value_re in (
+        ("paragraph", _BANNER_LABEL, _BANNER_VALUE_RE),
+        ("item", _ITEM_LABEL, _ITEM_VALUE_RE),
+    ):
+        for kind, text in blocks:
+            if kind != wanted or label not in text or len(text) > min(budget, _INLINE_BLOCK_MAX_CHARS):
                 continue
-            if kind == "item" and "\n" in text:
+            budget -= len(text)
+            lines = _inline_lines(text, env)
+            if kind == "item" and len(lines) != 1:
                 continue
-            for line in _visible_lines(text):
-                m = pattern.fullmatch(line)
+            for line in lines:
+                m = value_re.fullmatch(_field_value(line, label, plain_label=kind == "item"))
                 if m:
-                    return m.group("status")
+                    return m.group(1)
     return ""
 
 
@@ -336,7 +390,7 @@ def _guide_shape(md: str) -> str:
         return "empty"
     status = _flow_status(md) or "?"
     headings = [
-        h for kind, h in _guide_blocks(md)
+        h for kind, h in _guide_blocks(md)[0]
         if kind == "heading" and _SAFE_HEADING_RE.fullmatch(h) and not _TOKENISH_RE.search(h)
     ][:12]
     return f"len={len(md)} flow_status={status} headings={headings}"

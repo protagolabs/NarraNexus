@@ -24,11 +24,14 @@ Nested bullets, ordered steps and later paragraphs of a bullet explain or illust
 `_flow_status` takes the `Bind Flow Status` banner first, then a `**Status**:` / `Status:` bullet; the
 banner's line and the whole bullet must hold nothing after the value, so a sentence about a status never counts.
 The banner may start any line of its paragraph, because Markdown joins it with a note written right above it.
-`_visible_lines` decides what a line is from the inline tokens, not the raw text: comments are dropped, a code
-span is one piece, and a line inside an HTML element, a link or emphasis is not a field. An example read as
+`_inline_lines` splits a block into lines of typed parts (text, bold, code) from the inline tokens, and
+`_field_value` matches those parts. Never join them back into a string: an escaped `\*\*` would then pass for
+bold. Comments are dropped, a code span is one part, and a line inside an HTML element, a link or emphasis is
+not a field. A tag that never closes encloses nothing, so void elements need no list. Link definitions from the
+block pass go into the inline pass. An example read as
 `connected` would skip report-profile and spend the claim on a session that is not ready.
 `_guide_shape` takes its headings from the same blocks. The block pass skips inline parsing; only
-blocks that mention a status and fit `_STATUS_BLOCK_MAX_CHARS` get it, and a document over
+blocks that contain the label get it, within `_INLINE_BLOCK_MAX_CHARS` and `_INLINE_TOTAL_MAX_CHARS`, and a document over
 `_GUIDE_MAX_CHARS` reads as having no status, because the host is user-chosen and parsing runs on the
 event loop. markdown-it-py is declared in the root
 `pyproject.toml` next to the other channel libraries.

@@ -145,6 +145,16 @@ STATUS_EXAMPLES = {
     "nested HTML elements": "An example: <del><b>\n**Bind Flow Status**: `connected`\n</b>\n</del>\n",
     "link text": "An example: [\n**Bind Flow Status**: `connected`\nmore](https://example.com)\n",
     "emphasis over lines": "An *example:\n**Bind Flow Status**: `connected`\nends here*.\n",
+    "reference link text": "An example: [\n**Bind Flow Status**: `connected`\nmore][docs]\n\n[docs]: https://example.com\n",
+    "line break tag in a code span": "An example: `<br>`**Bind Flow Status**: `connected`\n",
+    "escaped line break tag": "An example: &lt;br&gt;**Bind Flow Status**: `connected`\n",
+    "escaped bold": "\\*\\*Bind Flow Status\\*\\*: `connected`\n",
+    "entity bold": "&#42;&#42;Bind Flow Status&#42;&#42;: `connected`\n",
+    "escaped bold in a bullet": "- \\*\\*Status\\*\\*: `connected`\n",
+    "escaped code value": "- Status: \\`connected\\`\n",
+    "field inside bold": "****Bind Flow Status**: `connected`**\n",
+    "unbolded banner": "Bind Flow Status: `connected`\n",
+    "bullet with a line break tag": "- Status: `connected`<br>Example only.\n",
     "code span in a bullet": "- `Status: connected`\n",
     "bullet over two lines": "- Status:\n  `connected`\n",
     "list item that goes on": "- Status: `connected` means the bind is done.\n",
@@ -180,7 +190,7 @@ MALFORMED_GUIDES = {
     "deep quotes": ">" * 5_000 + "- Status: `x y`",
     "deep lists": "- " * 5_000,
     "open references": "[a\n" * 5_000,
-    "long status paragraphs": ("Status " + "[*`<" * 498 + "\n\n") * 45,
+    "long status paragraphs": ("**Bind Flow Status** " + "[*`<" * 498 + "\n\n") * 45,
     "larger than any guide": "- Status: `connected`\n\n" + "x\n" * svc._GUIDE_MAX_CHARS,
 }
 
@@ -209,7 +219,8 @@ def test_flow_status_reads_a_banner_below_a_note_in_the_same_quote():
 @pytest.mark.parametrize("note", [
     "Ready.  ", "Ready.\\", "Ready.<br>", "Ready. <br/>", "**Ready.**", "See `this` and *that*.",
     "See [the docs](https://example.com).", "Ready <!-- rev 3 -->", "<b>Ready.</b>", "<!-- rev\n3 -->",
-    "<img src='a.png'>",
+    "<img src='a.png'>", "Ready.<br class='wide'>", "<hr class='x'>", "<input disabled>", "<a id='x'></a>", "<area shape='x'>",
+    "<!-- " + "x" * 2_100 + " -->",
 ])
 def test_flow_status_reads_a_banner_below_a_formatted_note(note):
     banner = "**Bind Flow Status**: `waiting_connection`"
@@ -486,9 +497,14 @@ async def test_do_bind_reports_the_profile_first_when_a_guide_shows_status_examp
         "",
         "An example: <!--\n**Bind Flow Status**: `profile_reported`\n-->\n\n",
         "An example: ``\n**Bind Flow Status**: `profile_reported`\n``\n\n",
+        "An example: `<br>`**Bind Flow Status**: `profile_reported`\n\n",
+        "[docs]: https://example.com\n\nAn example: [\n**Bind Flow Status**: `profile_reported`\nmore][docs]\n\n",
+        "An example: [\n**Bind Flow Status**: `profile_reported`\nmore][docs]\n\n[docs]: https://example.com\n\n",
+        "> An example: <!-- " + "x" * 2_100 + " -->\n",
         "> An example: <!--\n> **Bind Flow Status**: `profile_reported`\n> -->\n",
     ],
-    ids=["note only", "comment example", "code example", "comment example in the same quote"],
+    ids=["note only", "comment example", "code example", "literal line break tag", "reference link", "reference link defined later",
+         "long comment in the same quote", "comment example in the same quote"],
 )
 async def test_do_bind_claims_directly_when_the_banner_follows_a_note(
     stub_db, fake_manager, guide_scripts, recorded_sleeps, before
@@ -500,6 +516,20 @@ async def test_do_bind_claims_directly_when_the_banner_follows_a_note(
 
     assert result["success"] is True
     assert _urls(guide_scripts) == [CLAIM_URL, READY_URL]
+
+
+@pytest.mark.asyncio
+async def test_do_bind_reports_the_profile_when_a_bullet_only_shows_an_example(
+    stub_db, fake_manager, guide_scripts, recorded_sleeps
+):
+    guide_scripts["guides"] = ["- Status: `connected`<br>Example only.\n\n" + PROFILE_GUIDE, CONNECTION_GUIDE]
+    guide_scripts["post_responses"] = [_ok({}), _ok(CLAIM), _ok(READY)]
+
+    result = await svc.do_bind(stub_db, agent_id="agent_x", bind_command=LINK)
+
+    assert result["success"] is True
+    assert _urls(guide_scripts)[1:] == [CLAIM_URL, READY_URL]
+    assert "report-profile" in _urls(guide_scripts)[0]
 
 
 @pytest.mark.asyncio
