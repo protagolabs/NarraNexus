@@ -32,3 +32,8 @@ describe('netmindPost', () => {
     await expect(netmindPost('/user/emailLogin', {})).rejects.toThrow('bad creds');
   });
 });
+
+test('rejects nonzero Power errcode even with HTTP 200', async () => {
+  mockFetch({ errcode: '42', msg: 'captcha failed' });
+  await expect(netmindPost('/user/emailLogin', {})).rejects.toThrow('captcha failed');
+});

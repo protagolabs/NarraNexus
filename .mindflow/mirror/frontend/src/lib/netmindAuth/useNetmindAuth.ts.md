@@ -1,8 +1,12 @@
 ---
 code_file: frontend/src/lib/netmindAuth/useNetmindAuth.ts
-last_verified: 2026-10-30
+last_verified: 2026-12-22
 stub: false
 ---
+
+## 2026-12-22 — Power reCAPTCHA Enterprise
+
+邮箱登录和注册后自动登录都先申请独立的 login 凭证。等待期间阻止重复提交，验证失败时保留输入并提示重试。
 
 ## 2026-10-30 — OAuth postMessage 校验来源
 
@@ -66,9 +70,7 @@ three paths evolves.
 
 ## What this file does NOT do
 
-It does not render anything — it is a pure React hook. It does not perform
-reCAPTCHA validation; `ckType=2` in the email login body tells NetMind to skip
-it. It does not persist the resulting JWT — that is the caller's responsibility
+It does not render anything — it is a pure React hook. Power validates the Enterprise proof. It does not persist the resulting JWT — that is the caller's responsibility
 (the `onSuccess` callback receives both the backend response and the raw
 `loginToken` so the caller can store what it needs for Phase 2/3). It does not
 open or manage the OAuth popup window beyond calling `window.open`; the popup
@@ -113,9 +115,6 @@ and the `loginToken` exchange proceeds normally.
   `loginToken` to stash for Phase 2 (credits) and Phase 3 (API key generation).
   Passing only the backend response would require a second round-trip or an
   out-of-band store.
-- **`ckType: 2` — no reCAPTCHA**: NetMind supports multiple check types; type 2
-  skips the captcha challenge. This is intentional: NarraNexus runs behind its own
-  login gate and does not need captcha on top.
 - **`sessionStorage` for OAuth type**: the popup opens in a separate browsing
   context; the easiest way to remember which OAuth provider was selected so
   `userCallBack` receives the correct `oauthType` is to write it before opening the

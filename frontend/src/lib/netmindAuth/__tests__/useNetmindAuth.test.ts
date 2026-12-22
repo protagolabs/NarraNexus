@@ -4,6 +4,12 @@ import { useNetmindAuth } from '../useNetmindAuth';
 import { NetmindApiError } from '../request';
 import { getNetmindConfig } from '@/lib/runtimeConfig';
 
+vi.mock('../usePowerCaptcha', () => ({
+  usePowerCaptcha: (action: string) => ({
+    verify: async () => ({ recaptchaAction: action, recaptchaToken: 'proof', recaptchaKey: 'key' }),
+  }),
+}));
+
 const netmindPost = vi.fn();
 // Keep the real NetmindApiError (the hook does `instanceof`); override the call.
 vi.mock('../request', async (importOriginal) => ({
@@ -33,8 +39,9 @@ describe('useNetmindAuth.emailLogin', () => {
     await act(async () => { await result.current.emailLogin('a@b.com', 'pw'); });
 
     expect(netmindPost).toHaveBeenCalledWith('/user/emailLogin', expect.objectContaining({
-      email: 'a@b.com', ckType: 2,
+      email: 'a@b.com', recaptchaAction: 'login', recaptchaToken: 'proof', recaptchaKey: 'key',
     }));
+    expect(netmindPost.mock.calls[0][1]).not.toHaveProperty('ckType');
     expect(netmindLogin).toHaveBeenCalledWith('nm-tok', undefined);
     expect(onSuccess).toHaveBeenCalledWith(expect.objectContaining({ success: true }), 'nm-tok');
   });

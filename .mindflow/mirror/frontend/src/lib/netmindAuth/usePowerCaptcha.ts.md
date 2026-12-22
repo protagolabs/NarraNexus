@@ -1,0 +1,11 @@
+---
+code_file: frontend/src/lib/netmindAuth/usePowerCaptcha.ts
+last_verified: 2026-12-22
+stub: false
+---
+
+## 2026-12-22 — Power reCAPTCHA Enterprise
+
+验证按提交加载。Google 解除策略按钮禁用后才能触发挑战。每轮独立回调，加载上限 15 秒，挑战上限 120 秒。取消、卸载和超时都释放本轮绑定，迟到的结果不能授权下一次登录。
+
+默认使用 Power 常规公开 Site Key。可在前端构建时用 VITE_POWER_RECAPTCHA_SITE_KEY 覆盖。专用挑战测试 Key 仅供获授权的非生产环境使用。Power 负责核对域名、动作、Key 和一次性 token。上线前用获授权的页面域名联调正常验证、图片挑战、重试、错误凭证拒绝和不带旧 ckType 的请求。桌面 WebView 和本地域名需要独立确认。

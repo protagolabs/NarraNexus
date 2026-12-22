@@ -19,6 +19,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Check, X } from 'lucide-react';
+import { usePowerCaptcha } from '@/lib/netmindAuth/usePowerCaptcha';
 import { Button, FormField, TextInput } from '@/components/nm';
 import { api } from '@/lib/api';
 import { PASSWORD_RULES } from '@/lib/netmindAuth/passwordPolicy';
@@ -48,6 +49,7 @@ export function SignUpDialog({ onClose, onRegistered }: Props) {
   const [confirm, setConfirm] = useState('');
   const [code, setCode] = useState('');
   const [sending, setSending] = useState(false);
+  const { verify, checking, cancel } = usePowerCaptcha('register');
   const [submitting, setSubmitting] = useState(false);
   const [codeSent, setCodeSent] = useState(false);
   const [cooldown, setCooldown] = useState(0);
@@ -103,7 +105,7 @@ export function SignUpDialog({ onClose, onRegistered }: Props) {
     failedRules.length === 0 &&
     passwordsMatch &&
     code.trim().length === 6 &&
-    !submitting;
+    !busy;
 
   const sendCode = useCallback(async () => {
     setError('');
@@ -135,7 +137,12 @@ export function SignUpDialog({ onClose, onRegistered }: Props) {
     setError('');
     setSubmitting(true);
     try {
-      const res = await api.signup(email.trim().toLowerCase(), password, code.trim());
+      const proof = await verify();
+      if (!proof) {
+        setError(t('pages.login.captchaFailed'));
+        return;
+      }
+      const res = await api.signup(email.trim().toLowerCase(), password, code.trim(), proof);
       if (res?.success === false) throw new Error(res.error || '');
       // Hand the credentials straight to the page's sign-in — asking someone to
       // re-type them one second later would be theatre.
@@ -145,7 +152,7 @@ export function SignUpDialog({ onClose, onRegistered }: Props) {
     } finally {
       setSubmitting(false);
     }
-  }, [email, password, code, onRegistered, t]);
+  }, [email, password, code, onRegistered, t, verify]);
 
   return (
     <div
@@ -200,6 +207,7 @@ export function SignUpDialog({ onClose, onRegistered }: Props) {
 
         <FormField label={t('pages.signup.email')} required>
           <TextInput
+            disabled={submitting}
             type="email"
             autoComplete="email"
             value={email}
@@ -210,6 +218,7 @@ export function SignUpDialog({ onClose, onRegistered }: Props) {
 
         <FormField label={t('pages.signup.password')} required>
           <TextInput
+            disabled={submitting}
             type="password"
             autoComplete="new-password"
             value={password}
@@ -245,6 +254,7 @@ export function SignUpDialog({ onClose, onRegistered }: Props) {
           }
         >
           <TextInput
+            disabled={submitting}
             type="password"
             autoComplete="new-password"
             value={confirm}
@@ -264,6 +274,7 @@ export function SignUpDialog({ onClose, onRegistered }: Props) {
             className="flex-1"
           >
             <TextInput
+              disabled={submitting}
               autoComplete="one-time-code"
               maxLength={6}
               value={code}
@@ -280,7 +291,7 @@ export function SignUpDialog({ onClose, onRegistered }: Props) {
           <Button
             variant="secondary"
             onClick={sendCode}
-            disabled={!emailLooksValid || sending || cooldown > 0}
+            disabled={!emailLooksValid || busy || cooldown > 0}
             className="whitespace-nowrap"
           >
             {cooldown > 0
@@ -305,6 +316,9 @@ export function SignUpDialog({ onClose, onRegistered }: Props) {
         >
           {submitting ? t('pages.signup.creating') : t('pages.signup.submit')}
         </Button>
+        {checking && (
+          <button type="button" onClick={cancel}>{t('pages.login.cancelCaptcha')}</button>
+        )}
 
         <p className="text-center text-xs" style={{ color: 'var(--nm-ink50)' }}>
           <button

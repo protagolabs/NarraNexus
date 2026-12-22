@@ -1,8 +1,12 @@
 ---
 code_file: backend/routes/auth.py
-last_verified: 2026-10-30
+last_verified: 2026-12-22
 stub: false
 ---
+
+## 2026-12-22 — Power reCAPTCHA Enterprise
+
+注册请求要求非空 recaptchaToken、recaptchaKey 和固定的 register 动作。凭证由 Power 校验，注册限流和邮箱验证码仍独立生效。
 
 ## 2026-10-30 — import 路径跟随 `utils/fs/` 分组
 

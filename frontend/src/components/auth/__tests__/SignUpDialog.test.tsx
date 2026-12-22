@@ -87,8 +87,15 @@ test('submit stays disabled until every field is valid', async () => {
   expect(submit).not.toBeDisabled();
 
   fireEvent.click(submit);
+  const trigger = document.querySelector<HTMLButtonElement>('.g-recaptcha')!;
+  expect(trigger.dataset.action).toBe('register');
+  expect(mockSignup).not.toHaveBeenCalled();
+  trigger.onclick = () => Reflect.get(window, trigger.dataset.callback!)('signup-proof');
+  trigger.disabled = false;
   await vi.waitFor(() => expect(mockSignup).toHaveBeenCalled());
-  expect(mockSignup).toHaveBeenCalledWith('a@b.com', 'Aa1!aaaa', 'A1B2C3');
+  expect(mockSignup).toHaveBeenCalledWith('a@b.com', 'Aa1!aaaa', 'A1B2C3', {
+    recaptchaToken: 'signup-proof', recaptchaAction: 'register', recaptchaKey: trigger.dataset.sitekey,
+  });
   await vi.waitFor(() => expect(onRegistered).toHaveBeenCalled());
 });
 

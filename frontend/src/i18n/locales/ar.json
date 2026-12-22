@@ -1336,6 +1336,8 @@
       "forgotResetIntro": "سنرسل رمز تحقق إلى بريد حساب NetMind الخاص بك.",
       "forgotCodeSentHint": "إذا كان هناك حساب لهذا البريد، فقد أرسلنا رمز تحقق.",
       "useDifferentEmail": "استخدام بريد آخر",
+      "captchaFailed": "لم يكتمل التحقق. أعد الإرسال للمحاولة مرة أخرى.",
+      "cancelCaptcha": "إلغاء التحقق",
       "connectionFailed": "فشل الاتصال. يُرجى المحاولة مجددًا.",
       "resetPasswordDone": "تم تحديث كلمة المرور",
       "resetPasswordDoneBody": "يمكنك الآن تسجيل الدخول بكلمة المرور الجديدة.",

@@ -1,8 +1,12 @@
 ---
 code_file: frontend/src/lib/api.ts
-last_verified: 2026-10-30
+last_verified: 2026-12-22
 stub: false
 ---
+
+## 2026-12-22 — Power reCAPTCHA Enterprise
+
+signup 将注册表单和 register 凭证一同发给后端，发送邮箱验证码不携带凭证。
 
 ## 2026-10-30 — `deleteFile` 按段编码
 

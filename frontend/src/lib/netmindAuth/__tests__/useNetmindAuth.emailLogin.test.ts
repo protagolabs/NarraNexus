@@ -11,6 +11,12 @@
 import { act, renderHook } from '@testing-library/react';
 import { beforeEach, expect, test, vi } from 'vitest';
 
+vi.mock('../usePowerCaptcha', () => ({
+  usePowerCaptcha: (action: string) => ({
+    verify: async () => ({ recaptchaAction: action, recaptchaToken: 'proof', recaptchaKey: 'key' }),
+  }),
+}));
+
 const netmindPost = vi.fn();
 // Preserve the real NetmindApiError (the hook does `instanceof`); override only the call.
 vi.mock('../request', async (importOriginal) => ({
@@ -77,4 +83,14 @@ test('a transport failure shows connection-failed, not a bogus credential error'
   // Must NOT read as a credential error; the connectionFailed key is shown.
   expect(result.current.error).toMatch(/pages\.login\.connectionFailed|connection failed/i);
   expect(result.current.error).not.toMatch(/pages\.login\.invalidCredentials|invalid email or password/i);
+});
+
+test('captcha refusal prompts retry and redacts an echoed proof', async () => {
+  netmindPost.mockRejectedValue(new NetmindApiError('reCAPTCHA failed: proof'));
+  const { result } = renderHook(() => useNetmindAuth());
+  await act(async () => { await result.current.emailLogin('a@b.com', 'pw'); });
+  expect(result.current.error).toMatch(/captchaFailed|verification incomplete/i);
+  expect(reportAuthFunnel).toHaveBeenCalledWith(
+    'netmind_email_login_failed', 'a@b.com', 'reCAPTCHA failed: [redacted]',
+  );
 });

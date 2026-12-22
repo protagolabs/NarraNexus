@@ -88,7 +88,7 @@ from narranexus.platform.channel.binding_tables import bound_channels_query, cha
 
 from pydantic import BaseModel
 from narranexus.platform.repository.user_settings_repository import UserSettingsRepository
-from typing import Iterable, Optional
+from typing import Iterable, Literal, Optional
 
 
 router = APIRouter()
@@ -310,6 +310,9 @@ class SignupRequest(BaseModel):
     email: EmailStr
     password: str
     verify_code: str = Field(min_length=1, max_length=6)
+    recaptcha_token: str = Field(alias="recaptchaToken", pattern=r"\S", repr=False)
+    recaptcha_key: str = Field(alias="recaptchaKey", pattern=r"\S")
+    recaptcha_action: Literal["register"] = Field(alias="recaptchaAction")
 
 
 def _register_client():
@@ -415,7 +418,11 @@ async def register_account(payload: SignupRequest, request: Request) -> dict:
                 _signup_attempt_limiter, email, "Too many attempts. Please try again later."
             )
         try:
-            await client.register(email, payload.password, payload.verify_code.strip())
+            await client.register(
+                email, payload.password, payload.verify_code.strip(),
+                recaptcha_token=payload.recaptcha_token,
+                recaptcha_key=payload.recaptcha_key,
+            )
         except RegistrationError as e:
             # The refusal detail is already logged at the source (_post).
             raise HTTPException(status_code=400, detail=str(e))

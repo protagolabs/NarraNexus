@@ -1,8 +1,12 @@
 ---
 code_file: frontend/src/lib/netmindAuth/request.ts
-last_verified: 2026-10-30
+last_verified: 2026-12-22
 stub: false
 ---
+
+## 2026-12-22 — Power reCAPTCHA Enterprise
+
+HTTP 错误或非零 errcode 不能作为成功响应处理。含一次性凭证的请求不自动重放。
 
 ## 2026-08-12 — `NetmindApiError`：区分「上游拒绝」与「传输失败」（Mark item 1）
 

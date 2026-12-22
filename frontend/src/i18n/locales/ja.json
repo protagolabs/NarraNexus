@@ -1327,6 +1327,8 @@
       "forgotResetIntro": "NetMind アカウントのメールアドレスに確認コードを送信します。",
       "forgotCodeSentHint": "そのメールのアカウントが存在する場合、確認コードを送信しました。",
       "useDifferentEmail": "別のメールを使う",
+      "captchaFailed": "認証が完了していません。もう一度送信してください。",
+      "cancelCaptcha": "認証をキャンセル",
       "connectionFailed": "接続に失敗しました。もう一度お試しください。",
       "resetPasswordDone": "パスワードを更新しました",
       "resetPasswordDoneBody": "新しいパスワードでログインできます。",

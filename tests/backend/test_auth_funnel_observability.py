@@ -82,7 +82,7 @@ async def test_upstream_refusal_is_logged_with_upstream_msg(log_lines):
 
     with pytest.raises(RegistrationError):
         await _register_client_with(handler).register(
-            "a@b.com", GOOD_PW, "424242"
+            "a@b.com", GOOD_PW, "424242", recaptcha_token="proof", recaptcha_key="key"
         )
     joined = "\n".join(log_lines)
     assert "[signup-funnel] upstream refusal" in joined
@@ -97,7 +97,7 @@ async def test_refusal_log_never_contains_password_or_code(log_lines):
 
     with pytest.raises(RegistrationError):
         await _register_client_with(handler).register(
-            "a@b.com", GOOD_PW, "424242"
+            "a@b.com", GOOD_PW, "424242", recaptcha_token="proof", recaptcha_key="key"
         )
     joined = "\n".join(log_lines)
     assert GOOD_PW not in joined
@@ -359,3 +359,25 @@ def test_funnel_report_is_exempt_from_auth():
     from backend.auth import AUTH_EXEMPT_PATHS
 
     assert "/api/auth/funnel-report" in AUTH_EXEMPT_PATHS
+
+
+@pytest.mark.asyncio
+async def test_register_forwards_proof_and_rejects_errcode(log_lines):
+    from urllib.parse import parse_qs
+
+    bodies = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        bodies.append(parse_qs(request.content.decode()))
+        return httpx.Response(200, json={"errcode": 7, "msg": "invalid private-proof"})
+
+    with pytest.raises(RegistrationError) as exc:
+        await _register_client_with(handler).register(
+            "a@b.com", GOOD_PW, "424242", recaptcha_token="private-proof", recaptcha_key="key"
+        )
+    assert bodies == [{
+        "email": ["a@b.com"], "password": [GOOD_PW], "verifyCode": ["424242"],
+        "subscribeFlag": ["1"], "recaptchaToken": ["private-proof"],
+        "recaptchaKey": ["key"], "recaptchaAction": ["register"],
+    }]
+    assert "private-proof" not in str(exc.value) + "".join(log_lines)

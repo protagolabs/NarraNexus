@@ -1328,6 +1328,8 @@
       "forgotResetIntro": "Wir senden einen Bestätigungscode an die E-Mail Ihres NetMind-Kontos.",
       "forgotCodeSentHint": "Falls ein Konto für diese E-Mail existiert, haben wir einen Bestätigungscode gesendet.",
       "useDifferentEmail": "Andere E-Mail verwenden",
+      "captchaFailed": "Überprüfung nicht abgeschlossen. Bitte erneut absenden.",
+      "cancelCaptcha": "Überprüfung abbrechen",
       "connectionFailed": "Verbindung fehlgeschlagen. Bitte versuche es erneut.",
       "resetPasswordDone": "Passwort aktualisiert",
       "resetPasswordDoneBody": "Du kannst dich jetzt mit deinem neuen Passwort anmelden.",

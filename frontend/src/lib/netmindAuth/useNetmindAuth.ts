@@ -5,9 +5,10 @@
  * bandType binding — all converge on `api.netmindLogin(loginToken)` which
  * trades the NetMind loginToken for our own JWT. The caller's onSuccess
  * receives the backend response AND the raw loginToken (to stash for
- * Phase 2/3). reCAPTCHA is intentionally absent: ckType=2 skips it.
+ * Phase 2/3).
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { usePowerCaptcha } from './usePowerCaptcha';
 import i18n from '@/i18n';
 import { api } from '@/lib/api';
 import type { NetmindLoginResponse } from '@/types/api';
@@ -77,10 +78,21 @@ export function useNetmindAuth({ source, onSuccess }: Options = {}) {
     [source, onSuccess],
   );
 
+  const { verify, checking, cancel } = usePowerCaptcha('login');
+  const signingIn = useRef(false);
   const emailLogin = useCallback(
     async (email: string, password: string) => {
+      if (signingIn.current) return;
+      signingIn.current = true;
       setLoading(true);
       setError('');
+      const proof = await verify();
+      if (!proof) {
+        signingIn.current = false;
+        setLoading(false);
+        setError(i18n.t('pages.login.captchaFailed'));
+        return;
+      }
       // Two try blocks on purpose: only the FIRST call goes browser->NetMind
       // directly, i.e. is invisible to our server and needs the report. The
       // exchange afterwards hits our own backend, which already logs its
@@ -94,7 +106,7 @@ export function useNetmindAuth({ source, onSuccess }: Options = {}) {
           email,
           password: encryptPassword(password, signStr),
           signStr,
-          ckType: 2,
+          ...proof,
         });
         // "success but no token" is a protocol break, not a credential
         // rejection — a bare Error routes it to connectionFailed ("try again"),
@@ -110,12 +122,15 @@ export function useNetmindAuth({ source, onSuccess }: Options = {}) {
         // / DNS / a 502 gateway page) is NOT the user's password being wrong —
         // show connectionFailed so an outage doesn't read as "you typed it
         // wrong". The real message always goes to the funnel for diagnosis.
+        const captchaFailure = /captcha|human verification|人机验证/i.test(message);
         setError(
+          captchaFailure ? i18n.t('pages.login.captchaFailed') :
           e instanceof NetmindApiError
             ? i18n.t('pages.login.invalidCredentials')
             : i18n.t('pages.login.connectionFailed'),
         );
-        api.reportAuthFunnel('netmind_email_login_failed', email, message);
+        api.reportAuthFunnel('netmind_email_login_failed', email, message.replaceAll(proof.recaptchaToken, '[redacted]'));
+        signingIn.current = false;
         setLoading(false);
         return;
       }
@@ -124,10 +139,11 @@ export function useNetmindAuth({ source, onSuccess }: Options = {}) {
       } catch (e) {
         setError(e instanceof Error ? e.message : 'Login failed');
       } finally {
+        signingIn.current = false;
         setLoading(false);
       }
     },
-    [exchange],
+    [exchange, verify],
   );
 
   const startOAuth = useCallback((type: OAuthType) => {
@@ -335,7 +351,7 @@ export function useNetmindAuth({ source, onSuccess }: Options = {}) {
   }, [handleAuthCallback]);
 
   return {
-    loading, error, bindInfo,
+    loading, error, bindInfo, checking, cancel,
     emailLogin, startOAuth, handleAuthCallback, submitBind, closeBind,
     sendResetCode, resetPassword,
   };

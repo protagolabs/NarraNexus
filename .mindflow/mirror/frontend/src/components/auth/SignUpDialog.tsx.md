@@ -1,8 +1,12 @@
 ---
 code_file: frontend/src/components/auth/SignUpDialog.tsx
-last_verified: 2026-08-12
+last_verified: 2026-12-22
 stub: false
 ---
+
+## 2026-12-22 — Power reCAPTCHA Enterprise
+
+邮箱、密码、确认密码和六位邮箱验证码通过校验后再申请 register 凭证。等待时可取消，本轮凭证不传给后续自动登录。
 
 ## 2026-08-12 — Mark 前端批：弹窗 Esc/背景关闭 + 改邮箱重置验证码
 

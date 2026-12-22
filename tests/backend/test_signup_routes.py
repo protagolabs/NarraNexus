@@ -20,6 +20,7 @@ from backend.integrations.netmind.netmind_register_client import (
     password_policy_error,
 )
 
+PROOF = {"recaptchaToken": "proof", "recaptchaAction": "register", "recaptchaKey": "key"}
 GOOD_PW = "Aa1!aaaa"
 
 
@@ -70,7 +71,7 @@ def test_password_policy(pw, ok):
 def test_weak_password_is_rejected_before_any_upstream_call(client, monkeypatch):
     stub = _stub(monkeypatch)
     r = client.post("/api/auth/signup",
-                    json={"email": "a@b.com", "password": "weak", "verify_code": "123456"})
+                    json={"email": "a@b.com", "password": "weak", **PROOF, "verify_code": "123456"})
     assert r.status_code == 400
     stub.assert_not_awaited()
 
@@ -80,7 +81,7 @@ def test_weak_password_is_rejected_before_any_upstream_call(client, monkeypatch)
 def test_no_error_response_ever_echoes_the_password_or_code(client, monkeypatch):
     _stub(monkeypatch, side_effect=RegistrationError("verification code error"))
     r = client.post("/api/auth/signup", json={
-        "email": "a@b.com", "password": GOOD_PW, "verify_code": "424242",
+        "email": "a@b.com", "password": GOOD_PW, **PROOF, "verify_code": "424242",
     })
     body = r.text
     assert r.status_code == 400
@@ -91,7 +92,7 @@ def test_no_error_response_ever_echoes_the_password_or_code(client, monkeypatch)
 def test_upstream_outage_response_does_not_leak_secrets_either(client, monkeypatch):
     _stub(monkeypatch, side_effect=RegistrationUpstreamError("connect timeout"))
     r = client.post("/api/auth/signup", json={
-        "email": "a@b.com", "password": GOOD_PW, "verify_code": "424242",
+        "email": "a@b.com", "password": GOOD_PW, **PROOF, "verify_code": "424242",
     })
     assert r.status_code == 502
     assert GOOD_PW not in r.text and "424242" not in r.text
@@ -121,7 +122,7 @@ def test_email_is_normalised_so_case_cannot_dodge_the_limit(client, monkeypatch)
 def test_user_fixable_refusal_is_400_with_the_upstream_message(client, monkeypatch):
     _stub(monkeypatch, side_effect=RegistrationError("email already registered"))
     r = client.post("/api/auth/signup", json={
-        "email": "a@b.com", "password": GOOD_PW, "verify_code": "123456",
+        "email": "a@b.com", "password": GOOD_PW, **PROOF, "verify_code": "123456",
     })
     assert r.status_code == 400
     assert "already registered" in r.json()["detail"]
@@ -132,7 +133,7 @@ def test_happy_path_returns_success_and_no_session(client, monkeypatch):
     accepts an unverified email must not mint a session."""
     _stub(monkeypatch)
     r = client.post("/api/auth/signup", json={
-        "email": "a@b.com", "password": GOOD_PW, "verify_code": "123456",
+        "email": "a@b.com", "password": GOOD_PW, **PROOF, "verify_code": "123456",
     })
     assert r.status_code == 200
     assert r.json() == {"success": True}
@@ -158,3 +159,14 @@ def test_signup_routes_are_exempt_from_auth():
 
     assert "/api/auth/signup" in AUTH_EXEMPT_PATHS
     assert "/api/auth/signup/send-code" in AUTH_EXEMPT_PATHS
+
+
+@pytest.mark.parametrize("proof", [{}, {**PROOF, "recaptchaToken": " "},
+                                   {**PROOF, "recaptchaAction": "login"}])
+def test_signup_requires_register_proof(client, monkeypatch, proof):
+    stub = _stub(monkeypatch)
+    response = client.post("/api/auth/signup", json={
+        "email": "a@b.com", "password": GOOD_PW, "verify_code": "123456", **proof,
+    })
+    assert response.status_code == 422
+    stub.register.assert_not_called()

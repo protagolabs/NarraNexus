@@ -1,8 +1,12 @@
 ---
 code_file: backend/integrations/netmind/netmind_register_client.py
-last_verified: 2026-08-05
+last_verified: 2026-12-22
 stub: false
 ---
+
+## 2026-12-22 — Power reCAPTCHA Enterprise
+
+仅 registerUser 附带验证三字段，保留表单编码。拒绝非零 errcode，日志和错误提示脱敏上游回显的凭证。
 
 # netmind_register_client.py — 自建注册页要的两个接口
 

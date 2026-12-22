@@ -636,10 +636,13 @@ class ApiClient {
    * credentials it already holds, so no token is ever minted by a route that
    * also accepts an unverified email.
    */
-  async signup(email: string, password: string, verifyCode: string): Promise<ApiResponse> {
+  async signup(
+    email: string, password: string, verifyCode: string,
+    proof: import('./netmindAuth/usePowerCaptcha').PowerProof<'register'>,
+  ): Promise<ApiResponse> {
     return this.request<ApiResponse>('/api/auth/signup', {
       method: 'POST',
-      body: JSON.stringify({ email, password, verify_code: verifyCode }),
+      body: JSON.stringify({ email, password, verify_code: verifyCode, ...proof }),
     });
   }
 

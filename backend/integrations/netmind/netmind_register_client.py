@@ -35,7 +35,6 @@ _DEFAULT_TIMEOUT_S = 15.0
 # Fixed by the upstream contract; see the API doc. Named so a future reader does
 # not have to guess what a bare `1` or `2` meant.
 _CODE_TYPE_REGISTER = 1
-_CK_TYPE_REGISTER = 2
 
 # 2 = subscribe to the newsletter, 1 = do not. We send 1: the signup form asks
 # for three fields and a newsletter opt-in is not one of them, so subscribing
@@ -110,7 +109,10 @@ class NetmindRegisterClient:
         )
         logger.info(f"[signup-funnel] verification code requested for {email}")
 
-    async def register(self, email: str, password: str, verify_code: str) -> None:
+    async def register(
+        self, email: str, password: str, verify_code: str,
+        *, recaptcha_token: str, recaptcha_key: str,
+    ) -> None:
         """Create the account. Raises on any refusal.
 
         Note what is NOT logged here.
@@ -121,7 +123,9 @@ class NetmindRegisterClient:
                 "email": email,
                 "password": password,
                 "verifyCode": verify_code,
-                "ckType": _CK_TYPE_REGISTER,
+                "recaptchaToken": recaptcha_token,
+                "recaptchaKey": recaptcha_key,
+                "recaptchaAction": "register",
                 "subscribeFlag": _SUBSCRIBE_NO,
             },
             email=email,
@@ -153,12 +157,18 @@ class NetmindRegisterClient:
             # contains the request body. Do not widen this to log `form`.
             raise RegistrationUpstreamError(f"netmind {path} unreachable: {e!r}") from e
 
+        def redact(text: str) -> str:
+            for field in ("recaptchaToken", "password", "verifyCode"):
+                if value := form.get(field):
+                    text = text.replace(value, "[redacted]")
+            return text
+
         if resp.status_code >= 500:
             # A response body never contains the request form, so a short
             # snippet is safe — and it is the difference between "500" and
             # an actionable post-mortem (2026-08-01: signup 400x17 with no
             # record of what upstream actually said).
-            snippet = resp.text[:200].replace("\n", " ")
+            snippet = redact(resp.text)[:200].replace("\n", " ")
             logger.warning(
                 f"[signup-funnel] upstream 5xx path={path} status={resp.status_code} "
                 f"email={email} body={snippet!r}"
@@ -167,7 +177,7 @@ class NetmindRegisterClient:
         try:
             payload = resp.json()
         except Exception as e:  # noqa: BLE001
-            snippet = resp.text[:200].replace("\n", " ")
+            snippet = redact(resp.text)[:200].replace("\n", " ")
             logger.warning(
                 f"[signup-funnel] upstream non-JSON path={path} "
                 f"status={resp.status_code} email={email} body={snippet!r}"
@@ -176,8 +186,14 @@ class NetmindRegisterClient:
 
         # NetMind answers 200 + {success:false, msg} for user-fixable refusals
         # (bad code, duplicate email), so status alone is not the verdict.
-        if payload.get("success") is False or resp.status_code >= 400:
-            msg = (payload.get("msg") or "").strip()
+        if (
+            payload.get("success") is False
+            or payload.get("errcode", 0) not in (0, "0")
+            or not resp.is_success
+        ):
+            msg = redact((payload.get("msg") or "").strip())
+            if "captcha" in msg.lower() or "人机验证" in msg:
+                msg = "Human verification failed. Please try again."
             # The one log line that buckets a 400 storm: upstream's own msg
             # (their error string — never the form, per the module discipline).
             logger.warning(

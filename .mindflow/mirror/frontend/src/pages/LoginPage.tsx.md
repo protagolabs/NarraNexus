@@ -1,8 +1,12 @@
 ---
 code_file: frontend/src/pages/LoginPage.tsx
-last_verified: 2026-10-30
+last_verified: 2026-12-22
 stub: false
 ---
+
+## 2026-12-22 — Power reCAPTCHA Enterprise
+
+回车和点击共享邮箱格式校验与验证流程。验证期间允许取消，避免切换到其他登录方式。注册成功后将表单转到登录页，便于自动登录验证失败后重试。
 
 ## 2026-10-30 — 登录后默认选中改用 `pickDefaultAgent`
 
