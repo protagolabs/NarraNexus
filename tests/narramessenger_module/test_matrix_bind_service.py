@@ -19,7 +19,10 @@ Locks the contract of the live setup guide (re-probed 2026-11-03):
 """
 from __future__ import annotations
 
+import asyncio
 import json
+import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -95,18 +98,26 @@ def _ok(data):
 # ────────────────────────────────────────────────────────────────────
 
 
+def _status(md: str) -> str:
+    return svc._parse_guide(md).status
+
+
+def _shape(md: str) -> str:
+    return svc._parse_guide(md).shape
+
+
 def test_flow_status_reads_both_guide_layouts():
-    assert svc._flow_status(PROFILE_GUIDE) == "waiting_profile"
-    assert svc._flow_status(CONNECTION_GUIDE) == "waiting_connection"
-    assert svc._flow_status("") == ""
+    assert _status(PROFILE_GUIDE) == "waiting_profile"
+    assert _status(CONNECTION_GUIDE) == "waiting_connection"
+    assert _status("") == ""
 
 
 def test_auto_status_skips_examples_and_prefers_authoritative_banner():
     md = "~~~\n- Status: `connected`\n~~~\n- Status: `waiting_profile`\r\n"
-    assert svc._flow_status(md) == "waiting_profile"
-    assert svc._flow_status(md + CONNECTION_GUIDE) == "waiting_connection"
-    assert svc._flow_status("Example - Status: `connected`") == ""
-    assert svc._flow_status("- Status: `connected extra`") == ""
+    assert _status(md) == "waiting_profile"
+    assert _status(md + CONNECTION_GUIDE) == "waiting_connection"
+    assert _status("Example - Status: `connected`") == ""
+    assert _status("- Status: `connected extra`") == ""
 
 
 # Each example shows `connected` while the session itself is `waiting_profile`.
@@ -143,6 +154,10 @@ STATUS_EXAMPLES = {
     "one-line code span": "An example:\n`**Bind Flow Status**: connected`\n",
     "inline HTML element": "An example: <code>\n**Bind Flow Status**: `connected`\n</code>\n",
     "unclosed HTML element": "An example: <code>\n**Bind Flow Status**: `connected`\nends here.\n",
+    "slash in an unquoted attribute": "An example: <code data-x=a/>\n**Bind Flow Status**: `connected`\n</code>\n",
+    "slash that closes nothing": "An example: <code/>\n**Bind Flow Status**: `connected`\n</code>\n",
+    "one of two closed": "An example: <b><b></b>\n**Bind Flow Status**: `connected`\n</b>\n",
+    "SVG text": "An example: <svg><text>\n**Bind Flow Status**: `connected`\n</text></svg>\n",
     "unclosed HTML element in a bullet": "- <code>Status: `connected`\n",
     "two bold spans": "The Bind Flow Status is:\n**Bind Flow **<!-- x -->**Status**: `connected`\n",
     "two bold spans in a bullet": "- **Sta****tus**: `connected`\n",
@@ -172,20 +187,20 @@ def _with_status_example(guide: str, example: str) -> str:
 @pytest.mark.parametrize("example", STATUS_EXAMPLES.values(), ids=STATUS_EXAMPLES.keys())
 @pytest.mark.parametrize("item", ["- **Status**: `waiting_profile`", "- Status: `waiting_profile`"])
 def test_flow_status_ignores_examples_and_prose(example, item):
-    assert svc._flow_status(_with_status_example(f"## Bind Session\n{item}\n", example)) == "waiting_profile"
+    assert _status(_with_status_example(f"## Bind Session\n{item}\n", example)) == "waiting_profile"
 
 
 def test_flow_status_reads_on_after_a_closed_or_quoted_fence():
     item = "- Status: `waiting_profile`\n"
-    assert svc._flow_status("```\nx\n`````  \n" + item) == "waiting_profile"
+    assert _status("```\nx\n`````  \n" + item) == "waiting_profile"
     # The quote ends, and an unclosed fence inside it ends with it.
-    assert svc._flow_status("> ```\n> x\n" + item) == "waiting_profile"
+    assert _status("> ```\n> x\n" + item) == "waiting_profile"
     # Not a fence: a backtick info string cannot contain backticks.
-    assert svc._flow_status("``` a `b`\n" + item) == "waiting_profile"
+    assert _status("``` a `b`\n" + item) == "waiting_profile"
 
 
 def test_flow_status_reads_a_banner_followed_by_more_quoted_text_and_crlf():
-    assert svc._flow_status("> **Bind Flow Status**: `waiting_connection`\r\n> Ready.\r\n") == "waiting_connection"
+    assert _status("> **Bind Flow Status**: `waiting_connection`\r\n> Ready.\r\n") == "waiting_connection"
 
 
 MALFORMED_GUIDES = {
@@ -217,34 +232,35 @@ NOTE_ABOVE_BANNER = "> Your session is ready.\n> **Bind Flow Status**: `waiting_
 
 
 def test_flow_status_reads_a_banner_below_a_note_in_the_same_quote():
-    assert svc._flow_status("- **Status**: `profile_reported`\n\n" + NOTE_ABOVE_BANNER) == "waiting_connection"
+    assert _status("- **Status**: `profile_reported`\n\n" + NOTE_ABOVE_BANNER) == "waiting_connection"
 
 
 @pytest.mark.parametrize("note", [
     "Ready.  ", "Ready.\\", "Ready.<br>", "Ready. <br/>", "**Ready.**", "See `this` and *that*.",
     "See [the docs](https://example.com).", "Ready <!-- rev 3 -->", "<b>Ready.</b>", "<!-- rev\n3 -->",
-    "<img src='a.png'>", "Ready.<br class='wide'>", "<hr class='x'>", "<input disabled>", "<a id='x'></a>", "<area shape='x'>",
+    "<img src='a.png'>", "Ready.<br class='wide'>", "<hr class='x'>", "<input disabled>", "<a id='x'></a>", "<area shape='x'>", "<hr/>",
+    "<svg viewBox='0'/>", "<svg><path d='x'/></svg>", "Ready</b>",
     "<!-- " + "x" * 2_100 + " -->",
 ])
 def test_flow_status_reads_a_banner_below_a_formatted_note(note):
     banner = "**Bind Flow Status**: `waiting_connection`"
-    assert svc._flow_status(f"Note: {note}\n{banner}\nClaim it now.\n") == "waiting_connection"
-    assert svc._flow_status(f"{banner} <!-- rev 3 -->\n") == "waiting_connection"
+    assert _status(f"Note: {note}\n{banner}\nClaim it now.\n") == "waiting_connection"
+    assert _status(f"{banner} <!-- rev 3 -->\n") == "waiting_connection"
 
 
 def test_flow_status_treats_an_unclosed_fence_as_code_to_the_end():
-    assert svc._flow_status("````\n- Status: `connected`\n```\n- Status: `connected`\n") == ""
+    assert _status("````\n- Status: `connected`\n```\n- Status: `connected`\n") == ""
 
 
 def test_flow_status_is_parsed_as_bare_identifier():
     # Free text after the status never rides along (it may be shown to the user).
     md = "> **Bind Flow Status**: `pending<script>alert(1)</script>`"
-    assert svc._flow_status(md) == "pending"
-    assert svc._flow_status("no status here") == ""
+    assert _status(md) == "pending"
+    assert _status("no status here") == ""
 
 
 def test_flow_status_ignores_prose_mentions():
-    assert svc._flow_status("The Bind Flow Status is shown below.") == ""
+    assert _status("The Bind Flow Status is shown below.") == ""
 
 
 def test_flow_status_prefers_the_bind_flow_label_over_an_earlier_bare_status():
@@ -254,7 +270,7 @@ def test_flow_status_prefers_the_bind_flow_label_over_an_earlier_bare_status():
         "## Bind Session\n- **Status**: `profile_reported`\n\n"
         "> **Bind Flow Status**: `waiting_connection`\n"
     )
-    assert svc._flow_status(md) == "waiting_connection"
+    assert _status(md) == "waiting_connection"
 
 
 def test_flow_status_skips_fenced_examples():
@@ -262,7 +278,7 @@ def test_flow_status_skips_fenced_examples():
         "```json\n**Status**: `example_only`\n```\n"
         "## Bind Session\n- **Status**: `waiting_profile`\n"
     )
-    assert svc._flow_status(md) == "waiting_profile"
+    assert _status(md) == "waiting_profile"
 
 
 # Shared with frontend/src/components/awareness/channelBind/__tests__/bindDraft.test.ts.
@@ -496,7 +512,7 @@ async def test_do_bind_reports_the_profile_first_when_a_guide_shows_status_examp
 
 @pytest.mark.parametrize("label", ["**Bind&#32;Flow&#32;Status**", "__Bind Flow Status__", "**Bind Flow St&#97;tus**"])
 def test_flow_status_reads_a_banner_label_however_it_is_encoded(label):
-    assert svc._flow_status(f"{label}: `waiting_connection`\n") == "waiting_connection"
+    assert _status(f"{label}: `waiting_connection`\n") == "waiting_connection"
 
 
 @pytest.mark.asyncio
@@ -533,6 +549,7 @@ async def test_do_bind_claims_directly_when_the_banner_follows_a_note(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("example", [
     "- Status: `connected`<br>Example only.\n\n",
+    "An example: <code data-x=a/>\n**Bind Flow Status**: `connected`\n</code>\n\n",
     "An example: <code>\n**Bind Flow Status**: `connected`\n\n",
 ])
 async def test_do_bind_reports_the_profile_when_the_guide_only_shows_an_example(
@@ -1131,11 +1148,10 @@ async def test_cloud_rebinding_bind_link_is_refused_at_connect(stub_db, fake_man
 
 
 def test_guide_shape_carries_no_secret_values():
-    shape = svc._guide_shape(CONNECTION_GUIDE)
+    shape = _shape(CONNECTION_GUIDE)
     assert "yGO3BL" not in shape and "://" not in shape
     assert "flow_status=waiting_connection" in shape
     assert "Authentication" in shape
-    assert svc._guide_shape("") == "empty"
 
 
 def test_guide_shape_drops_fenced_comments_and_token_shaped_headings():
@@ -1148,7 +1164,7 @@ def test_guide_shape_drops_fenced_comments_and_token_shaped_headings():
         "```\n"
         "## Token deadbeefdeadbeefdeadbeef\n"
     )
-    shape = svc._guide_shape(md)
+    shape = _shape(md)
     assert "syt_" not in shape
     assert "yGO3BL" not in shape and "://" not in shape
     assert "deadbeef" not in shape
@@ -1156,13 +1172,13 @@ def test_guide_shape_drops_fenced_comments_and_token_shaped_headings():
 
 
 def test_guide_shape_logs_headings_only():
-    shape = svc._guide_shape("## Steps\n\nPrivate note\n\n- Private item\n")
+    shape = _shape("## Steps\n\nPrivate note\n\n- Private item\n")
     assert shape.endswith("headings=['Steps']")
 
 
 def test_guide_shape_drops_headings_inside_nested_and_indented_code():
     md = "# Guide\n````\n```\n# inner example\n```\n# outer example\n````\n## Authentication\n"
-    assert svc._guide_shape(md).endswith("headings=['Guide', 'Authentication']")
+    assert _shape(md).endswith("headings=['Guide', 'Authentication']")
 
 
 @pytest.mark.asyncio
@@ -1177,6 +1193,77 @@ async def test_do_bind_timeout_returns_network_error(stub_db, fake_manager, monk
     result = await svc.do_bind(stub_db, agent_id="agent_x", bind_command=LINK)
 
     assert result == {"success": False, "error": "network error reaching NarraMessenger: TimeoutError"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("guides", [[CONNECTION_GUIDE], [PROFILE_GUIDE, CONNECTION_GUIDE]], ids=["first read", "re-read"])
+async def test_a_status_parsed_after_the_deadline_never_starts_a_claim(
+    stub_db, fake_manager, guide_scripts, recorded_sleeps, monkeypatch, guides
+):
+    guide_scripts["guides"] = list(guides)
+    guide_scripts["post_responses"] = [_ok({}), _ok(CLAIM), _ok(READY)]
+    parse, release = svc._parse_guide, threading.Event()
+
+    def _slow_parse(md, deadline):
+        if md == CONNECTION_GUIDE:
+            release.wait(5)
+        return parse(md)
+
+    monkeypatch.setattr(svc, "_parse_guide", _slow_parse)
+    monkeypatch.setattr(svc, "_STATUS_DEADLINE_S", 0.2)
+    monkeypatch.setattr(svc, "_STATUS_DELAYS", (0.0,))
+    started = time.monotonic()
+    try:
+        result = await svc.do_bind(stub_db, agent_id="agent_x", bind_command=LINK)
+        took = time.monotonic() - started
+    finally:
+        release.set()
+
+    assert result["success"] is False
+    assert took < 2
+    assert CLAIM_URL not in _urls(guide_scripts)
+
+
+@pytest.mark.asyncio
+async def test_a_read_that_ends_past_the_deadline_is_a_timeout(guide_scripts, monkeypatch):
+    clock = {"t": 0.0}
+
+    def _late_parse(md, deadline):
+        clock["t"] = deadline
+        return svc._Guide("waiting_connection", "")
+
+    guide_scripts["guides"] = [CONNECTION_GUIDE]
+    monkeypatch.setattr(svc, "_parse_guide", _late_parse)
+    monkeypatch.setattr(svc, "_monotonic", lambda: clock["t"])
+    with pytest.raises(asyncio.TimeoutError):
+        await svc._read_guide(None, "https://api.netmind.chat/t/setup-guide.md", 1.0)
+
+
+def test_parsing_stops_by_itself_at_the_deadline(monkeypatch):
+    ticks = iter(range(100))
+    parsed = []
+    inline_lines = svc._inline_lines
+    monkeypatch.setattr(svc, "_monotonic", lambda: next(ticks))
+    monkeypatch.setattr(svc, "_inline_lines", lambda *args: parsed.append(1) or inline_lines(*args))
+    with pytest.raises(asyncio.TimeoutError):
+        svc._parse_guide("text\n\n" * 50, deadline=3)
+    assert len(parsed) == 3
+
+
+@pytest.mark.asyncio
+async def test_a_failed_bind_parses_each_guide_once(
+    stub_db, fake_manager, guide_scripts, recorded_sleeps, monkeypatch
+):
+    guide_scripts["guides"] = [PROFILE_GUIDE] * 3
+    guide_scripts["post_responses"] = [_ok({})]
+    parsed = []
+    parse = svc._parse_guide
+    monkeypatch.setattr(svc, "_parse_guide", lambda *args: parsed.append(1) or parse(*args))
+
+    result = await svc.do_bind(stub_db, agent_id="agent_x", bind_command=LINK)
+
+    assert result["success"] is False
+    assert len(parsed) == 3
 
 
 @pytest.mark.asyncio

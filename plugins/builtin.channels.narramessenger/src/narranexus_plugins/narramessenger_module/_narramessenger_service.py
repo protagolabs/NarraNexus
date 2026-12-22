@@ -52,10 +52,11 @@ naming the guide's bind status rather than guessing.
 from __future__ import annotations
 
 import asyncio
+import math
 import re
 import time
-from itertools import accumulate
-from typing import Any, Literal, Optional, Tuple
+from collections import Counter
+from typing import Any, Literal, NamedTuple, Optional, Tuple
 
 import aiohttp
 from loguru import logger
@@ -111,10 +112,12 @@ _TOKENISH_RE = re.compile(r"syt_|://|=|[A-Za-z0-9]{16,}|(?:\D*\d){3}")
 
 _TAG_RE = re.compile(r"<(/?)([A-Za-z][A-Za-z0-9-]*)")
 # Elements without a closing tag. Any other element that stays open encloses the
-# rest of its block.
+# rest of its block: a trailing slash closes only the SVG and MathML ones.
 _VOID_TAGS = frozenset(
     "area base br col embed hr img input link meta param source track wbr".split()
 )
+_FOREIGN_TAGS = frozenset({"svg", "math"})
+_SELF_CLOSED_RE = re.compile(r"""<[A-Za-z]+(?:.*[\s"'])?/>""", re.DOTALL)
 # Inline parsing can take quadratic time. A longer block is not a status field.
 _INLINE_BLOCK_MAX_CHARS = 10_000
 # The guide comes from a user-chosen host, so a document too large to be a guide
@@ -126,7 +129,7 @@ _GUIDE_MAX_CHARS = 100_000
 # for a claimable status instead of reading the guide once. Delays in seconds
 # between attempts.
 _STATUS_DELAYS: Tuple[float, ...] = (0.5, 1.0, 1.5, 2.0, 2.5, 3.0)
-# Ceiling on the status wait (its fetches included), measured from the start of
+# Ceiling on reading the status (every fetch and parse included), measured from the start of
 # do_bind. The cloud MCP bind reaches this code through HttpStore
 # (narranexus/platform/module_system/data_access/channel_store.py), whose HTTP
 # call has a 20 s budget; 12 s leaves ~8 s for the claim, runtime-ready and the
@@ -262,30 +265,34 @@ _Part = Tuple[Literal["text", "bold", "code", "other"], str]
 
 def _enclosed_by_tags(tokens: list[Token]) -> list[bool]:
     """For each inline token, whether it is inside an HTML element that opens in the same block."""
-    opened: dict[str, list[int]] = {}
-    change = [0] * (len(tokens) + 1)
-    for i, token in enumerate(tokens):
+    enclosed: list[bool] = []
+    opened: Counter[str] = Counter()
+    foreign = ""  # its own content closes with it, so it is not tracked
+    for token in tokens:
         tag = _TAG_RE.match(token.content) if token.type == "html_inline" else None
-        if not tag:
-            continue
-        name = tag.group(2).lower()
-        if not tag.group(1):
-            if name not in _VOID_TAGS and not token.content.endswith("/>"):
-                opened.setdefault(name, []).append(i)
-                change[i] += 1
-        elif opened.get(name):
-            opened[name].pop()
-            change[i] -= 1
-    return [depth > 0 for depth in accumulate(change[:-1])]
+        if tag:
+            closing, name = tag.group(1), tag.group(2).lower()
+            if foreign:
+                if closing and name == foreign:
+                    foreign = ""
+            elif closing:
+                opened -= Counter({name: 1})
+            elif name in _FOREIGN_TAGS:
+                foreign = "" if _SELF_CLOSED_RE.fullmatch(token.content) else name
+            elif name not in _VOID_TAGS:
+                opened[name] += 1
+        enclosed.append(bool(opened or foreign))
+    return enclosed
 
 
 def _inline_lines(text: str, parser: MarkdownIt, env: dict) -> list[list[_Part]]:
     """The non-blank lines a block shows, each as its text, bold and code parts.
 
     Read from inline tokens, so an escaped or quoted mark is only text, and a
-    code span and each bold span are parts of their own. HTML comments are not shown. Anything else is an
-    ``other`` part, and so is the start of a line that begins inside an HTML
-    element, a link or emphasis: neither can be part of a status field.
+    code span and each bold span are parts of their own. HTML comments are not
+    shown. Anything else is an ``other`` part, and so is the start of a line that
+    begins inside an HTML element, a link or emphasis: neither can be part of a
+    status field.
     """
     tokens = parser.parseInline(text, env)[0].children or []
     lines: list[list[_Part]] = [[]]
@@ -332,14 +339,13 @@ def _field_value(line: list[_Part], label: str, *, plain_label: bool) -> str:
     return rest[0][1] if not value and len(rest) == 1 and rest[0][0] == "code" else ""
 
 
-def _flow_status(md: str) -> str:
+def _flow_status(blocks: _GuideBlocks, env: dict, deadline: float) -> str:
     """The guide's bind status as a bare identifier, or "" when it shows none.
 
     The ``Bind Flow Status`` banner wins over a ``Status`` list item wherever
     each appears, so the result never depends on which block NarraMessenger
-    renders first. Call it in a thread: a hostile guide takes seconds to parse.
+    renders first.
     """
-    blocks, env = _guide_blocks(md)
     parser = MarkdownIt("commonmark")
     for wanted, label, value_re in (
         ("paragraph", _BANNER_LABEL, _BANNER_VALUE_RE),
@@ -348,6 +354,8 @@ def _flow_status(md: str) -> str:
         for kind, text in blocks:
             if kind != wanted or len(text) > _INLINE_BLOCK_MAX_CHARS:
                 continue
+            if _monotonic() >= deadline:
+                raise asyncio.TimeoutError
             lines = _inline_lines(text, parser, env)
             if kind == "item" and len(lines) != 1:
                 continue
@@ -356,6 +364,31 @@ def _flow_status(md: str) -> str:
                 if m:
                     return m.group(1)
     return ""
+
+
+class _Guide(NamedTuple):
+    """What a bind reads from one setup guide."""
+
+    status: str
+    # A secret-free description for the log: the length, the identifier-shaped
+    # status and the section headings, never another value from the guide body.
+    # Headings are limited to a plain-text alphabet, anything token-shaped dropped.
+    shape: str
+
+
+def _parse_guide(md: str, deadline: float = math.inf) -> _Guide:
+    """Read a setup guide. Raises ``asyncio.TimeoutError`` past ``deadline``.
+
+    Run it in a thread: a hostile guide takes seconds to parse. The caller may
+    have stopped waiting by then, so the parse stops at the deadline by itself.
+    """
+    blocks, env = _guide_blocks(md)
+    status = _flow_status(blocks, env, deadline)
+    headings = [
+        h for kind, h in blocks
+        if kind == "heading" and _SAFE_HEADING_RE.fullmatch(h) and not _TOKENISH_RE.search(h)
+    ][:12]
+    return _Guide(status, f"len={len(md)} flow_status={status or '?'} headings={headings}")
 
 
 def _parse_claim(data: dict) -> Optional[dict[str, str]]:
@@ -375,24 +408,6 @@ def _parse_claim(data: dict) -> Optional[dict[str, str]]:
             return None
         out[key] = value.strip()
     return out
-
-
-def _guide_shape(md: str) -> str:
-    """A secret-free description of a guide for the log: size, status, sections.
-
-    Never includes a value from the guide body — only the length, the
-    identifier-shaped flow status and the prose section headings (code
-    blocks stripped, headings limited to a plain-text alphabet, anything
-    token-shaped dropped).
-    """
-    if not md:
-        return "empty"
-    status = _flow_status(md) or "?"
-    headings = [
-        h for kind, h in _guide_blocks(md)[0]
-        if kind == "heading" and _SAFE_HEADING_RE.fullmatch(h) and not _TOKENISH_RE.search(h)
-    ][:12]
-    return f"len={len(md)} flow_status={status} headings={headings}"
 
 
 def _fail(agent_id: str, step: str, message: str, detail: str = "") -> dict[str, Any]:
@@ -475,19 +490,34 @@ def _step_failure(step: str, result: dict) -> str:
     return f"{step} failed ({detail}{', ' + code if code else ''})"
 
 
+async def _read_guide(session: aiohttp.ClientSession, url: str, deadline: float) -> Optional[_Guide]:
+    """Fetch and parse the setup guide, or None when the host serves none.
+
+    Raises ``asyncio.TimeoutError`` when that is not done by ``deadline`` (a
+    ``_monotonic`` time): a status that arrives later must not start a claim.
+    Cutting it off is safe, because reading has no side effect.
+    """
+    async def read() -> Optional[_Guide]:
+        text = await _get_text(session, url)
+        return await asyncio.to_thread(_parse_guide, text, deadline) if text else None
+
+    guide = await asyncio.wait_for(read(), deadline - _monotonic())
+    if _monotonic() >= deadline:
+        raise asyncio.TimeoutError
+    return guide
+
+
 async def _await_claimable(
     session: aiohttp.ClientSession, guide_url: str, deadline: float, agent_id: str
-) -> Tuple[str, str]:
-    """Re-fetch the setup guide until its status is claimable, or the wait runs out.
+) -> Optional[_Guide]:
+    """Re-read the setup guide until its status is claimable, or the wait runs out.
 
     report-profile advances the bind session, but the guide served right after
     it may still render the previous state; reading it once turned that lag
     into a failed bind. Stops at ``deadline`` (a ``_monotonic`` time). Returns
-    the last non-empty guide and its status ("" if every re-fetch came back
-    empty).
+    the last guide read, or None if every re-read came back empty.
     """
-    guide = ""
-    status = ""
+    guide: Optional[_Guide] = None
     reads = 0
     ended = "attempts"
     for delay in _STATUS_DELAYS:
@@ -503,20 +533,16 @@ async def _await_claimable(
             break
         reads += 1
         try:
-            # A read is side-effect free, so cutting it off at the deadline is safe.
-            text = await asyncio.wait_for(_get_text(session, guide_url), remaining)
+            latest = await _read_guide(session, guide_url, deadline)
         except asyncio.TimeoutError:
             ended = "read timeout"
             break
-        if not text:
-            # Keep the last guide we did get: its status is what the user is told.
-            continue
-        guide = text
-        status = await asyncio.to_thread(_flow_status, guide)
-        if status in _CLAIMABLE_STATUSES:
-            return guide, status
+        # An empty read keeps the last guide: its status is what the user is told.
+        guide = latest or guide
+        if latest and latest.status in _CLAIMABLE_STATUSES:
+            return latest
     logger.info(f"[narramessenger:{agent_id}] status wait ended after {reads} re-read(s): {ended}")
-    return guide, status
+    return guide
 
 
 def _not_claimable_message(flow_status: str) -> str:
@@ -602,17 +628,17 @@ async def do_bind(db, agent_id: str, bind_command: str) -> dict[str, Any]:
             trust_env=not deployment_mode.is_cloud_mode(),
             timeout=aiohttp.ClientTimeout(total=25),
         ) as session:
-            guide = await _get_text(session, guide_url)
+            deadline = started + _STATUS_DEADLINE_S
+            guide = await _read_guide(session, guide_url, deadline)
             if not guide:
                 return _fail(
                     agent_id, "setup-guide",
                     "Bind token not found or expired (could not fetch the "
                     "setup guide). Re-copy the bind link from My Agents → Bind Agents.",
                 )
-            status = await asyncio.to_thread(_flow_status, guide)
 
             # Advance the session if it is not at the credential step yet.
-            if status not in _CLAIMABLE_STATUSES:
+            if guide.status not in _CLAIMABLE_STATUSES:
                 profile = {"name": name, "bio": bio}
                 if is_auto:
                     # Auto guides route the session by platform before the claim.
@@ -636,17 +662,13 @@ async def do_bind(db, agent_id: str, bind_command: str) -> dict[str, Any]:
                         f"HTTP {rp.get('status')} {str(rp.get('error') or '(no code)')[:100]!r}; "
                         "treating the session as past the profile step"
                     )
-                waited_guide, waited_status = await _await_claimable(
-                    session, guide_url, started + _STATUS_DEADLINE_S, agent_id
-                )
-                if waited_guide:
-                    guide, status = waited_guide, waited_status
+                guide = await _await_claimable(session, guide_url, deadline, agent_id) or guide
 
-            if status not in _CLAIMABLE_STATUSES:
+            if guide.status not in _CLAIMABLE_STATUSES:
                 return _fail(
                     agent_id, "await-connection",
-                    _not_claimable_message(status),
-                    await asyncio.to_thread(_guide_shape, guide),
+                    _not_claimable_message(guide.status),
+                    guide.shape,
                 )
 
             # One-time credential claim. The response carries every secret of
@@ -659,7 +681,7 @@ async def do_bind(db, agent_id: str, bind_command: str) -> dict[str, Any]:
                     agent_id, "claim-credentials",
                     _step_failure("claim-credentials", claim) + "."
                     + (_RETRY_SAME_LINK_HINT if _is_transient(claim.get("status")) else _NEW_LINK_HINT),
-                    f"HTTP {claim.get('status')} flow_status={status}",
+                    f"HTTP {claim.get('status')} flow_status={guide.status}",
                 )
             claim_data = claim.get("data") or {}
             creds = _parse_claim(claim_data)
@@ -704,7 +726,7 @@ async def do_bind(db, agent_id: str, bind_command: str) -> dict[str, Any]:
                 ready_status = ready.get("status")
                 if _is_transient(ready_status):
                     hint = _RETRY_SAME_LINK_HINT
-                elif status == "connected":
+                elif guide.status == "connected":
                     hint = _ALREADY_BOUND_HINT
                 else:
                     hint = ""
