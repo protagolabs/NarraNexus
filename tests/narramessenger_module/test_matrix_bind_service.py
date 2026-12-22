@@ -120,6 +120,19 @@ STATUS_EXAMPLES = {
     "over-indented closing run": "```\n    ```\n- Status: `connected`\n```\n",
     "indented fence": "   ~~~\n- Status: `connected`\n   ~~~~\n",
     "quoted fence": "> ```\n> **Bind Flow Status**: `connected`\n> ```\n",
+    "list fence": "- ```\n  - Status: `connected`\n  ```\n",
+    "ordered-list fence": "1. ```\n   - Status: `connected`\n   ```\n",
+    "fence after list text": "- Example:\n\n  ~~~\n  - Status: `connected`\n  ~~~\n",
+    "fence in a quoted list": "> - ```\n>   **Bind Flow Status**: `connected`\n>   ```\n",
+    "fence in a list in a list": "- a\n  - ```\n    - Status: `connected`\n    ```\n",
+    "nested bullet": "- Example:\n  - Status: `connected`\n",
+    "bullet in a quote": "> - Status: `connected`\n",
+    "ordered step": "2. Status: `connected`\n",
+    "later paragraph of a bullet": "- Example:\n\n  Status: `connected`\n",
+    "banner in a bullet": "- **Bind Flow Status**: `connected`\n",
+    "banner that goes on": "**Bind Flow Status**: `connected` means the bind is done.\n",
+    "bullet that goes on": "- Status: `connected`\n  means the bind is done.\n",
+    "HTML comment": "<!--\n- Status: `connected`\n-->\n",
     "bold prose": "Once **Status** `connected` is shown the bind is done.\n",
     "bold prose with a colon": "It then reads **Status**: `connected`.\n",
     "banner named in prose": "Wait until **Bind Flow Status**: `connected` appears.\n",
@@ -144,6 +157,34 @@ def test_flow_status_reads_on_after_a_closed_or_quoted_fence():
     assert svc._flow_status("> ```\n> x\n" + item) == "waiting_profile"
     # Not a fence: a backtick info string cannot contain backticks.
     assert svc._flow_status("``` a `b`\n" + item) == "waiting_profile"
+
+
+def test_flow_status_reads_a_banner_followed_by_more_quoted_text_and_crlf():
+    assert svc._flow_status("> **Bind Flow Status**: `waiting_connection`\r\n> Ready.\r\n") == "waiting_connection"
+
+
+MALFORMED_GUIDES = {
+    "nulls": "\0- Status: `connected\0`",
+    "lone surrogate": "- Status: `\ud800`\n" * 50,
+    "deep quotes": ">" * 5_000 + "- Status: `x y`",
+    "deep lists": "- " * 5_000,
+    "open references": "[a\n" * 5_000,
+    "larger than any guide": "- Status: `connected`\n\n" + "x\n" * svc._GUIDE_MAX_CHARS,
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("guide", MALFORMED_GUIDES.values(), ids=MALFORMED_GUIDES.keys())
+async def test_a_malformed_or_huge_guide_is_an_error_envelope(
+    stub_db, fake_manager, guide_scripts, recorded_sleeps, guide
+):
+    guide_scripts["guides"] = [guide] * (len(svc._STATUS_DELAYS) + 1)
+    guide_scripts["post_responses"] = [_ok({})]
+
+    result = await svc.do_bind(stub_db, agent_id="agent_x", bind_command=LINK)
+
+    assert result["success"] is False
+    assert CLAIM_URL not in _urls(guide_scripts)
 
 
 def test_flow_status_treats_an_unclosed_fence_as_code_to_the_end():
@@ -192,6 +233,8 @@ def test_parse_bind_command_reads_every_shared_valid_form(text, url):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("text", BIND_LINKS["invalid"] + [
     "https://api.netmind.chat/AbCd12/setup-guide.md https://api.netmind.chat/EfGh34/setup-guide.md",
+    "https://api.netmind.chat/AbCd12",
+    "https://api.netmind.chat/docs/AbCd12.md",
 ])
 async def test_unusable_guide_link_is_refused_without_a_request_or_an_echo(
     stub_db, fake_manager, guide_scripts, log_lines, text
@@ -1011,6 +1054,11 @@ def test_guide_shape_drops_fenced_comments_and_token_shaped_headings():
     assert "yGO3BL" not in shape and "://" not in shape
     assert "deadbeef" not in shape
     assert "Authentication" in shape and "Narra Messenger Agent Integration" in shape
+
+
+def test_guide_shape_logs_headings_only():
+    shape = svc._guide_shape("## Steps\n\nPrivate note\n\n- Private item\n")
+    assert shape.endswith("headings=['Steps']")
 
 
 def test_guide_shape_drops_headings_inside_nested_and_indented_code():

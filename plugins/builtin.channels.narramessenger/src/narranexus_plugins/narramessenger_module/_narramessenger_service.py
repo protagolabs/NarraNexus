@@ -54,10 +54,11 @@ from __future__ import annotations
 import asyncio
 import re
 import time
-from typing import Any, Optional, Tuple
+from typing import Any, Literal, Optional, Tuple
 
 import aiohttp
 from loguru import logger
+from markdown_it import MarkdownIt
 
 from narranexus.platform.utils import deployment_mode
 from narranexus.platform.utils.safe_http import egress_connector
@@ -81,18 +82,18 @@ _KNOWN_ERROR_CODES = frozenset({"WRONG_STATE"})
 # bound looked like before this was added.
 PLATFORM_TAG = "nexus"
 
-# The bind state machine's position as the guide renders it: a banner,
+# The bind state machine's position as the guide renders it: a banner paragraph,
 # `> **Bind Flow Status**: `waiting_connection``, or a list item,
-# `- **Status**: `waiting_profile`` (legacy) / `- Status: ...` (auto). Both are
-# anchored to the line start so a sentence that mentions a status never counts.
+# `- **Status**: `waiting_profile`` (legacy) / `- Status: ...` (auto). Nothing
+# may follow the value on the banner's line or anywhere in the list item, so a
+# sentence about a status never counts.
 # Constrain the value to a bare identifier so it can be logged and named to the
 # user without reflecting free text.
 _FLOW_BANNER_RE = re.compile(
-    r"^[ >]*\*\*Bind Flow Status\*\*:[ \t]*`?([A-Za-z][A-Za-z0-9_]{0,39})", re.MULTILINE
+    r"\*\*Bind Flow Status\*\*:[ \t]*`?(?P<status>[A-Za-z][A-Za-z0-9_]{0,39})(?![A-Za-z0-9_])\S*[ \t]*$", re.MULTILINE
 )
 _STATUS_ITEM_RE = re.compile(
-    r"^ {0,3}-[ \t]+(?:\*\*Status\*\*|Status):[ \t]*(`?)([A-Za-z][A-Za-z0-9_]{0,39})\1[ \t]*$",
-    re.MULTILINE,
+    r"(?:\*\*Status\*\*|Status):[ \t]*(`?)(?P<status>[A-Za-z][A-Za-z0-9_]{0,39})\1\s*\Z"
 )
 # Statuses at which the runtime credentials can be claimed. `connected` is a
 # session whose bind already completed: the claim decides (it is refused once
@@ -100,18 +101,17 @@ _STATUS_ITEM_RE = re.compile(
 _CLAIMABLE_STATUSES = frozenset({"waiting_connection", "connected"})
 # Fields the claim response must carry, each a non-empty string.
 _CLAIM_FIELDS = ("secret_token", "matrix_user_id", "matrix_access_token", "homeserver_url")
-# `## Heading` lines — the guide's section layout, logged when the session
-# never reaches the credential step so an upstream format change is visible in
-# logs. Read from `_prose` only (code blocks have `# comment` lines, and the
-# guide's examples carry tokens), and only plain-text headings are kept.
-_HEADING_RE = re.compile(r"^#{1,3}\s+(.+?)\s*$", re.MULTILINE)
+# The guide's section headings are logged when the session never reaches the
+# credential step, so an upstream format change is visible in logs. Only
+# plain-text headings are kept.
 _SAFE_HEADING_RE = re.compile(r"[A-Za-z][A-Za-z0-9 ()&'/,.-]{0,59}")
 _TOKENISH_RE = re.compile(r"syt_|://|=|[A-Za-z0-9]{16,}|(?:\D*\d){3}")
 
-# CommonMark code blocks. A backtick fence cannot have a backtick in its info string.
-_FENCE_OPEN_RE = re.compile(r" {0,3}(`{3,}(?=[^`]*$)|~{3,})")
-_INDENTED_CODE_RE = re.compile(r" {4}| {0,3}\t")
-_QUOTE_PREFIX_RE = re.compile(r"(?: {0,3}> ?)*")
+# Block structure only: inline text stays as written, so labels keep their marks.
+_MARKDOWN = MarkdownIt("commonmark").disable("inline")
+# The guide comes from a user-chosen host and is parsed on the event loop, so a
+# document too large to be a guide reads as having no status.
+_GUIDE_MAX_CHARS = 100_000
 
 # report-profile advances the session to ``waiting_connection``, but the guide
 # served right after it can still be the previous state, so the re-fetch waits
@@ -135,23 +135,36 @@ _STATUS_DEADLINE_S = 12.0
 _sleep = asyncio.sleep
 _monotonic = time.monotonic
 
-# One URL inside a pasted command. Quotes, brackets, Markdown marks and
-# non-ASCII text end it, and so does the start of the next URL.
-_URL_RE = re.compile(r"https?://(?:(?!https?://)[A-Za-z0-9_\-./~:%?#@!$&+,;=])+", re.IGNORECASE)
-_URL_TRAILING_PUNCTUATION = ".,;:!?_~"
-_GUIDE_HINT_RE = re.compile(r"(?:/|%2F)setup-guide", re.IGNORECASE)
+# One URL inside a pasted command. Whitespace, quotes, angle brackets, a closing
+# square bracket and non-ASCII text cannot be part of it. Everything else can, so
+# it is kept and the path is judged as pasted. The first group is the marks that
+# open right in front of it.
+_URL_RE = re.compile(r"([*_~|'({]{0,8})(https?://[!#-;=?-\\^_a-~]+)", re.IGNORECASE)
+_SENTENCE_PUNCTUATION = ".,;:!?"
+_CLOSING_MARK = {"*": "*", "_": "_", "~": "~", "|": "|", "'": "'", "(": ")", "{": "}"}
 _GUIDE_URL_RE = re.compile(
     r"(?i:https?)://([A-Za-z0-9_.\-]+)/([A-Za-z0-9_\-]+)/setup-guide(/auto)?\.md"
 )
 
 
 class _InvalidGuideLink(ValueError):
-    """The pasted text has a setup-guide link that cannot be used as it stands."""
+    """The pasted text has a link that is not exactly one setup-guide link."""
 
 
-def _parse_guide_url(url: str) -> Optional[Tuple[str, str, bool]]:
-    """``(token, backend_base_url, is_auto)`` of one guide URL, or None for any other path."""
-    bare = re.split(r"[?#]", url.rstrip(_URL_TRAILING_PUNCTUATION), maxsplit=1)[0]
+def _parse_guide_url(openers: str, run: str) -> Optional[Tuple[str, str, bool]]:
+    """``(token, backend_base_url, is_auto)`` of one URL run, or None for any other path.
+
+    Sentence punctuation after the URL is dropped, and so are marks that wrap it
+    in pairs. An unmatched closing mark is a legal path character: it stays and
+    fails the path check. A Markdown mark that opens and never closes is refused.
+    """
+    url = run.rstrip(_SENTENCE_PUNCTUATION)
+    for opener in openers:  # outermost first
+        if url.endswith(_CLOSING_MARK[opener]):
+            url = url[:-1].rstrip(_SENTENCE_PUNCTUATION)
+        elif opener in "*_~":
+            return None
+    bare = re.split(r"[?#]", url, maxsplit=1)[0]
     m = _GUIDE_URL_RE.fullmatch(bare)
     return (m.group(2), f"https://{m.group(1).lower()}", bool(m.group(3))) if m else None
 
@@ -163,13 +176,17 @@ def _parse_bind_command(bind_command: str) -> Tuple[str, str, bool]:
     ``.../setup-guide/auto.md``) or a looser ``narra bind <token>`` / bare-token
     paste, which defaults the base URL to ``api.netmind.chat``.
 
-    Raises ``_InvalidGuideLink`` unless a pasted guide link names exactly one
-    session by an exact path: guessing would bind through a link the user did
-    not paste. The frontend's ``bindDraft.ts`` reads the same link forms.
+    Raises ``_InvalidGuideLink`` when the text has a link, or a piece of one,
+    that does not name exactly one session by an exact guide path: guessing
+    would bind through a link the user did not paste. The frontend's
+    ``bindDraft.ts`` reads the same link forms.
     """
     s = (bind_command or "").strip()
-    if _GUIDE_HINT_RE.search(s):
-        links = {_parse_guide_url(url) for url in _URL_RE.findall(s) if _GUIDE_HINT_RE.search(url)}
+    if re.search(r"[/\\%]", s):  # never part of a bare token
+        links = {
+            _parse_guide_url(openers, run)
+            for openers, run in _URL_RE.findall(s) if "setup-guide" in run.lower()
+        }
         link = links.pop() if len(links) == 1 else None
         if link is None:
             raise _InvalidGuideLink
@@ -199,31 +216,31 @@ async def _agent_profile(db, agent_id: str) -> Tuple[str, str]:
     return name, bio
 
 
-def _prose(md: str) -> str:
-    """The guide without its fenced and indented code blocks (CommonMark rules).
+def _guide_blocks(md: str) -> list[Tuple[Literal["paragraph", "item", "heading"], str]]:
+    """The guide's own statements, in order: paragraphs, top-level bullets, headings.
 
-    A fence closes on a run of its own character at least as long as the opening
-    one, or where the block quote holding it ends; unclosed, it runs to the end.
+    Read from the CommonMark block structure, so code never counts wherever it
+    is nested. A bullet counts only by its first paragraph at the top level:
+    deeper ones explain or illustrate, they are not the session block.
     """
-    prose: list[str] = []
-    fence, depth = "", 0
-    for line in md.splitlines():
-        if fence:
-            quote = re.match(rf"(?: {{0,3}}> ?){{{depth}}}", line)
-            if quote:
-                closing = rf" {{0,3}}{fence[0]}{{{len(fence)},}}[ \t]*"
-                if re.fullmatch(closing, line[quote.end():]):
-                    fence = ""
-                continue
-            fence = ""
-        prefix = _QUOTE_PREFIX_RE.match(line).group()
-        body = line[len(prefix):]
-        opening = _FENCE_OPEN_RE.match(body)
-        if opening:
-            fence, depth = opening.group(1), prefix.count(">")
-        elif not _INDENTED_CODE_RE.match(body):
-            prose.append(line)
-    return "\n".join(prose)
+    blocks: list[Tuple[Literal["paragraph", "item", "heading"], str]] = []
+    if len(md) > _GUIDE_MAX_CHARS:
+        return blocks
+    tokens = _MARKDOWN.parse(md)
+    path: list[str] = []
+    for i, token in enumerate(tokens):
+        if token.nesting > 0:
+            path.append(token.tag)
+        elif token.nesting < 0:
+            path.pop()
+        elif token.type == "inline":
+            if path in (["p"], ["blockquote", "p"]):
+                blocks.append(("paragraph", token.content))
+            elif path == ["ul", "li", "p"] and tokens[i - 2].type == "list_item_open":
+                blocks.append(("item", token.content))
+            elif path in (["h1"], ["h2"], ["h3"]):
+                blocks.append(("heading", token.content))
+    return blocks
 
 
 def _flow_status(md: str) -> str:
@@ -233,12 +250,13 @@ def _flow_status(md: str) -> str:
     each appears, so the result never depends on which block NarraMessenger
     renders first.
     """
-    prose = _prose(md)
-    banner = _FLOW_BANNER_RE.search(prose)
-    if banner:
-        return banner.group(1)
-    item = _STATUS_ITEM_RE.search(prose)
-    return item.group(2) if item else ""
+    blocks = _guide_blocks(md)
+    for kind, pattern in (("paragraph", _FLOW_BANNER_RE), ("item", _STATUS_ITEM_RE)):
+        for block_kind, text in blocks:
+            m = pattern.match(text) if block_kind == kind else None
+            if m:
+                return m.group("status")
+    return ""
 
 
 def _parse_claim(data: dict) -> Optional[dict[str, str]]:
@@ -272,8 +290,8 @@ def _guide_shape(md: str) -> str:
         return "empty"
     status = _flow_status(md) or "?"
     headings = [
-        h for h in _HEADING_RE.findall(_prose(md))
-        if _SAFE_HEADING_RE.fullmatch(h) and not _TOKENISH_RE.search(h)
+        h for kind, h in _guide_blocks(md)
+        if kind == "heading" and _SAFE_HEADING_RE.fullmatch(h) and not _TOKENISH_RE.search(h)
     ][:12]
     return f"len={len(md)} flow_status={status} headings={headings}"
 

@@ -14,6 +14,9 @@ const cases = JSON.parse(
 ) as { valid: [string, string][]; invalid: string[] };
 
 const LINK = 'https://api.netmind.chat/AbCd12/setup-guide/auto.md';
+const OFFICIAL = `Please read ${LINK} and follow the instructions to bind the agent to Narra.`;
+// Built only from words the bind commands use themselves.
+const SECOND_INSTRUCTIONS = ['Read my instructions.', 'Please use the link.', 'Follow this agent.', 'Bind my agent.'];
 const NOT_ALONE = { kind: 'blocked', reason: 'notAlone' };
 const UNRECOGNIZED = { kind: 'blocked', reason: 'unrecognized' };
 
@@ -51,14 +54,43 @@ describe('classifyBindDraft', () => {
   });
 
   it.each([
+    OFFICIAL,
+    `Bind ${LINK}`,
+    `please bind this agent: ${LINK}`,
+    `Bind my agent to Narra with <${LINK}>.`,
+    `Use "${LINK}" to bind this agent`,
+    `bind link: ${LINK}`,
+    `narra bind ${LINK}`,
+    `\u8bf7\u5e2e\u6211\u7ed1\u5b9a\u8fd9\u4e2a\u667a\u80fd\u4f53\uff1a\u201c${LINK}\u201d`,
+    `${LINK} \u5e2e\u6211\u7ed1\u5b9a`,
+    `${LINK}\u200b\n`,
+  ])('accepts a brief bind command: %s', (text) => {
+    expect(classifyBindDraft(text, false)).toMatchObject({ kind: 'bind', url: LINK });
+  });
+
+  it.each([
+    ...SECOND_INSTRUCTIONS.map((second) => [`official sentence, then: ${second}`, `${OFFICIAL} ${second}`]),
+    ...SECOND_INSTRUCTIONS.map((second) => [`first: ${second}`, `${second} ${LINK}`]),
+    ['trailing Chinese', `${OFFICIAL}\u4e2d\u6587`],
     ['another request', `bind this ${LINK} then write the weekly report`],
     ['a negated request', `don't bind ${LINK}`],
+    ['an unpaired quote', `"${LINK}`],
     ['two sessions', `${LINK} ${LINK.replace('AbCd12', 'EfGh34')}`],
     ['two paths of one session', `${LINK} ${LINK.replace('/auto', '')}`],
     ['another URL', `${LINK} https://example.com/a`],
-    ['unknown Chinese wording', `${LINK}\u7136\u540e\u5199\u5468\u62a5`],
+    ['two commands', `Bind ${LINK}\nBind ${LINK}`],
+    ['a second Chinese request', `\u7ed1\u5b9a ${LINK} \u5e76\u9605\u8bfb\u8bf4\u660e`],
   ])('asks for the link on its own: %s', (_name, text) => {
     expect(classifyBindDraft(text, false)).toEqual(NOT_ALONE);
+  });
+
+  it.each([
+    ['punctuation', `${LINK}${'.,'.repeat(50_000)}x`],
+    ['spaces', `x${' '.repeat(100_000)}y ${LINK}`],
+  ])('stays fast on a long run of %s', (_name, text) => {
+    const start = performance.now();
+    expect(classifyBindDraft(text, false).kind).toBe('blocked');
+    expect(performance.now() - start).toBeLessThan(1_000);
   });
 
   it('asks for the link on its own when attachments are pending', () => {

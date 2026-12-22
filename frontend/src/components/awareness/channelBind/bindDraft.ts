@@ -19,34 +19,76 @@ type BindLink = Pick<Extract<BindDraft, { kind: 'bind' }>, 'url' | 'host'>;
 const OFFICIAL_HOSTS = new Set(['api.netmind.chat', 'api-test.netmind.chat']);
 const GUIDE_PATH = /^\/[\w-]+\/setup-guide(?:\/auto)?\.md$/;
 
-const GUIDE_HINT = /(?<![a-z0-9.-])api(?:-test)?\.netmind\.chat\.?(?::\d+)?\/\S*\/setup-guide/i;
-// One URL: quotes, brackets, Markdown marks and non-ASCII text end it, and so does the next URL.
-const URL_RUN = /https?:\/\/(?:(?!https?:\/\/)[\w\-./~:%?#@!$&+,;=])+/gi;
-const TRAILING_PUNCTUATION = /[.,;:!?_~]+$/;
+// The host boundary is a consumed character: WebKit before 16.4 cannot parse a lookbehind.
+const GUIDE_HINT = /(?:^|[^a-z0-9.-])api(?:-test)?\.netmind\.chat\.?(?::\d+)?\/\S*\/setup-guide/i;
+// Whitespace, quotes, angle brackets, a closing square bracket and non-ASCII
+// text cannot be part of a pasted URL. Everything else can, so it is kept.
+// The first group is the marks that open right in front of it.
+const URL_RUN = /([*_~|'({]{0,8})(https?:\/\/[!#-;=?-\\^_a-~]+)/gi;
+const SENTENCE_PUNCTUATION = '.,;:!?';
+const CLOSING_MARK: Record<string, string> = { '*': '*', _: '_', '~': '~', '|': '|', "'": "'", '(': ')', '{': '}' };
+// May end a bind command. A question mark may not: "bind this?" asks.
+const OUTER_PUNCTUATION = ' .,;:!\u3002\uff0c\uff1b\uff1a\uff01';
+const INVISIBLE = /[\u00ad\u200b-\u200f\u2060\ufeff]/g;
 
-// Wording that may surround the link: NarraMessenger's own sentence and short
-// "bind this" requests. The escapes are the Chinese for: please, help me, read,
-// and, follow, instructions, use, this, the, link, (object marker), my, agent,
-// bind, to, (softener).
-const BIND_WORDING = new RegExp(
-  '\\b(?:please|read|use|follow|and|the|this|my|link|instructions|to|bind|with|agent|narra(?:messenger)?)\\b'
-  + '|\u8bf7|\u5e2e\u6211|\u9605\u8bfb|\u5e76|\u6309\u7167|\u8bf4\u660e|\u7528|\u8fd9\u4e2a|\u8be5|\u94fe\u63a5'
-  + '|\u628a|\u6211\u7684|\u667a\u80fd\u4f53|\u7ed1\u5b9a|\u5230|\u4e00\u4e0b',
-  'gi',
+// Stands for the link in a draft whose wording is being checked.
+const LINK = '\ue000';
+const WRAPPED_LINK = new RegExp(
+  `(["'\`*_~|])${LINK}\\1|<${LINK}>|\\[${LINK}\\]|\\(${LINK}\\)|\\{${LINK}\\}`
+  + `|\u201c${LINK}\u201d|\u2018${LINK}\u2019|\uff08${LINK}\uff09|[\u300a\u300c\u300e\u3010]${LINK}[\u300b\u300d\u300f\u3011]`,
+  'g',
 );
+
+// The whole draft has to be one of these. The Chinese ones read: "[please]
+// [help me] bind [this agent | this link] LINK", "[please] use LINK [to] bind"
+// and "LINK [please] bind [this agent]".
+const BIND_COMMAND = new RegExp(`^(?:${[
+  LINK,
+  `please read ${LINK} and follow the instructions to bind the agent to narra`,
+  `(?:please )?bind (?:(?:this|the|my) (?:agent|link) |narra(?:messenger)? )?(?:(?:to narra(?:messenger)? )?(?:with|using|via) )?${LINK}`,
+  `(?:please )?(?:use|open) ${LINK} to bind (?:this|the|my) agent`,
+  `(?:narra )?(?:bind )?link ${LINK}`,
+  `narra bind ${LINK}`,
+  `(?:\u8bf7)?(?:\u5e2e\u6211)?\u7ed1\u5b9a(?:\u8fd9\u4e2a)?(?:\u667a\u80fd\u4f53|\u94fe\u63a5)? ${LINK}`,
+  `(?:\u8bf7)?(?:\u5e2e\u6211)?\u7528 ${LINK} \u6765?\u7ed1\u5b9a`,
+  `${LINK} (?:\u8bf7)?(?:\u5e2e\u6211)?\u7ed1\u5b9a(?:\u8fd9\u4e2a\u667a\u80fd\u4f53)?`,
+].join('|')})$`);
 
 /** Undo width variants, invisible characters, Markdown escapes and percent-encoding that would hide a link. */
 function unmask(text: string): string {
   return text
     .normalize('NFKC')
-    .replace(/[\\\u00ad\u200b-\u200f\u2060\ufeff]/g, '')
+    .replace(INVISIBLE, '')
+    .replace(/\\(?=[-._:/])/g, '')
+    .replace(/\\/g, '/')
     .replace(/%([2-7][0-9a-f])/gi, (_, hex: string) => String.fromCharCode(parseInt(hex, 16)));
 }
 
 const looksLikeGuide = (text: string) => GUIDE_HINT.test(unmask(text));
 
-function parseBindLink(candidate: string): BindLink | null {
-  const [bare] = candidate.replace(TRAILING_PUNCTUATION, '').split(/[?#]/, 1);
+// A loop, because `/[…]+$/` takes quadratic time on a long run in the middle of a draft.
+function trimEnd(text: string, chars: string): string {
+  let end = text.length;
+  while (end > 0 && chars.includes(text[end - 1])) end -= 1;
+  return text.slice(0, end);
+}
+
+/**
+ * The URL without sentence punctuation and without marks that wrap it in pairs.
+ * An unmatched closing mark stays, because it is a legal path character. Null
+ * when a Markdown mark opens and never closes.
+ */
+function unwrapUrl(openers: string, run: string): string | null {
+  let url = trimEnd(run, SENTENCE_PUNCTUATION);
+  for (const opener of openers) { // outermost first
+    if (url.endsWith(CLOSING_MARK[opener])) url = trimEnd(url.slice(0, -1), SENTENCE_PUNCTUATION);
+    else if ('*_~'.includes(opener)) return null;
+  }
+  return url;
+}
+
+function parseBindLink(pasted: string): BindLink | null {
+  const [bare] = pasted.split(/[?#]/, 1);
   let parsed: URL;
   try {
     parsed = new URL(bare);
@@ -60,20 +102,34 @@ function parseBindLink(candidate: string): BindLink | null {
   return { url: `https://${host}${pathname}`, host };
 }
 
+/** Whether a draft with its links replaced by LINK says nothing but "bind this". */
+function isBindCommand(wording: string): boolean {
+  let text = wording.replace(INVISIBLE, '');
+  for (let previous = ''; previous !== text;) {
+    previous = text;
+    text = text.replace(WRAPPED_LINK, LINK);
+  }
+  const spaced = text
+    .replace(/\s+/g, ' ')
+    .replace(new RegExp(` ?[:\uff1a]? ?${LINK}`, 'g'), ` ${LINK} `)
+    .replace(/ +/g, ' ')
+    .replace(new RegExp(`${LINK}(?: ${LINK})+`, 'g'), LINK);
+  return BIND_COMMAND.test(trimEnd(spaced, OUTER_PUNCTUATION).trim().toLowerCase());
+}
+
 export function classifyBindDraft(text: string, hasAttachments: boolean): BindDraft {
   if (!looksLikeGuide(text)) return { kind: 'none' };
 
   const links: (BindLink | null)[] = [];
-  const wording = text.replace(URL_RUN, (candidate) => {
-    if (!looksLikeGuide(candidate)) return candidate;
-    links.push(parseBindLink(candidate));
-    return ' ';
+  const wording = text.replace(URL_RUN, (match, openers: string, run: string) => {
+    if (!looksLikeGuide(run)) return match;
+    const url = unwrapUrl(openers, run);
+    links.push(url === null ? null : parseBindLink(url));
+    return LINK;
   });
   const [link] = links;
   if (!link || links.includes(null)) return { kind: 'blocked', reason: 'unrecognized' };
 
-  const alone = !hasAttachments
-    && links.every((other) => other?.url === link.url)
-    && !/[\p{L}\p{N}]/u.test(wording.replace(BIND_WORDING, ''));
+  const alone = !hasAttachments && links.every((other) => other?.url === link.url) && isBindCommand(wording);
   return alone ? { kind: 'bind', ...link } : { kind: 'blocked', reason: 'notAlone' };
 }

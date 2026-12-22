@@ -124,6 +124,10 @@ dependencies = [
     # libolm and its native-C build burden. If encryption ever gets
     # turned on server-side, switch to `matrix-nio[e2e]`.
     "matrix-nio>=0.25.0,<1",
+    # The NarraMessenger bind reads its setup guide's status from CommonMark
+    # tokens. Already locked through `rich`; declared because the channel
+    # imports it itself.
+    "markdown-it-py>=4.0.0,<5",
     # >=3.10: aiohttp.abc.ResolveResult (utils/safe_http.PublicOnlyResolver).
     "aiohttp>=3.10,<4",
     "ddgs>=9.0.0,<10",

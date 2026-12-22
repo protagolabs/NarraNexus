@@ -6,22 +6,28 @@ last_verified: 2026-12-22
 
 ## 2026-12-22 — exact guide links, status outside code
 
-**Links.** `_parse_bind_command` takes the whole URL and accepts only `/<token>/setup-guide.md` and
-`/<token>/setup-guide/auto.md`; the query and outer punctuation are dropped. Text with a
-`/setup-guide` link of any other shape, or with links to different sessions, raises
-`_InvalidGuideLink`, and `do_bind` fails at `parse-link` with a fixed message that contains neither
-the link nor the token. It never falls through to the bare-token reading, which would pick a word out
-of the URL. Bare tokens, `narra bind <token>` and other hosts work as before (the host is
+**Links.** `_parse_bind_command` takes the whole URL as pasted and accepts only
+`/<token>/setup-guide.md` and `/<token>/setup-guide/auto.md`. The query, sentence punctuation after
+the URL and marks that wrap it in pairs are dropped. An unmatched `_`, `~`, `*` or `)` at the end is a
+legal path character, so it stays and fails the path check. Text with any `/`, `\` or `%` holds a link
+or a piece of one: unless it names exactly one session by an exact guide path it raises
+`_InvalidGuideLink`, and `do_bind` fails at `parse-link` with a fixed message that contains neither the
+link nor the token. It never falls through to the bare-token reading, which would pick a word out of
+the URL. Bare tokens, `narra bind <token>` and guide links on other hosts work (the host is
 user-chosen and egress-gated). The composer's [[bindDraft.ts]] reads the same forms;
 `tests/narramessenger_module/bind_link_cases.json` runs in both suites.
 
-**Status.** `_prose` removes code blocks line by line with CommonMark rules (closing run of the same
-character and at least the opening length, up to 3 spaces of indent, unclosed runs to the end, a
-quoted fence ends with its quote, indented code). `_flow_status` reads the `Bind Flow Status` banner
-first, then a `- **Status**:` / `- Status:` list item. Both are anchored to the line, and the list item
-must hold nothing but the value, so a sentence about a status never counts. An example read as
+**Status.** `_guide_blocks` reads the guide through markdown-it-py's block tokens and yields its own
+statements: paragraphs (also quoted), the first paragraph of top-level bullets, and headings. Code and
+HTML blocks are other token types, so an example never counts however lists, quotes and fences nest.
+Nested bullets, ordered steps and later paragraphs of a bullet explain or illustrate and are left out.
+`_flow_status` takes the `Bind Flow Status` banner first, then a `**Status**:` / `Status:` bullet; the
+banner's line and the whole bullet must hold nothing after the value, so a sentence about a status never counts. An example read as
 `connected` would skip report-profile and spend the claim on a session that is not ready.
-`_guide_shape` reads headings from the same `_prose`.
+`_guide_shape` takes its headings from the same blocks. Inline parsing is off (labels are matched with
+their marks), and a document over `_GUIDE_MAX_CHARS` reads as having no status, because the host is
+user-chosen and parsing runs on the event loop. markdown-it-py is declared in the root
+`pyproject.toml` next to the other channel libraries.
 
 A connected session skips profile submission and must still claim and persist credentials before success.
 
@@ -201,7 +207,7 @@ DB. Here WE always pick Direct Matrix and always write the row.
 
 - **Single input = a pasted bind command/link.** `_parse_bind_command` extracts
   the `<token>` from either guide URL (and derives the base URL
-  from the host), refuses any other setup-guide link, or falls back to the last token-looking word for a looser
+  from the host), refuses any other link, or falls back to the last token-looking word for a looser
   `narra bind <token>` paste, defaulting the base to `api.netmind.chat`.
 - **Flow** (current, 2026-12-21): GET setup-guide → if its status is not yet
   `waiting_connection`, `report-profile` (the agent's name+bio from the `agents`

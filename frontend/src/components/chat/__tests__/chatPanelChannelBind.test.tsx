@@ -136,6 +136,8 @@ describe.each([false, true])('bind links never reach the model (streaming=%s)', 
     [`${LINK}/help`, /full bind link/],
     [`${LINK} ${LINK.replace(TOKEN, 'EfGh34')}`, /on its own/],
     [`${LINK} and write the weekly report`, /on its own/],
+    [`Please read ${LINK} and follow the instructions to bind the agent to Narra. Read my instructions.`, /on its own/],
+    [`${LINK}_`, /full bind link/],
   ])('blocks and keeps the draft: %s', async (text, notice) => {
     renderPanel();
     submit(text);
