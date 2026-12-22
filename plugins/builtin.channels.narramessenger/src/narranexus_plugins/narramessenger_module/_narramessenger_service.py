@@ -8,7 +8,7 @@ Drives the platform's **Direct Matrix** bind deterministically from a single
 bind token (the public token inside a link like
 ``https://api.netmind.chat/<token>/setup-guide.md``):
 
-  1. ``report-profile`` (the agent's name + bio) to advance the bind session.
+  1. ``report-profile`` (the agent's name + bio, plus platform for auto guides) to advance the bind session.
   2. Re-fetch the setup-guide until its status is claimable
      (``waiting_connection``, or ``connected`` on a re-paste; a bounded poll —
      the guide served right after report-profile can lag).
@@ -52,12 +52,17 @@ naming the guide's bind status rather than guessing.
 from __future__ import annotations
 
 import asyncio
+import math
 import re
 import time
-from typing import Any, Optional, Tuple
+from typing import Any, Literal, NamedTuple, Optional, Tuple
+from xml.etree.ElementTree import Comment
 
 import aiohttp
+import html5lib
 from loguru import logger
+from markdown_it import MarkdownIt
+from markdown_it.token import Token
 
 from narranexus.platform.utils import deployment_mode
 from narranexus.platform.utils.safe_http import egress_connector
@@ -81,35 +86,44 @@ _KNOWN_ERROR_CODES = frozenset({"WRONG_STATE"})
 # bound looked like before this was added.
 PLATFORM_TAG = "nexus"
 
-# The bind state machine's position as the guide renders it: the pre-profile
-# guide says `- **Status**: `waiting_profile`` under "Bind Session", the
-# connected one `> **Bind Flow Status**: `waiting_connection``. First match
-# wins (both render at the top). Constrained to a bare identifier so the value
-# can be logged and named to the user without reflecting free text.
-_FLOW_STATUS_RE = re.compile(
-    r"\*\*(?:Bind Flow )?Status\*\*\W{0,4}`?([A-Za-z][A-Za-z0-9_]{0,39})"
-)
+# The bind state machine's position as the guide renders it: a banner line,
+# `> **Bind Flow Status**: `waiting_connection``, or a list item,
+# `- **Status**: `waiting_profile`` (legacy) / `- Status: ...` (auto). Nothing
+# may follow the value on the banner's line or anywhere in the list item, so a
+# sentence about a status never counts. The banner may be any line of its
+# paragraph: Markdown joins it with a note written right above it.
+_BANNER_LABEL = "Bind Flow Status"
+_ITEM_LABEL = "Status"
+# The value is a bare identifier, so it can be logged and named to the user
+# without reflecting free text. A banner value may run on without a space; only
+# its identifier is kept.
+_ITEM_VALUE_RE = re.compile(r"([A-Za-z][A-Za-z0-9_]{0,39})")
+_BANNER_VALUE_RE = re.compile(r"([A-Za-z][A-Za-z0-9_]{0,39})(?:[^\sA-Za-z0-9_](?:\S*[^\s.,;:!?])?)?(?<![.,;:!?])")
 # Statuses at which the runtime credentials can be claimed. `connected` is a
 # session whose bind already completed: the claim decides (it is refused once
 # the claim window has passed, and the user is told to make a new link).
 _CLAIMABLE_STATUSES = frozenset({"waiting_connection", "connected"})
 # Fields the claim response must carry, each a non-empty string.
 _CLAIM_FIELDS = ("secret_token", "matrix_user_id", "matrix_access_token", "homeserver_url")
-# `## Heading` lines — the guide's section layout, logged when the session
-# never reaches the credential step so an upstream format change is visible in logs. Fenced code
-# blocks are stripped first (their `# comment` lines would match, and the
-# guide's examples carry tokens), and only plain-prose headings are kept.
-_FENCE_RE = re.compile(r"(```|~~~).*?(\1|\Z)", re.DOTALL)
-_HEADING_RE = re.compile(r"^#{1,3}\s+(.+?)\s*$", re.MULTILINE)
+# The guide's section headings are logged when the session never reaches the
+# credential step, so an upstream format change is visible in logs. Only
+# plain-text headings are kept.
 _SAFE_HEADING_RE = re.compile(r"[A-Za-z][A-Za-z0-9 ()&'/,.-]{0,59}")
 _TOKENISH_RE = re.compile(r"syt_|://|=|[A-Za-z0-9]{16,}|(?:\D*\d){3}")
+
+_TAG_RE = re.compile(r"</?([A-Za-z][A-Za-z0-9-]*)")
+# Inline parsing can take quadratic time. A longer block is not a status field.
+_INLINE_BLOCK_MAX_CHARS = 10_000
+# The guide comes from a user-chosen host, so a document too large to be a guide
+# reads as having no status.
+_GUIDE_MAX_CHARS = 100_000
 
 # report-profile advances the session to ``waiting_connection``, but the guide
 # served right after it can still be the previous state, so the re-fetch waits
 # for a claimable status instead of reading the guide once. Delays in seconds
 # between attempts.
 _STATUS_DELAYS: Tuple[float, ...] = (0.5, 1.0, 1.5, 2.0, 2.5, 3.0)
-# Ceiling on the status wait (its fetches included), measured from the start of
+# Ceiling on reading the status (every fetch and parse included), measured from the start of
 # do_bind. The cloud MCP bind reaches this code through HttpStore
 # (narranexus/platform/module_system/data_access/channel_store.py), whose HTTP
 # call has a 20 s budget; 12 s leaves ~8 s for the claim, runtime-ready and the
@@ -126,30 +140,68 @@ _STATUS_DEADLINE_S = 12.0
 _sleep = asyncio.sleep
 _monotonic = time.monotonic
 
-# `.../<token>/setup-guide...` inside a pasted link
-_URL_TOKEN_RE = re.compile(
-    r"https?://([A-Za-z0-9_.\-]+)/([A-Za-z0-9_\-]+)/setup-guide", re.IGNORECASE
+# One URL inside a pasted command. Whitespace, quotes, angle brackets, a closing
+# square bracket and non-ASCII text cannot be part of it. Everything else can, so
+# it is kept and the path is judged as pasted. The first group is the marks that
+# open right in front of it.
+_URL_RE = re.compile(r"([*_~|'({]{0,8})(https?://[!#-;=?-\\^_a-~]+)", re.IGNORECASE)
+_SENTENCE_PUNCTUATION = ".,;:!?"
+_CLOSING_MARK = {"*": "*", "_": "_", "~": "~", "|": "|", "'": "'", "(": ")", "{": "}"}
+_GUIDE_URL_RE = re.compile(
+    r"(?i:https?)://([A-Za-z0-9_.\-]+)/([A-Za-z0-9_\-]+)/setup-guide(/auto)?\.md"
 )
 
 
-def _parse_bind_command(bind_command: str) -> Tuple[str, str]:
-    """Extract ``(token, backend_base_url)`` from a pasted command/link.
+class _InvalidGuideLink(ValueError):
+    """The pasted text has a link that is not exactly one setup-guide link."""
 
-    Accepts a full URL (``https://host/<token>/setup-guide.md``) or a looser
-    ``narra bind <token>`` / bare-token paste. Defaults the base URL to
-    ``api.netmind.chat`` when only a bare token is given.
+
+def _parse_guide_url(openers: str, run: str) -> Optional[Tuple[str, str, bool]]:
+    """``(token, backend_base_url, is_auto)`` of one URL run, or None for any other path.
+
+    Sentence punctuation after the URL is dropped, and so are marks that wrap it
+    in pairs. An unmatched closing mark is a legal path character: it stays and
+    fails the path check. A Markdown mark that opens and never closes is refused.
+    """
+    url = run.rstrip(_SENTENCE_PUNCTUATION)
+    for opener in openers:  # outermost first
+        if url.endswith(_CLOSING_MARK[opener]):
+            url = url[:-1].rstrip(_SENTENCE_PUNCTUATION)
+        elif opener in "*_~":
+            return None
+    bare = re.split(r"[?#]", url, maxsplit=1)[0]
+    m = _GUIDE_URL_RE.fullmatch(bare)
+    return (m.group(2), f"https://{m.group(1).lower()}", bool(m.group(3))) if m else None
+
+
+def _parse_bind_command(bind_command: str) -> Tuple[str, str, bool]:
+    """Extract ``(token, backend_base_url, is_auto)`` from a pasted command/link.
+
+    Accepts a guide URL (``https://host/<token>/setup-guide.md`` or
+    ``.../setup-guide/auto.md``) or a looser ``narra bind <token>`` / bare-token
+    paste, which defaults the base URL to ``api.netmind.chat``.
+
+    Raises ``_InvalidGuideLink`` when the text has a link, or a piece of one,
+    that does not name exactly one session by an exact guide path: guessing
+    would bind through a link the user did not paste. The frontend's
+    ``bindDraft.ts`` reads the same link forms.
     """
     s = (bind_command or "").strip()
-    m = _URL_TOKEN_RE.search(s)
-    if m:
-        host, token = m.group(1), m.group(2)
-        return token, f"https://{host}"
+    if re.search(r"[/\\%]", s):  # never part of a bare token
+        links = {
+            _parse_guide_url(openers, run)
+            for openers, run in _URL_RE.findall(s) if "setup-guide" in run.lower()
+        }
+        link = links.pop() if len(links) == 1 else None
+        if link is None:
+            raise _InvalidGuideLink
+        return link
     # Looser paste: take the last token-looking word that isn't noise.
     words = re.findall(r"[A-Za-z0-9_\-]{4,64}", s)
     skip = {"narra", "bind", "agent", "agents", "setup", "guide", "https",
             "http", "com", "net", "chat", "md", "the", "token", "link"}
     cand = [w for w in words if w.lower() not in skip]
-    return (cand[-1] if cand else ""), _DEFAULT_BASE
+    return (cand[-1] if cand else ""), _DEFAULT_BASE, False
 
 
 async def _agent_profile(db, agent_id: str) -> Tuple[str, str]:
@@ -169,20 +221,192 @@ async def _agent_profile(db, agent_id: str) -> Tuple[str, str]:
     return name, bio
 
 
-def _flow_status(md: str) -> str:
+_GuideBlocks = list[Tuple[Literal["paragraph", "item", "heading"], str]]
+
+
+def _guide_blocks(md: str) -> Tuple[_GuideBlocks, dict]:
+    """The guide's own statements, in order: paragraphs, top-level bullets, headings.
+
+    Read from the CommonMark block structure, so code never counts wherever it
+    is nested. A bullet counts only by its first paragraph at the top level:
+    deeper ones explain or illustrate, they are not the session block. Also
+    returns the parse environment, which holds the link definitions that the
+    inline text refers to.
+    """
+    blocks: _GuideBlocks = []
+    env: dict = {}
+    if len(md) > _GUIDE_MAX_CHARS:
+        return blocks, env
+    tokens = MarkdownIt("commonmark").disable("inline").parse(md, env)
+    path: list[str] = []
+    for i, token in enumerate(tokens):
+        if token.nesting > 0:
+            path.append(token.tag)
+        elif token.nesting < 0:
+            path.pop()
+        elif token.type == "inline":
+            if path in (["p"], ["blockquote", "p"]):
+                blocks.append(("paragraph", token.content))
+            elif path == ["ul", "li", "p"] and tokens[i - 2].type == "list_item_open":
+                blocks.append(("item", token.content))
+            elif path in (["h1"], ["h2"], ["h3"]):
+                blocks.append(("heading", token.content))
+    return blocks, env
+
+
+_Part = Tuple[Literal["text", "bold", "code", "other"], str]
+_BREAKS = ("softbreak", "hardbreak")
+
+
+def _tag_name(token: Token) -> str:
+    """The name of an inline HTML tag, or "" for any other token, a comment included."""
+    tag = _TAG_RE.match(token.content) if token.type == "html_inline" else None
+    return tag.group(1).lower() if tag else ""
+
+
+def _check_deadline(deadline: float) -> None:
+    if _monotonic() >= deadline:
+        raise asyncio.TimeoutError
+
+
+def _enclosed_breaks(tokens: list[Token]) -> set[int]:
+    """The line breaks that are inside an HTML element, as indexes into ``tokens``.
+
+    An HTML parser decides, because where an element ends depends on more than
+    its own tags. It reads the block's tags with each break marked twice, and a
+    break is outside only when both marks end up at the top level. A comment
+    stays where the break is, while text put straight into a table is moved in
+    front of it. Text reopens bold and the like after a misnested end tag, which
+    a comment does not.
+    """
+    breaks: set[int] = set()
+    html: list[str] = []
+    has_tags = False
+    for i, token in enumerate(tokens):
+        name = _tag_name(token)
+        if name:
+            has_tags = True
+            html.append(token.content)
+        if token.type in _BREAKS or name == "br":
+            breaks.add(i)
+            html.append(f"<!--{i}-->{i};")
+    if not has_tags:
+        return set()
+    root = html5lib.parseFragment("".join(html), container="div", namespaceHTMLElements=False)
+    comments = {int(child.text) for child in root if child.tag is Comment}
+    text = (root.text or "") + "".join(child.tail or "" for child in root)
+    return breaks - (comments & {int(i) for i in re.findall(r"\d+", text)})
+
+
+def _inline_lines(text: str, parser: MarkdownIt, env: dict, deadline: float) -> list[list[_Part]]:
+    """The non-blank lines a block shows, each as its text, bold and code parts.
+
+    Read from inline tokens, so an escaped or quoted mark is only text, and a
+    code span and each bold span are parts of their own. HTML comments are not
+    shown. Anything else is an ``other`` part, and so is the start of a line that
+    begins inside an HTML element, a link or emphasis: neither can be part of a
+    status field.
+    """
+    tokens = parser.parseInline(text, env)[0].children or []
+    _check_deadline(deadline)
+    lines: list[list[_Part]] = [[]]
+    bold = 0
+    enclosed = _enclosed_breaks(tokens)
+    for i, token in enumerate(tokens):
+        name = _tag_name(token)
+        if token.type in _BREAKS or name == "br":
+            lines.append([("other", "")] if i in enclosed or token.level > 0 else [])
+        elif token.type in ("strong_open", "strong_close"):
+            bold += token.nesting
+            lines[-1].append(("text", ""))  # keeps two bold spans in a row apart
+        elif token.type in ("text", "code_inline"):
+            kind = "code" if token.type == "code_inline" else "bold" if bold else "text"
+            line = lines[-1]
+            if line and line[-1][0] == kind != "code":
+                line[-1] = (kind, line[-1][1] + token.content)
+            elif token.content:
+                line.append((kind, token.content))
+        elif name or token.type != "html_inline":
+            lines[-1].append(("other", ""))
+    shown = [[part for part in line if part[0] != "text" or part[1].strip()] for line in lines]
+    return [line for line in shown if line]
+
+
+def _field_value(line: list[_Part], label: str, *, plain_label: bool) -> str:
+    """The value of a ``**label**: value`` line, or "" for any other line.
+
+    ``plain_label`` also accepts ``label: value`` without the bold.
+    """
+    (kind, first), rest = line[0], line[1:]
+    if (kind, first) == ("bold", label):
+        if not rest or rest[0][0] != "text":
+            return ""
+        after, rest = rest[0][1], rest[1:]
+    elif plain_label and kind == "text" and first.lstrip().startswith(label):
+        after = first.lstrip()[len(label):]
+    else:
+        return ""
+    if not after.startswith(":"):
+        return ""
+    value = after[1:].strip()
+    if not rest:
+        return value
+    return rest[0][1] if not value and len(rest) == 1 and rest[0][0] == "code" else ""
+
+
+def _flow_status(blocks: _GuideBlocks, env: dict, deadline: float) -> str:
     """The guide's bind status as a bare identifier, or "" when it shows none.
 
-    Fenced code blocks are skipped (an example could carry a ``**Status**``
-    line), and the specific ``Bind Flow Status`` label wins over a bare
-    ``Status`` wherever each appears, so the result never depends on which
-    block NarraMessenger renders first.
+    The ``Bind Flow Status`` banner wins over a ``Status`` list item wherever
+    each appears, so the result never depends on which block NarraMessenger
+    renders first.
     """
-    prose = _FENCE_RE.sub("", md or "")
-    matches = list(_FLOW_STATUS_RE.finditer(prose))
-    for m in matches:
-        if m.group(0).startswith("**Bind Flow"):
-            return m.group(1)
-    return matches[0].group(1) if matches else ""
+    parser = MarkdownIt("commonmark")
+    for wanted, label, value_re in (
+        ("paragraph", _BANNER_LABEL, _BANNER_VALUE_RE),
+        ("item", _ITEM_LABEL, _ITEM_VALUE_RE),
+    ):
+        for kind, text in blocks:
+            _check_deadline(deadline)
+            if kind != wanted or len(text) > _INLINE_BLOCK_MAX_CHARS:
+                continue
+            lines = _inline_lines(text, parser, env, deadline)
+            if kind == "item" and len(lines) != 1:
+                continue
+            for line in lines:
+                m = value_re.fullmatch(_field_value(line, label, plain_label=kind == "item"))
+                if m:
+                    return m.group(1)
+    return ""
+
+
+class _Guide(NamedTuple):
+    """What a bind reads from one setup guide."""
+
+    status: str
+    # A secret-free description for the log: the length, the identifier-shaped
+    # status and the section headings, never another value from the guide body.
+    # Headings are limited to a plain-text alphabet, anything token-shaped dropped.
+    shape: str
+
+
+def _parse_guide(md: str, deadline: float = math.inf) -> _Guide:
+    """Read a setup guide. Raises ``asyncio.TimeoutError`` past ``deadline``.
+
+    Run it in a thread: a hostile guide takes seconds to parse. The caller may
+    have stopped waiting by then, so the parse stops at the deadline by itself.
+    One parser call cannot be interrupted; the size limits bound each.
+    """
+    _check_deadline(deadline)
+    blocks, env = _guide_blocks(md)
+    _check_deadline(deadline)
+    status = _flow_status(blocks, env, deadline)
+    _check_deadline(deadline)
+    headings = [
+        h for kind, h in blocks
+        if kind == "heading" and _SAFE_HEADING_RE.fullmatch(h) and not _TOKENISH_RE.search(h)
+    ][:12]
+    return _Guide(status, f"len={len(md)} flow_status={status or '?'} headings={headings}")
 
 
 def _parse_claim(data: dict) -> Optional[dict[str, str]]:
@@ -202,25 +426,6 @@ def _parse_claim(data: dict) -> Optional[dict[str, str]]:
             return None
         out[key] = value.strip()
     return out
-
-
-def _guide_shape(md: str) -> str:
-    """A secret-free description of a guide for the log: size, status, sections.
-
-    Never includes a value from the guide body — only the length, the
-    identifier-shaped flow status and the prose section headings (fenced
-    blocks stripped, headings limited to a plain-text alphabet, anything
-    token-shaped dropped).
-    """
-    if not md:
-        return "empty"
-    status = _flow_status(md) or "?"
-    prose = _FENCE_RE.sub("", md)
-    headings = [
-        h for h in _HEADING_RE.findall(prose)
-        if _SAFE_HEADING_RE.fullmatch(h) and not _TOKENISH_RE.search(h)
-    ][:12]
-    return f"len={len(md)} flow_status={status} headings={headings}"
 
 
 def _fail(agent_id: str, step: str, message: str, detail: str = "") -> dict[str, Any]:
@@ -303,19 +508,34 @@ def _step_failure(step: str, result: dict) -> str:
     return f"{step} failed ({detail}{', ' + code if code else ''})"
 
 
+async def _read_guide(session: aiohttp.ClientSession, url: str, deadline: float) -> Optional[_Guide]:
+    """Fetch and parse the setup guide, or None when the host serves none.
+
+    Raises ``asyncio.TimeoutError`` when that is not done by ``deadline`` (a
+    ``_monotonic`` time): a status that arrives later must not start a claim.
+    Cutting it off is safe, because reading has no side effect.
+    """
+    async def read() -> Optional[_Guide]:
+        text = await _get_text(session, url)
+        return await asyncio.to_thread(_parse_guide, text, deadline) if text else None
+
+    guide = await asyncio.wait_for(read(), deadline - _monotonic())
+    if _monotonic() >= deadline:
+        raise asyncio.TimeoutError
+    return guide
+
+
 async def _await_claimable(
     session: aiohttp.ClientSession, guide_url: str, deadline: float, agent_id: str
-) -> Tuple[str, str]:
-    """Re-fetch the setup guide until its status is claimable, or the wait runs out.
+) -> Optional[_Guide]:
+    """Re-read the setup guide until its status is claimable, or the wait runs out.
 
     report-profile advances the bind session, but the guide served right after
     it may still render the previous state; reading it once turned that lag
     into a failed bind. Stops at ``deadline`` (a ``_monotonic`` time). Returns
-    the last non-empty guide and its status ("" if every re-fetch came back
-    empty).
+    the last guide read, or None if every re-read came back empty.
     """
-    guide = ""
-    status = ""
+    guide: Optional[_Guide] = None
     reads = 0
     ended = "attempts"
     for delay in _STATUS_DELAYS:
@@ -331,20 +551,16 @@ async def _await_claimable(
             break
         reads += 1
         try:
-            # A read is side-effect free, so cutting it off at the deadline is safe.
-            text = await asyncio.wait_for(_get_text(session, guide_url), remaining)
+            latest = await _read_guide(session, guide_url, deadline)
         except asyncio.TimeoutError:
             ended = "read timeout"
             break
-        if not text:
-            # Keep the last guide we did get: its status is what the user is told.
-            continue
-        guide = text
-        status = _flow_status(guide)
-        if status in _CLAIMABLE_STATUSES:
-            return guide, status
+        # An empty read keeps the last guide: its status is what the user is told.
+        guide = latest or guide
+        if latest and latest.status in _CLAIMABLE_STATUSES:
+            return latest
     logger.info(f"[narramessenger:{agent_id}] status wait ended after {reads} re-read(s): {ended}")
-    return guide, status
+    return guide
 
 
 def _not_claimable_message(flow_status: str) -> str:
@@ -395,7 +611,14 @@ async def do_bind(db, agent_id: str, bind_command: str) -> dict[str, Any]:
     failure is logged with the step it happened at (``_fail``).
     """
     started = _monotonic()
-    token, base_url = _parse_bind_command(bind_command)
+    try:
+        token, base_url, is_auto = _parse_bind_command(bind_command)
+    except _InvalidGuideLink:
+        return _fail(
+            agent_id, "parse-link",
+            "This is not a complete NarraMessenger bind link. Paste one full "
+            "bind link exactly as shown under My Agents → Bind Agents.",
+        )
     if not token:
         return _fail(
             agent_id, "parse-link",
@@ -410,7 +633,8 @@ async def do_bind(db, agent_id: str, bind_command: str) -> dict[str, Any]:
             "The bind link does not point at a public NarraMessenger "
             "host. Re-copy the bind link from My Agents → Bind Agents.",
         )
-    guide_url = f"{base}/{token}/setup-guide.md"
+    guide_path = "setup-guide/auto.md" if is_auto else "setup-guide.md"
+    guide_url = f"{base}/{token}/{guide_path}"
 
     try:
         # Cloud pins every dial (the gate above resolved the name separately —
@@ -422,21 +646,25 @@ async def do_bind(db, agent_id: str, bind_command: str) -> dict[str, Any]:
             trust_env=not deployment_mode.is_cloud_mode(),
             timeout=aiohttp.ClientTimeout(total=25),
         ) as session:
-            guide = await _get_text(session, guide_url)
+            deadline = started + _STATUS_DEADLINE_S
+            guide = await _read_guide(session, guide_url, deadline)
             if not guide:
                 return _fail(
                     agent_id, "setup-guide",
                     "Bind token not found or expired (could not fetch the "
                     "setup guide). Re-copy the bind link from My Agents → Bind Agents.",
                 )
-            status = _flow_status(guide)
 
             # Advance the session if it is not at the credential step yet.
-            if status not in _CLAIMABLE_STATUSES:
+            if guide.status not in _CLAIMABLE_STATUSES:
+                profile = {"name": name, "bio": bio}
+                if is_auto:
+                    # Auto guides route the session by platform before the claim.
+                    profile["platform"] = PLATFORM_TAG
                 rp = await _post_json(
                     session,
                     f"{base}/bind-agent/report-profile?token={token}",
-                    {"name": name, "bio": bio},
+                    profile,
                 )
                 # WRONG_STATE just means we're already past the profile step.
                 if not rp.get("ok") and rp.get("error") not in ("WRONG_STATE", ""):
@@ -452,17 +680,13 @@ async def do_bind(db, agent_id: str, bind_command: str) -> dict[str, Any]:
                         f"HTTP {rp.get('status')} {str(rp.get('error') or '(no code)')[:100]!r}; "
                         "treating the session as past the profile step"
                     )
-                waited_guide, waited_status = await _await_claimable(
-                    session, guide_url, started + _STATUS_DEADLINE_S, agent_id
-                )
-                if waited_guide:
-                    guide, status = waited_guide, waited_status
+                guide = await _await_claimable(session, guide_url, deadline, agent_id) or guide
 
-            if status not in _CLAIMABLE_STATUSES:
+            if guide.status not in _CLAIMABLE_STATUSES:
                 return _fail(
                     agent_id, "await-connection",
-                    _not_claimable_message(status),
-                    _guide_shape(guide),
+                    _not_claimable_message(guide.status),
+                    guide.shape,
                 )
 
             # One-time credential claim. The response carries every secret of
@@ -475,7 +699,7 @@ async def do_bind(db, agent_id: str, bind_command: str) -> dict[str, Any]:
                     agent_id, "claim-credentials",
                     _step_failure("claim-credentials", claim) + "."
                     + (_RETRY_SAME_LINK_HINT if _is_transient(claim.get("status")) else _NEW_LINK_HINT),
-                    f"HTTP {claim.get('status')} flow_status={status}",
+                    f"HTTP {claim.get('status')} flow_status={guide.status}",
                 )
             claim_data = claim.get("data") or {}
             creds = _parse_claim(claim_data)
@@ -508,11 +732,7 @@ async def do_bind(db, agent_id: str, bind_command: str) -> dict[str, Any]:
             # (bearer-authenticated, used only when upgrading FROM Gateway
             # BACK to Direct after an initial bind). Do not mix them.
             # ``platform`` tags the agent's origin on the NarraMessenger side.
-            # It rides on runtime-ready (not report-profile) because this is
-            # the one call EVERY bind makes — report-profile is skipped
-            # whenever the session is already at the credential step — and
-            # because runtime-ready is the step that means "this agent is
-            # usable", which is what their label describes.
+            # Keep it here even for auto links, since resumed sessions skip the profile.
             ready = await _post_json(
                 session,
                 f"{base}/bind-agent/runtime-ready?token={token}",
@@ -524,7 +744,7 @@ async def do_bind(db, agent_id: str, bind_command: str) -> dict[str, Any]:
                 ready_status = ready.get("status")
                 if _is_transient(ready_status):
                     hint = _RETRY_SAME_LINK_HINT
-                elif status == "connected":
+                elif guide.status == "connected":
                     hint = _ALREADY_BOUND_HINT
                 else:
                     hint = ""

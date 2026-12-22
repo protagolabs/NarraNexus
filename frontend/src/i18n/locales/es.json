@@ -296,6 +296,10 @@
       "modelFramework": "Modelo y framework",
       "switchAgent": "Cambiar de agente"
     },
+    "bindLink": {
+      "unrecognized": "No enviado. Vuelve a copiar el enlace de vinculación completo desde NarraMessenger.",
+      "notAlone": "No enviado. Envía solo un enlace de vinculación, sin texto ni adjuntos."
+    },
     "composerPrivacyHint": "Evita compartir información personal sensible.",
     "capabilities": {
       "subtitle": "Qué módulos participan en los turnos de este agente. Los módulos integrados están activados por defecto; los instalados por plugins permanecen desactivados hasta que los actives. Los cambios se aplican en la próxima ejecución.",
@@ -2498,14 +2502,9 @@
     }
   },
   "officeWatch": {
-    "liveBadge": "LIVE",
-    "close": "Cerrar vista previa",
-    "desktopUnsupported": "La vista previa en vivo aún no está disponible en la aplicación de escritorio.",
-    "desktopHint": "Abre NarraNexus en un navegador para ver la vista previa en vivo del documento.",
     "loading": "Abriendo la vista previa en vivo…",
     "loadError": "No se pudo abrir la vista previa en vivo.",
-    "retry": "Reintentar",
-    "livePreview": "Vista previa en vivo"
+    "retry": "Reintentar"
   },
   "common": {
     "retry": "Reintentar",

@@ -33,12 +33,13 @@ import {
   useCallback,
   useImperativeHandle,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
 } from 'react';
 import { Textarea } from '@/components/ui';
 import { cn } from '@/lib/utils';
-import { getChatDraft, setChatDraft } from '@/lib/chatDrafts';
+import { getChatDraft, registerLiveDraft, setChatDraft } from '@/lib/chatDrafts';
 import { SlotOutlet } from '@/platform/SlotOutlet';
 import { COMPOSER_EXTENSIONS } from '@/platform/registries';
 import { useWhenContext } from '@/platform/whenContext';
@@ -113,8 +114,7 @@ export const Composer = memo(
       }
     };
 
-    useImperativeHandle(
-      ref,
+    const handle = useMemo<ComposerHandle>(
       () => ({
         getText: () => textRef.current,
         setText: (value: string) => {
@@ -141,6 +141,8 @@ export const Composer = memo(
       // eslint-disable-next-line react-hooks/exhaustive-deps
       [agentId],
     );
+    useImperativeHandle(ref, () => handle, [handle]);
+    useEffect(() => (agentId ? registerLiveDraft(agentId, handle) : undefined), [agentId, handle]);
 
     // Report initial emptiness once on mount (covers a restored non-empty
     // draft after an agent switch so the send button enables correctly).

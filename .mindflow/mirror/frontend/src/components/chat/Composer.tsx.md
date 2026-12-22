@@ -1,8 +1,14 @@
 ---
 code_file: frontend/src/components/chat/Composer.tsx
-last_verified: 2026-09-04
+last_verified: 2026-12-22
 stub: false
 ---
+
+## 2026-12-22 — a mounted composer owns its agent's draft
+
+The imperative handle is also registered with [[chatDrafts.ts]] (`registerLiveDraft`) for as long as
+the composer is mounted. Code that outlives one composer instance (a slow channel bind) can then
+clear the text that is on screen, instead of a stored copy the unmount flush would overwrite.
 
 ## 2026-08-24 — `trailingSlots` prop:右侧内边距随按钮数走
 

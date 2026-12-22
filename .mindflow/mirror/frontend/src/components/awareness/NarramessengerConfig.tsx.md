@@ -1,8 +1,19 @@
 ---
 code_file: frontend/src/components/awareness/NarramessengerConfig.tsx
 stub: false
-last_verified: 2026-11-03
+last_verified: 2026-12-22
 ---
+
+## 2026-12-22 — refresh after a bind made in chat
+
+`useChannelBound` ([[channelBoundEvent.ts]]) refetches the credential when a NarraMessenger binding
+for this agent is saved outside the card. The refetch leaves a half-typed bind command alone.
+`fetchCredential` has a round guard: a read that started before the bind may answer after it, and
+only the latest read may write.
+
+## 2026-12-21 — Auto bind links
+
+The placeholder accepts a command or link without suggesting a specific guide path.
 
 ## 2026-09-07 — import fixed to the registry, not a sibling component (I-8)
 

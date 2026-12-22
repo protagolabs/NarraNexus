@@ -19,6 +19,7 @@ import { useConfigStore } from '@/stores';
 // Each channel card gets `onBindStateChange={refreshConnected}` so bind/unbind/test in
 // the child refreshes the connected badges here (ChannelConfigProps lives in the registry).
 import { CHANNELS, sortedChannels, useRegistryEntries, type ChannelStatus } from '@/platform/registries';
+import { useChannelBound } from './channelBind/channelBoundEvent';
 import './registerBuiltinChannels';
 
 export function IMChannelsSection() {
@@ -70,6 +71,8 @@ export function IMChannelsSection() {
     // eslint-disable-next-line react-hooks/set-state-in-effect
     refreshConnected();
   }, [refreshConnected]);
+
+  useChannelBound(agentId, refreshConnected);
 
   // Collapse any inline-expanded channel when the agent changes — different
   // agents have different binding states so prior expansion is no longer

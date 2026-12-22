@@ -19,6 +19,7 @@ import { flushSync } from 'react-dom';
 import { Card, Button, ScrollArea } from '@/components/ui';
 import { Dialog, DialogContent, DialogFooter } from '@/components/ui/Dialog';
 import { BracketEmptyState, BracketLoading } from '@/components/nm';
+import { useChatChannelBind } from '@/components/awareness/channelBind/useChatChannelBind';
 import { OnboardingJourney } from './OnboardingJourney';
 import { ChatHeader } from './ChatHeader';
 import { ComposerModelBadge } from './ComposerModelBadge';
@@ -882,6 +883,7 @@ export function ChatPanel({ onAgentComplete }: ChatPanelProps = {}) {
   // reads the agent's instructions) BEFORE the composer clears and
   // `startStreaming` flips `isLoading`, so a second Enter in that window used
   // to run the whole path again and send the same message twice.
+  const channelBind = useChatChannelBind(agentId);
   const submittingRef = useRef(false);
   const handleSubmit = async () => {
     if (submittingRef.current) return;
@@ -897,6 +899,15 @@ export function ChatPanel({ onAgentComplete }: ChatPanelProps = {}) {
     const trimmed = (composerRef.current?.getText() ?? '').trim();
     const hasContent = trimmed.length > 0 || pendingAttachments.length > 0;
     if (!hasContent || !agentId || !userId || uploadingCount > 0) return;
+
+    // Deal with one-time bind links before steering or encoding a model turn.
+    // Not awaited: a bind must not hold the submit lock, other agents can send meanwhile.
+    if (channelBind.intercept({
+      agentId,
+      agentName: currentAgent?.name || agentId,
+      text: trimmed,
+      hasAttachments: pendingAttachments.length > 0,
+    })) return;
 
     const content = trimmed;
 
@@ -1034,6 +1045,8 @@ export function ChatPanel({ onAgentComplete }: ChatPanelProps = {}) {
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
     >
+      {channelBind.dialog}
+      {channelBind.pending && <div role="status" className="p-3 text-sm">{t('awareness.generic.loading')}</div>}
       {/* v4 header — agent-name protagonist (now a link into the agent's
           profile page); Chat / Inner Thoughts segmented toggle; Jobs / Inbox /
           Artifacts / Cost entries and the ⋯ detail menu (doors only — panels

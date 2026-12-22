@@ -4,6 +4,14 @@ stub: false
 last_verified: 2026-12-22
 ---
 
+## 2026-12-22 — Chat binding
+
+The unbound hint directs explicit owner bind requests to narra_bind before fetching links. The on-demand guide alone arrives too late to prevent a local handoff.
+
+## 2026-12-21 — Auto bind links
+
+The chat instructions accept the full auto command and direct the agent to narra_bind even when the command asks it to read a URL.
+
 ## 2026-11-19 — import 路径跟随 `voice/` 子包
 
 语音相关的四个模块收进了 `narramessenger_module/voice/`（见 `voice/__init__.py.md`）。本文件只改了一行 import：

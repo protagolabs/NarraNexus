@@ -1,8 +1,14 @@
 ---
 code_file: frontend/src/components/awareness/IMChannelsSection.tsx
-last_verified: 2026-10-30
+last_verified: 2026-12-22
 stub: false
 ---
+
+## 2026-12-22 — refresh after a bind made in chat
+
+`useChannelBound` ([[channelBoundEvent.ts]]) calls `refreshConnected` when a binding for the current
+agent is saved outside this section, so an open list does not keep saying "not bound". Same fetch
+path and round guard as every other refresh.
 
 # IMChannelsSection.tsx — three-level disclosure shell for IM channel bindings
 

@@ -30,6 +30,7 @@ import { api } from '@/lib/api';
 import type { NarramessengerBindResponse, NarramessengerCredentialData } from '@/types';
 
 import type { ChannelConfigProps } from '@/platform/registries';
+import { useChannelBound } from './channelBind/channelBoundEvent';
 
 export function NarramessengerConfig({ onBindStateChange }: ChannelConfigProps = {}) {
   const { agentId } = useConfigStore();
@@ -46,23 +47,27 @@ export function NarramessengerConfig({ onBindStateChange }: ChannelConfigProps =
   const mountedRef = useRef(true);
   const { confirm, dialog: confirmDialog } = useConfirm();
 
+  // A read that started before a bind can answer after it; only the latest may write.
+  const roundRef = useRef(0);
   const fetchCredential = useCallback(async () => {
+    const round = ++roundRef.current;
+    const isStale = () => !mountedRef.current || round !== roundRef.current;
     if (!agentId) return;
     try {
       setLoading(true);
       setError('');
       const res = await api.channelCredential<NarramessengerCredentialData>('narramessenger', agentId);
-      if (!mountedRef.current) return;
+      if (isStale()) return;
       if (res.success) {
         setCredential(res.data || null);
       } else {
         setError(res.error || 'Failed to load NarraMessenger credential');
       }
     } catch (e: unknown) {
-      if (!mountedRef.current) return;
+      if (isStale()) return;
       setError(e instanceof Error ? e.message : 'Failed to fetch NarraMessenger credential');
     } finally {
-      if (mountedRef.current) setLoading(false);
+      if (!isStale()) setLoading(false);
     }
   }, [agentId]);
 
@@ -72,6 +77,8 @@ export function NarramessengerConfig({ onBindStateChange }: ChannelConfigProps =
     setBindCommand('');
     fetchCredential();
   }, [fetchCredential]);
+
+  useChannelBound(agentId, fetchCredential, 'narramessenger');
 
   useEffect(() => {
     mountedRef.current = true;
@@ -190,7 +197,7 @@ export function NarramessengerConfig({ onBindStateChange }: ChannelConfigProps =
               <span className="sr-only">Bind command / link</span>
               <Input
                 type="text"
-                placeholder="Paste the bind link (https://api.netmind.chat/.../setup-guide.md)"
+                placeholder="Paste the NarraMessenger bind command or link"
                 value={bindCommand}
                 onChange={(e) => setBindCommand(e.target.value)}
                 className="text-sm"

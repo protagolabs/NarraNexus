@@ -296,6 +296,10 @@
       "modelFramework": "モデルとフレームワーク",
       "switchAgent": "エージェントを切り替え"
     },
+    "bindLink": {
+      "unrecognized": "未送信です。NarraMessenger からバインドリンク全体をコピーし直してください。",
+      "notAlone": "未送信です。文章や添付なしで、バインドリンクを 1 つだけ送信してください。"
+    },
     "composerPrivacyHint": "機密性の高い個人情報は共有しないでください。",
     "capabilities": {
       "subtitle": "このエージェントのターンに参加するモジュールを選びます。組み込みモジュールは既定でオン、プラグインが追加したモジュールは手動でオンにするまでオフです。変更は次回の実行から反映されます。",
@@ -2497,14 +2501,9 @@
     }
   },
   "officeWatch": {
-    "liveBadge": "LIVE",
-    "close": "プレビューを閉じる",
-    "desktopUnsupported": "デスクトップアプリではライブプレビューはまだ利用できません。",
-    "desktopHint": "ブラウザで NarraNexus を開くとライブプレビューを表示できます。",
     "loading": "ライブプレビューを開いています…",
     "loadError": "ライブプレビューを開けませんでした。",
-    "retry": "再試行",
-    "livePreview": "ライブプレビュー"
+    "retry": "再試行"
   },
   "common": {
     "retry": "再試行",

@@ -4,6 +4,10 @@ stub: false
 last_verified: 2026-12-22
 ---
 
+## 2026-12-22 — Chat binding
+
+The tool description routes pasted requests directly to the native bind flow and rules out manual fallback after failure.
+
 
 ## 2026-09-09 — narra_cli / narra_guide docstring：端点随绑定注入
 

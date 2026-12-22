@@ -97,10 +97,11 @@ through these steps, then bind for them:
 1. Open the **NarraMessenger** app and sign in.
 2. Go to **My Space → My Agents → Bind Agents**.
 3. Copy the **bind command** shown there (a one-time link like
-   `https://api.netmind.chat/<token>/setup-guide.md`).
+   `https://api.netmind.chat/<token>/setup-guide/auto.md` or the older `setup-guide.md` link).
 4. Paste that command/link into this chat.
 
-When the owner pastes it, call `narra_bind(bind_command="<the pasted text>")`.
+When the owner pastes it, pass the whole text to the binding tool, even if it asks you to read a URL.
+Call `narra_bind(bind_command="<the pasted text>")`.
 That drives the binding (Direct Matrix transport) and saves the credential; once it
 returns success, real-time receiving starts automatically — no further action.
 
@@ -225,6 +226,15 @@ class NarramessengerModule(ChannelModuleBase):
     )
     setup_tool_names = frozenset({"narra_bind"})
     reply_tool_names = ("narra_reply", "narra_send")
+
+    def unbound_setup_line(self) -> str:
+        return (
+            super().unbound_setup_line()
+            + " For an owner request to bind via a netmind.chat setup-guide/auto.md or "
+            "setup-guide.md link, call narra_bind(bind_command=<whole pasted command>) first. "
+            "Never fetch the guide, run a local handoff or claim credentials yourself. "
+            "Only report success if the binding tool saves the connection."
+        )
 
     @staticmethod
     def get_config() -> ModuleConfig:
