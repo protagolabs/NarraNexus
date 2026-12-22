@@ -112,12 +112,14 @@ _TOKENISH_RE = re.compile(r"syt_|://|=|[A-Za-z0-9]{16,}|(?:\D*\d){3}")
 
 _TAG_RE = re.compile(r"<(/?)([A-Za-z][A-Za-z0-9-]*)")
 # Elements without a closing tag. Any other element that stays open encloses the
-# rest of its block: a trailing slash closes only the SVG and MathML ones.
+# rest of its block. A trailing slash closes only SVG and MathML elements: these
+# two and the ones inside them.
 _VOID_TAGS = frozenset(
     "area base br col embed hr img input link meta param source track wbr".split()
 )
 _FOREIGN_TAGS = frozenset({"svg", "math"})
-_SELF_CLOSED_RE = re.compile(r"""<[A-Za-z]+(?:.*[\s"'])?/>""", re.DOTALL)
+# A tag that ends in an unquoted attribute value: its last slash is in the value.
+_UNQUOTED_END_RE = re.compile(r"""=\s*[^\s"'=>]*>$""")
 # Inline parsing can take quadratic time. A longer block is not a status field.
 _INLINE_BLOCK_MAX_CHARS = 10_000
 # The guide comes from a user-chosen host, so a document too large to be a guide
@@ -263,25 +265,27 @@ def _guide_blocks(md: str) -> Tuple[_GuideBlocks, dict]:
 _Part = Tuple[Literal["text", "bold", "code", "other"], str]
 
 
+def _closes_itself(tag: str) -> bool:
+    return tag.endswith("/>") and not _UNQUOTED_END_RE.search(tag)
+
+
 def _enclosed_by_tags(tokens: list[Token]) -> list[bool]:
     """For each inline token, whether it is inside an HTML element that opens in the same block."""
     enclosed: list[bool] = []
     opened: Counter[str] = Counter()
-    foreign = ""  # its own content closes with it, so it is not tracked
     for token in tokens:
         tag = _TAG_RE.match(token.content) if token.type == "html_inline" else None
         if tag:
             closing, name = tag.group(1), tag.group(2).lower()
-            if foreign:
-                if closing and name == foreign:
-                    foreign = ""
-            elif closing:
-                opened -= Counter({name: 1})
-            elif name in _FOREIGN_TAGS:
-                foreign = "" if _SELF_CLOSED_RE.fullmatch(token.content) else name
-            elif name not in _VOID_TAGS:
+            foreign = name in _FOREIGN_TAGS or any(root in opened for root in _FOREIGN_TAGS)
+            if closing:
+                if opened[name] > 1:
+                    opened[name] -= 1
+                else:
+                    del opened[name]
+            elif name not in _VOID_TAGS and not (foreign and _closes_itself(token.content)):
                 opened[name] += 1
-        enclosed.append(bool(opened or foreign))
+        enclosed.append(bool(opened))
     return enclosed
 
 
@@ -339,6 +343,11 @@ def _field_value(line: list[_Part], label: str, *, plain_label: bool) -> str:
     return rest[0][1] if not value and len(rest) == 1 and rest[0][0] == "code" else ""
 
 
+def _check_deadline(deadline: float) -> None:
+    if _monotonic() >= deadline:
+        raise asyncio.TimeoutError
+
+
 def _flow_status(blocks: _GuideBlocks, env: dict, deadline: float) -> str:
     """The guide's bind status as a bare identifier, or "" when it shows none.
 
@@ -352,10 +361,9 @@ def _flow_status(blocks: _GuideBlocks, env: dict, deadline: float) -> str:
         ("item", _ITEM_LABEL, _ITEM_VALUE_RE),
     ):
         for kind, text in blocks:
+            _check_deadline(deadline)
             if kind != wanted or len(text) > _INLINE_BLOCK_MAX_CHARS:
                 continue
-            if _monotonic() >= deadline:
-                raise asyncio.TimeoutError
             lines = _inline_lines(text, parser, env)
             if kind == "item" and len(lines) != 1:
                 continue
@@ -381,8 +389,11 @@ def _parse_guide(md: str, deadline: float = math.inf) -> _Guide:
 
     Run it in a thread: a hostile guide takes seconds to parse. The caller may
     have stopped waiting by then, so the parse stops at the deadline by itself.
+    One markdown-it call cannot be interrupted; the size limits bound each.
     """
+    _check_deadline(deadline)
     blocks, env = _guide_blocks(md)
+    _check_deadline(deadline)
     status = _flow_status(blocks, env, deadline)
     headings = [
         h for kind, h in blocks
