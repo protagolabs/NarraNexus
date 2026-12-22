@@ -6,6 +6,8 @@ stub: false
 
 ## 2026-12-22 — Power authentication
 
+An HTTP failure with a success envelope is a transport error. Only explicit business refusals can advance password recovery under the anti-enumeration policy.
+
 POST sets redirect to error. Arrays and envelopes missing both a Boolean success and an errcode are transport failures.
 
 ## 2026-12-22 — Power verification review

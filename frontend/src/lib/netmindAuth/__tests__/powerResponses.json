@@ -1,4 +1,9 @@
 [
+  {"status":404,"body":{"success":true},"outcome":"unavailable"},
+  {"status":400,"body":{"errcode":0},"outcome":"unavailable"},
+  {"status":400,"body":{"errcode":"0"},"outcome":"unavailable"},
+  {"status":400,"body":{"success":false},"outcome":"rejected"},
+  {"status":408,"body":{"success":false},"outcome":"unavailable"},
   {"status":200,"body":{"success":true},"outcome":"ok"},
   {"status":200,"body":{"errcode":"0"},"outcome":"ok"},
   {"status":200,"body":{"errcode":0},"outcome":"ok"},

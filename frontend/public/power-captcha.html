@@ -17,6 +17,9 @@
     if (!['login', 'register'].includes(action) || !/^[\w-]+$/.test(siteKey)) return;
     window.removeEventListener('message', start);
     const port = event.ports[0];
+    window.addEventListener('keydown', event => {
+      if (event.key === 'Escape') port.postMessage({ phase: 'cancelled' });
+    });
     const button = document.querySelector('button');
     button.dataset.sitekey = siteKey;
     button.dataset.action = action;

@@ -151,7 +151,19 @@ export function useNetmindAuth({ source, onSuccess }: Options = {}) {
     // Desktop: the Rust bridge opens auth.html in a child webview and buffers
     // the {code,state} result. Poll for it (delivery that doesn't depend on a
     // live Tauri event listener). Stop on first result or after ~3 min.
-    const id = crypto.randomUUID();
+    // macOS 12.0 WKWebView provides getRandomValues but lacks randomUUID.
+    let id: string;
+    try {
+      const bytes = crypto.getRandomValues(new Uint8Array(16));
+      bytes[6] = (bytes[6] & 15) | 64;
+      bytes[8] = (bytes[8] & 63) | 128;
+      id = Array.from(bytes, (b, i) =>
+        ([4, 6, 8, 10].includes(i) ? '-' : '') + b.toString(16).padStart(2, '0'),
+      ).join('');
+    } catch {
+      setError(i18n.t('pages.login.connectionFailed'));
+      return;
+    }
     attemptRef.current = id;
     void invokeTauri('open_netmind_oauth', { url, attemptId: id }).then(() => {
       // Cancellation may have arrived before native window creation.

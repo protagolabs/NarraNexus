@@ -169,7 +169,7 @@ class NetmindRegisterClient:
         ):
             raise RegistrationUpstreamError(f"netmind {path} invalid envelope")
         code = payload.get("errcode", 0)
-        if not resp.is_success or payload.get("success") is False or str(code) != "0":
+        if payload.get("success") is False or str(code) != "0":
             # Never forward upstream prose, even partially. Errors can contain
             # escaped or truncated copies of the original form.
             reason = str(payload.get("msg", "")).lower()
@@ -186,4 +186,6 @@ class NetmindRegisterClient:
                 f"status={status} email={email} category={message}"
             )
             raise RegistrationError(message)
+        if not resp.is_success:
+            raise RegistrationUpstreamError(f"netmind {path} -> {status}")
         return payload.get("data") or {}

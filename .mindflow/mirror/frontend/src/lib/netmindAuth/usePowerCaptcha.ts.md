@@ -6,6 +6,8 @@ stub: false
 
 ## 2026-12-22 — Power authentication
 
+On WebViews without showModal, use an explicit overlay with focus containment, temporary aria-hidden for siblings and a capture-phase Escape handler. The hosted document can also cancel through its private channel.
+
 The verification iframe and focused cancel button share a native modal dialog. Escape and explicit cancellation release the frame. Restore focus after the form is enabled again. The low-score test key is localhost-only.
 
 ## 2026-12-22 — Power verification review

@@ -357,3 +357,50 @@ describe('useNetmindAuth.submitBind', () => {
     expect(netmindLogin).toHaveBeenCalledWith('bind-tok-3', undefined);
   });
 });
+
+test.each([[404, { success: true }], [400, { errcode: 0 }]] as const)(
+  'reset code never advances on contradictory HTTP %i success', async (status, body) => {
+    const actual = await vi.importActual<typeof import('../request')>('../request');
+    netmindPost.mockImplementationOnce(actual.netmindPost);
+    const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify(body), { status }));
+    try {
+      const { result } = renderHook(() => useNetmindAuth());
+      await act(async () => {
+        expect(await result.current.sendResetCode('a@b.com')).toBe(false);
+      });
+      expect(fetch).toHaveBeenCalled();
+      expect(reportAuthFunnel).toHaveBeenCalledWith('netmind_reset_code_failed', 'a@b.com', 'connection_failed');
+    } finally {
+      fetch.mockRestore();
+    }
+  },
+);
+
+test('desktop attempts stay distinct without randomUUID and RNG failure is recoverable', async () => {
+  const invoke = vi.fn().mockResolvedValue(null);
+  const getRandomValues = vi.fn(crypto.getRandomValues.bind(crypto));
+  vi.stubGlobal('crypto', { getRandomValues });
+  window.__TAURI_INTERNALS__ = { invoke };
+  vi.useFakeTimers();
+  try {
+    const { result, unmount } = renderHook(() => useNetmindAuth());
+    await act(async () => { result.current.startOAuth('GOOGLE'); });
+    const first = invoke.mock.calls[0][1].attemptId;
+    expect(first).toMatch(/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/);
+    await act(async () => { result.current.startOAuth('GOOGLE'); });
+    const second = invoke.mock.calls.filter(([cmd]) => cmd === 'open_netmind_oauth')[1][1].attemptId;
+    expect(second).not.toBe(first);
+    expect(invoke).toHaveBeenCalledWith('cancel_netmind_oauth', { attemptId: first });
+    await act(async () => { await vi.advanceTimersByTimeAsync(800); });
+    expect(invoke).toHaveBeenLastCalledWith('take_netmind_oauth_result', { attemptId: second });
+    getRandomValues.mockImplementationOnce(() => { throw new Error('unavailable'); });
+    act(() => result.current.startOAuth('GOOGLE'));
+    expect(result.current.error).toBeTruthy();
+    expect(invoke).toHaveBeenLastCalledWith('cancel_netmind_oauth', { attemptId: second });
+    unmount();
+  } finally {
+    delete window.__TAURI_INTERNALS__;
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  }
+});

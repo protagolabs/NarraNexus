@@ -6,6 +6,8 @@ stub: false
 
 ## 2026-12-22 — Power authentication
 
+Generate a v4 UUID with getRandomValues for macOS 12 WebViews without randomUUID. Entropy failure stops before IPC and shows the connection error.
+
 Each native OAuth window, poll and cancellation carries the same attempt UUID through invokeTauri. A stale completion cannot drain a newer flow. Opening email verification abandons pending OAuth.
 
 ## 2026-12-22 — Power verification review

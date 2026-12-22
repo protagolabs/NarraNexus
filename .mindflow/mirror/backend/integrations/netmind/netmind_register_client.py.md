@@ -6,6 +6,8 @@ stub: false
 
 ## 2026-12-22 — Power authentication
 
+An HTTP failure with a success envelope is a transport error. Only explicit business refusals can advance password recovery under the anti-enumeration policy.
+
 Treat arrays and missing success indicators as transport failures. Registration and login share response fixtures.
 
 ## 2026-12-22 — Power reCAPTCHA Enterprise

@@ -48,6 +48,19 @@ function challenge(action: Action, siteKey: string, signal: AbortSignal): Promis
     let timer = window.setTimeout(() => finish(null, 'unavailable'), 15_000);
     const cancel = () => finish(null);
 
+    // Older WKWebView lacks native dialog support and inert. Keep focus and
+    // assistive navigation inside the overlay until the attempt settles.
+    const hidden = new Map<Element, string | null>();
+    const contain = (event: FocusEvent) => {
+      if (!dialog.contains(event.target as Node)) button.focus();
+    };
+    const escape = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      event.preventDefault();
+      event.stopPropagation();
+      cancel();
+    };
+
     function finish(token: string | null, reason?: CaptchaError['reason']) {
       if (finished) return;
       finished = true;
@@ -56,6 +69,12 @@ function challenge(action: Action, siteKey: string, signal: AbortSignal): Promis
       port1.close();
       port2.close();
       // Destroy the entire SDK context, including any open challenge frames.
+      document.removeEventListener('focusin', contain, true);
+      document.removeEventListener('keydown', escape, true);
+      hidden.forEach((value, node) => {
+        if (value === null) node.removeAttribute('aria-hidden');
+        else node.setAttribute('aria-hidden', value);
+      });
       dialog.close?.();
       dialog.remove();
       if (previous instanceof HTMLElement) requestAnimationFrame(() => {
@@ -67,6 +86,7 @@ function challenge(action: Action, siteKey: string, signal: AbortSignal): Promis
 
     port1.onmessage = ({ data }) => {
       if (finished) return;
+      if (data?.phase === 'cancelled') return cancel();
       if (data?.phase === 'checking' && !checking) {
         checking = true;
         window.clearTimeout(timer);
@@ -97,7 +117,22 @@ function challenge(action: Action, siteKey: string, signal: AbortSignal): Promis
     dialog.append(frame, button);
     document.body.appendChild(dialog);
     try {
-      dialog.showModal?.();
+      if (typeof dialog.showModal === 'function') {
+        dialog.showModal();
+      } else {
+        dialog.setAttribute('open', '');
+        dialog.setAttribute('role', 'dialog');
+        dialog.setAttribute('aria-modal', 'true');
+        dialog.style.cssText += ';display:block;position:fixed;inset:0;z-index:2147483647';
+        document.addEventListener('focusin', contain, true);
+        document.addEventListener('keydown', escape, true);
+        button.focus();
+        for (const node of Array.from(document.body.children)) {
+          if (node === dialog) continue;
+          hidden.set(node, node.getAttribute('aria-hidden'));
+          node.setAttribute('aria-hidden', 'true');
+        }
+      }
       button.focus();
     } catch {
       finish(null, 'unavailable');

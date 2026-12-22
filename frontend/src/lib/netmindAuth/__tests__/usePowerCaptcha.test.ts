@@ -108,3 +108,23 @@ test('the native cancel event releases the modal and its active attempt', async 
   await expect(pending).resolves.toBeNull();
   expect(dialog.isConnected).toBe(false);
 });
+
+test('legacy WebView keeps focus inside and restores the background on Escape', async () => {
+  const previous = document.createElement('button');
+  previous.setAttribute('aria-hidden', 'false');
+  document.body.append(previous);
+  previous.focus();
+  const { start } = setup();
+  const { pending, frame } = start();
+  const dialog = frame.closest('dialog')!;
+  expect(dialog.getAttribute('aria-modal')).toBe('true');
+  expect(previous.getAttribute('aria-hidden')).toBe('true');
+  previous.focus();
+  expect(document.activeElement).toBe(dialog.querySelector('button'));
+  document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+  await expect(pending).resolves.toBeNull();
+  expect(previous.getAttribute('aria-hidden')).toBe('false');
+  expect(dialog.isConnected).toBe(false);
+  await vi.waitFor(() => expect(document.activeElement).toBe(previous));
+  previous.remove();
+});
