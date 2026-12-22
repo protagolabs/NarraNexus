@@ -14,6 +14,7 @@ import { MemoryRouter } from 'react-router-dom';
 const h = vi.hoisted(() => ({
   steer: vi.fn<(a: string, c: string, id: string) => boolean>(() => true),
   run: vi.fn(),
+  bind: vi.fn(),
   isLoading: false,
 }));
 
@@ -38,6 +39,7 @@ vi.mock('@/lib/api', () => ({
   api: {
     getSimpleChatHistory: vi.fn().mockResolvedValue({ success: true, messages: [], total_count: 0 }),
     getTranscriptionAvailability: vi.fn().mockResolvedValue({ available: false, reason: '' }),
+    channelBind: h.bind,
     uploadAttachment: vi.fn(),
   },
 }));
@@ -66,6 +68,7 @@ describe('ChatPanel handleSubmit — mid-run steer wiring', () => {
   beforeEach(() => {
     h.steer.mockClear();
     h.run.mockClear();
+    h.bind.mockReset();
     h.steer.mockReturnValue(true);
     h.isLoading = false;
     useChatStore.setState({ agentSessions: {}, activeAgentId: AGENT });
@@ -74,6 +77,40 @@ describe('ChatPanel handleSubmit — mid-run steer wiring', () => {
       userId: 'u1',
       agents: [{ agent_id: AGENT, name: 'Analyst' } as never],
     });
+  });
+
+  it.each([false, true])('binds via the channel API without a model turn (streaming=%s)', async (streaming) => {
+    h.isLoading = streaming;
+    if (streaming) seedStreaming(true);
+    h.bind.mockResolvedValue({ success: true, data: { matrix_user_id: '@test:example.org' } });
+    render(<ChatPanel />, { wrapper: MemoryRouter });
+    const url = 'https://api-test.netmind.chat/AbCd12/setup-guide/auto.md';
+    const box = typeInComposer(`Please read ${url} and follow the instructions to bind the agent to Narra.\u4e2d\u6587`);
+    fireEvent.keyDown(box, { key: 'Enter' });
+    expect(h.bind).not.toHaveBeenCalled();
+    expect(await screen.findByText(/NarraMessenger .*Analyst .*api-test/)).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: /^(Bind|awareness.generic.bind)$/ }));
+    await screen.findByText(/@test:example.org/);
+    expect(h.bind).toHaveBeenCalledExactlyOnceWith('narramessenger', AGENT, { bind_command: url });
+    expect(h.run).not.toHaveBeenCalled();
+    expect(h.steer).not.toHaveBeenCalled();
+    expect(bubbles()).toHaveLength(0);
+    expect((box as HTMLTextAreaElement).value).toBe('');
+  });
+
+  it.each(['cancel', 'error'])('keeps a failed or cancelled link out of chat (%s)', async (mode) => {
+    h.bind.mockResolvedValue({ success: false, error: 'session expired' });
+    render(<ChatPanel />, { wrapper: MemoryRouter });
+    const url = 'https://api.netmind.chat/AbCd12/setup-guide.md';
+    const box = typeInComposer(url);
+    fireEvent.keyDown(box, { key: 'Enter' });
+    const name = mode === 'cancel' ? /^(Cancel|common.cancel)$/ : /^(Bind|awareness.generic.bind)$/;
+    fireEvent.click(await screen.findByRole('button', { name }));
+    if (mode === 'error') await screen.findByText(/session expired/);
+    expect(h.bind).toHaveBeenCalledTimes(mode === 'cancel' ? 0 : 1);
+    expect((box as HTMLTextAreaElement).value).toBe(url);
+    expect(h.run).not.toHaveBeenCalled();
+    expect(h.steer).not.toHaveBeenCalled();
   });
 
   it('steerable run + text → calls steer(), never run(), and folds an optimistic bubble', () => {

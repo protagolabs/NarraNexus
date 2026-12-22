@@ -1,8 +1,12 @@
 ---
 code_file: frontend/src/components/chat/ChatPanel.tsx
-last_verified: 2026-09-11
+last_verified: 2026-12-22
 stub: false
 ---
+
+## 2026-12-22 — Channel setup commands
+
+Check for channel setup before steer, studio encoding, and history. Cancel and errors preserve the draft. On success clear only the same unchanged composer.
 
 ## 2026-09-11 — the header's Model & framework panel is back (OWNER-REQUIRED)
 

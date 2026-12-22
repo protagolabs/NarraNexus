@@ -83,9 +83,13 @@ PLATFORM_TAG = "nexus"
 
 # The bind state machine's position as the guide renders it: the pre-profile
 # guide says `- **Status**: `waiting_profile`` under "Bind Session", the
-# connected one `> **Bind Flow Status**: `waiting_connection``. First match
-# wins (both render at the top). Constrained to a bare identifier so the value
+# connected one `> **Bind Flow Status**: `waiting_connection``. Auto guides
+# also use plain list items. Constrain the value to a bare identifier so it
 # can be logged and named to the user without reflecting free text.
+_AUTO_STATUS_RE = re.compile(
+    r"^[ \t]*-[ \t]+Status:[ \t]*`([A-Za-z][A-Za-z0-9_]{0,39})`[ \t]*\r?$",
+    re.MULTILINE,
+)
 _FLOW_STATUS_RE = re.compile(
     r"\*\*(?:Bind Flow )?Status\*\*\W{0,4}`?([A-Za-z][A-Za-z0-9_]{0,39})"
 )
@@ -182,7 +186,10 @@ def _flow_status(md: str) -> str:
     for m in matches:
         if m.group(0).startswith("**Bind Flow"):
             return m.group(1)
-    return matches[0].group(1) if matches else ""
+    if matches:
+        return matches[0].group(1)
+    auto = _AUTO_STATUS_RE.search(prose)
+    return auto.group(1) if auto else ""
 
 
 def _parse_claim(data: dict) -> Optional[dict[str, str]]:

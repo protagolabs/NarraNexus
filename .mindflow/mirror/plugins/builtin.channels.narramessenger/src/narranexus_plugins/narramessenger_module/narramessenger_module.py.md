@@ -1,8 +1,12 @@
 ---
 code_file: plugins/builtin.channels.narramessenger/src/narranexus_plugins/narramessenger_module/narramessenger_module.py
 stub: false
-last_verified: 2026-12-21
+last_verified: 2026-12-22
 ---
+
+## 2026-12-22 — Chat binding
+
+The unbound hint directs explicit owner bind requests to narra_bind before fetching links. The on-demand guide alone arrives too late to prevent a local handoff.
 
 ## 2026-12-21 — Auto bind links
 

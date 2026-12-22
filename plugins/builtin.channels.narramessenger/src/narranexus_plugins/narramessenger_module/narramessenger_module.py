@@ -227,6 +227,15 @@ class NarramessengerModule(ChannelModuleBase):
     setup_tool_names = frozenset({"narra_bind"})
     reply_tool_names = ("narra_reply", "narra_send")
 
+    def unbound_setup_line(self) -> str:
+        return (
+            super().unbound_setup_line()
+            + " For an owner request to bind via a netmind.chat setup-guide/auto.md or "
+            "setup-guide.md link, call narra_bind(bind_command=<whole pasted command>) first. "
+            "Never fetch the guide, run a local handoff or claim credentials yourself. "
+            "Only report success if the binding tool saves the connection."
+        )
+
     @staticmethod
     def get_config() -> ModuleConfig:
         return ModuleConfig(

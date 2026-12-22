@@ -99,6 +99,14 @@ def test_flow_status_reads_both_guide_layouts():
     assert svc._flow_status("") == ""
 
 
+def test_auto_status_skips_examples_and_prefers_authoritative_banner():
+    md = "~~~\n- Status: `connected`\n~~~\n- Status: `waiting_profile`\r\n"
+    assert svc._flow_status(md) == "waiting_profile"
+    assert svc._flow_status(md + CONNECTION_GUIDE) == "waiting_connection"
+    assert svc._flow_status("Example - Status: `connected`") == ""
+    assert svc._flow_status("- Status: `connected extra`") == ""
+
+
 def test_flow_status_is_parsed_as_bare_identifier():
     # Free text after the status never rides along (it may be shown to the user).
     md = "> **Bind Flow Status**: `pending<script>alert(1)</script>`"
@@ -225,7 +233,12 @@ async def test_auto_guide_preserves_host_and_routes_profile(
     base = "https://api-test.netmind.chat"
     link = f"{base}/ab12Cd/setup-guide/auto.md"
     command = f"Please read {link} and follow the instructions to bind the agent to Narra."
-    guides = [CONNECTION_GUIDE] if resume else [PROFILE_GUIDE, PROFILE_GUIDE, CONNECTION_GUIDE]
+    def auto_guide(status):
+        return f"# Narra Messenger Auto Bind\n\n- Status: `{status}`\n- Guide revision: `1`\n"
+
+    guides = [auto_guide("connected")] if resume else [
+        auto_guide("waiting_profile"), auto_guide("waiting_profile"), auto_guide("waiting_connection"),
+    ]
     guide_scripts["guides"] = guides.copy()
     guide_scripts["post_responses"] = ([] if resume else [_ok({})]) + [_ok(CLAIM), _ok(READY)]
 

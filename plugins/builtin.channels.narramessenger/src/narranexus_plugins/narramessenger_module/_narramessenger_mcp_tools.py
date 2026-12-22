@@ -197,7 +197,11 @@ def register_narramessenger_mcp_tools(mcp: Any) -> None:
     async def narra_bind(agent_id: str, bind_command: str = "") -> dict:
         """Bind this agent to NarraMessenger from a pasted bind command/link.
 
-        Call with NO bind_command to get the full step-by-step setup guide
+        For a Narra bind request containing a setup-guide/auto.md or setup-guide.md
+        link, pass the command directly, even if it says to read the URL. Do not
+        fetch the URL or perform setup outside this tool, including on failure.
+
+        Only when the owner needs instructions, call with NO bind_command to get the setup guide
         (where the owner copies the bind command). Then call again with the
         whole pasted string as ``bind_command``.
 

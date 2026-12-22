@@ -1,8 +1,12 @@
 ---
 code_file: plugins/builtin.channels.narramessenger/src/narranexus_plugins/narramessenger_module/_narramessenger_service.py
 stub: false
-last_verified: 2026-12-21
+last_verified: 2026-12-22
 ---
+
+## 2026-12-22 — Chat binding
+
+Parse unbolded status bullets from auto guides outside fenced examples. A connected session skips profile submission and must still claim and persist credentials before success.
 
 ## 2026-12-21 — Auto bind links
 
