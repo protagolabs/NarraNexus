@@ -142,6 +142,10 @@ STATUS_EXAMPLES = {
     "double-backtick span over lines": "An example: ``\n**Bind Flow Status**: `connected`\n``\n",
     "one-line code span": "An example:\n`**Bind Flow Status**: connected`\n",
     "inline HTML element": "An example: <code>\n**Bind Flow Status**: `connected`\n</code>\n",
+    "unclosed HTML element": "An example: <code>\n**Bind Flow Status**: `connected`\nends here.\n",
+    "unclosed HTML element in a bullet": "- <code>Status: `connected`\n",
+    "two bold spans": "The Bind Flow Status is:\n**Bind Flow **<!-- x -->**Status**: `connected`\n",
+    "two bold spans in a bullet": "- **Sta****tus**: `connected`\n",
     "nested HTML elements": "An example: <del><b>\n**Bind Flow Status**: `connected`\n</b>\n</del>\n",
     "link text": "An example: [\n**Bind Flow Status**: `connected`\nmore](https://example.com)\n",
     "emphasis over lines": "An *example:\n**Bind Flow Status**: `connected`\nends here*.\n",
@@ -490,6 +494,11 @@ async def test_do_bind_reports_the_profile_first_when_a_guide_shows_status_examp
     ]
 
 
+@pytest.mark.parametrize("label", ["**Bind&#32;Flow&#32;Status**", "__Bind Flow Status__", "**Bind Flow St&#97;tus**"])
+def test_flow_status_reads_a_banner_label_however_it_is_encoded(label):
+    assert svc._flow_status(f"{label}: `waiting_connection`\n") == "waiting_connection"
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "before",
@@ -501,10 +510,13 @@ async def test_do_bind_reports_the_profile_first_when_a_guide_shows_status_examp
         "[docs]: https://example.com\n\nAn example: [\n**Bind Flow Status**: `profile_reported`\nmore][docs]\n\n",
         "An example: [\n**Bind Flow Status**: `profile_reported`\nmore][docs]\n\n[docs]: https://example.com\n\n",
         "> An example: <!-- " + "x" * 2_100 + " -->\n",
+        "**Bind Flow Status** " + "x" * 9_960 + "\n\n" + "Bind Flow Status " + "x" * 9_960 + "\n\n",
+        "- **Status**: `profile_reported`\n\n" + ("**Bind Flow Status** " + "x" * 9_960 + "\n\n") * 5,
+        "The Bind Flow Status is:\n**Bind Flow **<!-- x -->**Status**: `profile_reported`\n\n",
         "> An example: <!--\n> **Bind Flow Status**: `profile_reported`\n> -->\n",
     ],
     ids=["note only", "comment example", "code example", "literal line break tag", "reference link", "reference link defined later",
-         "long comment in the same quote", "comment example in the same quote"],
+         "long comment in the same quote", "long notes", "bullet and long notes", "two bold spans", "comment example in the same quote"],
 )
 async def test_do_bind_claims_directly_when_the_banner_follows_a_note(
     stub_db, fake_manager, guide_scripts, recorded_sleeps, before
@@ -519,10 +531,14 @@ async def test_do_bind_claims_directly_when_the_banner_follows_a_note(
 
 
 @pytest.mark.asyncio
-async def test_do_bind_reports_the_profile_when_a_bullet_only_shows_an_example(
-    stub_db, fake_manager, guide_scripts, recorded_sleeps
+@pytest.mark.parametrize("example", [
+    "- Status: `connected`<br>Example only.\n\n",
+    "An example: <code>\n**Bind Flow Status**: `connected`\n\n",
+])
+async def test_do_bind_reports_the_profile_when_the_guide_only_shows_an_example(
+    stub_db, fake_manager, guide_scripts, recorded_sleeps, example
 ):
-    guide_scripts["guides"] = ["- Status: `connected`<br>Example only.\n\n" + PROFILE_GUIDE, CONNECTION_GUIDE]
+    guide_scripts["guides"] = [example + PROFILE_GUIDE, CONNECTION_GUIDE]
     guide_scripts["post_responses"] = [_ok({}), _ok(CLAIM), _ok(READY)]
 
     result = await svc.do_bind(stub_db, agent_id="agent_x", bind_command=LINK)

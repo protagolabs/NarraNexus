@@ -109,16 +109,16 @@ _CLAIM_FIELDS = ("secret_token", "matrix_user_id", "matrix_access_token", "homes
 _SAFE_HEADING_RE = re.compile(r"[A-Za-z][A-Za-z0-9 ()&'/,.-]{0,59}")
 _TOKENISH_RE = re.compile(r"syt_|://|=|[A-Za-z0-9]{16,}|(?:\D*\d){3}")
 
-# Block structure only. `_inline_lines` parses the inline text of the few blocks
-# that can hold a status.
-_MARKDOWN = MarkdownIt("commonmark").disable("inline")
-_INLINE_MARKDOWN = MarkdownIt("commonmark")
 _TAG_RE = re.compile(r"<(/?)([A-Za-z][A-Za-z0-9-]*)")
-# Inline parsing can take quadratic time, so the text it gets per guide is limited.
+# Elements without a closing tag. Any other element that stays open encloses the
+# rest of its block.
+_VOID_TAGS = frozenset(
+    "area base br col embed hr img input link meta param source track wbr".split()
+)
+# Inline parsing can take quadratic time. A longer block is not a status field.
 _INLINE_BLOCK_MAX_CHARS = 10_000
-_INLINE_TOTAL_MAX_CHARS = 20_000
-# The guide comes from a user-chosen host and is parsed on the event loop, so a
-# document too large to be a guide reads as having no status.
+# The guide comes from a user-chosen host, so a document too large to be a guide
+# reads as having no status.
 _GUIDE_MAX_CHARS = 100_000
 
 # report-profile advances the session to ``waiting_connection``, but the guide
@@ -240,7 +240,7 @@ def _guide_blocks(md: str) -> Tuple[_GuideBlocks, dict]:
     env: dict = {}
     if len(md) > _GUIDE_MAX_CHARS:
         return blocks, env
-    tokens = _MARKDOWN.parse(md, env)
+    tokens = MarkdownIt("commonmark").disable("inline").parse(md, env)
     path: list[str] = []
     for i, token in enumerate(tokens):
         if token.nesting > 0:
@@ -261,34 +261,33 @@ _Part = Tuple[Literal["text", "bold", "code", "other"], str]
 
 
 def _enclosed_by_tags(tokens: list[Token]) -> list[bool]:
-    """For each inline token, whether an HTML element opens before and closes after it.
-
-    A tag that never closes encloses nothing, which covers void elements.
-    """
+    """For each inline token, whether it is inside an HTML element that opens in the same block."""
     opened: dict[str, list[int]] = {}
     change = [0] * (len(tokens) + 1)
     for i, token in enumerate(tokens):
         tag = _TAG_RE.match(token.content) if token.type == "html_inline" else None
         if not tag:
             continue
-        starts = opened.setdefault(tag.group(2).lower(), [])
+        name = tag.group(2).lower()
         if not tag.group(1):
-            starts.append(i)
-        elif starts:
-            change[starts.pop()] += 1
+            if name not in _VOID_TAGS and not token.content.endswith("/>"):
+                opened.setdefault(name, []).append(i)
+                change[i] += 1
+        elif opened.get(name):
+            opened[name].pop()
             change[i] -= 1
     return [depth > 0 for depth in accumulate(change[:-1])]
 
 
-def _inline_lines(text: str, env: dict) -> list[list[_Part]]:
+def _inline_lines(text: str, parser: MarkdownIt, env: dict) -> list[list[_Part]]:
     """The non-blank lines a block shows, each as its text, bold and code parts.
 
     Read from inline tokens, so an escaped or quoted mark is only text, and a
-    code span is one part. HTML comments are not shown. Anything else is an
+    code span and each bold span are parts of their own. HTML comments are not shown. Anything else is an
     ``other`` part, and so is the start of a line that begins inside an HTML
     element, a link or emphasis: neither can be part of a status field.
     """
-    tokens = _INLINE_MARKDOWN.parseInline(text, env)[0].children or []
+    tokens = parser.parseInline(text, env)[0].children or []
     lines: list[list[_Part]] = [[]]
     bold = 0
     for token, enclosed in zip(tokens, _enclosed_by_tags(tokens)):
@@ -297,6 +296,7 @@ def _inline_lines(text: str, env: dict) -> list[list[_Part]]:
             lines.append([("other", "")] if enclosed or token.level > 0 else [])
         elif token.type in ("strong_open", "strong_close"):
             bold += token.nesting
+            lines[-1].append(("text", ""))  # keeps two bold spans in a row apart
         elif token.type in ("text", "code_inline"):
             kind = "code" if token.type == "code_inline" else "bold" if bold else "text"
             line = lines[-1]
@@ -337,19 +337,18 @@ def _flow_status(md: str) -> str:
 
     The ``Bind Flow Status`` banner wins over a ``Status`` list item wherever
     each appears, so the result never depends on which block NarraMessenger
-    renders first.
+    renders first. Call it in a thread: a hostile guide takes seconds to parse.
     """
     blocks, env = _guide_blocks(md)
-    budget = _INLINE_TOTAL_MAX_CHARS
+    parser = MarkdownIt("commonmark")
     for wanted, label, value_re in (
         ("paragraph", _BANNER_LABEL, _BANNER_VALUE_RE),
         ("item", _ITEM_LABEL, _ITEM_VALUE_RE),
     ):
         for kind, text in blocks:
-            if kind != wanted or label not in text or len(text) > min(budget, _INLINE_BLOCK_MAX_CHARS):
+            if kind != wanted or len(text) > _INLINE_BLOCK_MAX_CHARS:
                 continue
-            budget -= len(text)
-            lines = _inline_lines(text, env)
+            lines = _inline_lines(text, parser, env)
             if kind == "item" and len(lines) != 1:
                 continue
             for line in lines:
@@ -513,7 +512,7 @@ async def _await_claimable(
             # Keep the last guide we did get: its status is what the user is told.
             continue
         guide = text
-        status = _flow_status(guide)
+        status = await asyncio.to_thread(_flow_status, guide)
         if status in _CLAIMABLE_STATUSES:
             return guide, status
     logger.info(f"[narramessenger:{agent_id}] status wait ended after {reads} re-read(s): {ended}")
@@ -610,7 +609,7 @@ async def do_bind(db, agent_id: str, bind_command: str) -> dict[str, Any]:
                     "Bind token not found or expired (could not fetch the "
                     "setup guide). Re-copy the bind link from My Agents → Bind Agents.",
                 )
-            status = _flow_status(guide)
+            status = await asyncio.to_thread(_flow_status, guide)
 
             # Advance the session if it is not at the credential step yet.
             if status not in _CLAIMABLE_STATUSES:
@@ -647,7 +646,7 @@ async def do_bind(db, agent_id: str, bind_command: str) -> dict[str, Any]:
                 return _fail(
                     agent_id, "await-connection",
                     _not_claimable_message(status),
-                    _guide_shape(guide),
+                    await asyncio.to_thread(_guide_shape, guide),
                 )
 
             # One-time credential claim. The response carries every secret of

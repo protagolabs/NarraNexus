@@ -27,13 +27,14 @@ The banner may start any line of its paragraph, because Markdown joins it with a
 `_inline_lines` splits a block into lines of typed parts (text, bold, code) from the inline tokens, and
 `_field_value` matches those parts. Never join them back into a string: an escaped `\*\*` would then pass for
 bold. Comments are dropped, a code span is one part, and a line inside an HTML element, a link or emphasis is
-not a field. A tag that never closes encloses nothing, so void elements need no list. Link definitions from the
+not a field. An element that never closes encloses the rest of its block, except void
+elements (`_VOID_TAGS`) and self-closed tags. Two bold spans in a row stay two parts. Link definitions from the
 block pass go into the inline pass. An example read as
 `connected` would skip report-profile and spend the claim on a session that is not ready.
-`_guide_shape` takes its headings from the same blocks. The block pass skips inline parsing; only
-blocks that contain the label get it, within `_INLINE_BLOCK_MAX_CHARS` and `_INLINE_TOTAL_MAX_CHARS`, and a document over
-`_GUIDE_MAX_CHARS` reads as having no status, because the host is user-chosen and parsing runs on the
-event loop. markdown-it-py is declared in the root
+`_guide_shape` takes its headings from the same blocks. The host is user-chosen, so a block over
+`_INLINE_BLOCK_MAX_CHARS` is no status, a document over `_GUIDE_MAX_CHARS` has none, and both functions run
+in a thread, each call with its own parser. There is no total budget and no raw-text pre-filter: a budget let
+a long note hide the banner after it, and raw text can spell the label with entities. markdown-it-py is declared in the root
 `pyproject.toml` next to the other channel libraries.
 
 A connected session skips profile submission and must still claim and persist credentials before success.
@@ -233,7 +234,7 @@ DB. Here WE always pick Direct Matrix and always write the row.
 ## Gotchas
 
 - **The status label is the only thing still read from the markdown**
-  (`_FLOW_BANNER_RE`, `_STATUS_ITEM_RE`) — if NarraMessenger renames it, binds fail at
+  (`_flow_status`, `_field_value`) — if NarraMessenger renames it, binds fail at
   `await-connection` and the log's `_guide_shape` shows the new layout.
 - **The bind state machine may require human confirmation** on the
   NarraMessenger side before `waiting_connection`. If so, `do_bind` returns an
