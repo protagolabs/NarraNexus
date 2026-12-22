@@ -30,7 +30,8 @@ NETMIND_VARS = (
     "NARRANEXUS_ENABLE_POWER_LOGIN NETMIND_USE_SUBSCRIPTION_ENABLED "
     "NETMIND_AUTH_API_URL BILLING_API_BASE NETMIND_KEY_API_BASE "
     "NETMIND_INFERENCE_BASE VITE_ENABLE_POWER_LOGIN VITE_NETMIND_AUTH_API "
-    "VITE_NETMIND_ACCOUNTS_URL VITE_NETMIND_SYS_CODE VITE_NETMIND_REGISTER_URL"
+    "VITE_NETMIND_ACCOUNTS_URL VITE_NETMIND_SYS_CODE VITE_NETMIND_REGISTER_URL "
+    "VITE_POWER_RECAPTCHA_SITE_KEY VITE_POWER_RECAPTCHA_ORIGIN"
 ).split()
 
 
@@ -186,3 +187,11 @@ def test_prod_endpoints_agree_across_copies():
         m = re.search(rf"^#\s*{var}=(\S+)", example, re.M)
         assert m, f"{var} example missing from .env.example"
         assert m.group(1) == sh[key], var
+
+
+def test_captcha_settings_reach_frontend_pane():
+    for stage, prefix in [("dev", "dev-"), ("prod", "")]:
+        rc, env, _ = _resolve({"NEXUS_NETMIND_ENV": stage, "VITE_POWER_RECAPTCHA_SITE_KEY": "test-key"})
+        assert rc == 0
+        assert env["VITE_POWER_RECAPTCHA_SITE_KEY"] == "test-key"
+        assert env["VITE_POWER_RECAPTCHA_ORIGIN"] == f"https://{prefix}agent.narra.nexus"

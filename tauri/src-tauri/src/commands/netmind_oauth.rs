@@ -24,18 +24,20 @@
 //! (frontend polls it after starting OAuth) — mirroring the proven
 //! `consume_pending_deep_link` path, so delivery never depends on a live Tauri
 //! event listener (which needs `window.__TAURI__` and can silently no-op). A
-//! redundant `emit` is also sent for any future live listener; harmless.
+//! separate slot and window label per attempt keep stale results isolated.
 //!
 //! No capability changes: the child webview only navigates (never invokes a
-//! command or emits); buffering + emitting is Rust-privileged.
+//! command or emits); buffering is Rust-privileged.
 
-use tauri::{Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
+pub mod attempts;
+
+use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
 
 use crate::state::AppState;
 
-/// Label of the transient OAuth webview. Reused (closed + reopened) so repeated
-/// clicks never stack windows.
-const OAUTH_WINDOW_LABEL: &str = "netmind-oauth";
+fn label(id: &str) -> String {
+    format!("netmind-oauth-{id}")
+}
 
 /// Host of the sentinel URL the injected shim navigates to. Never resolves —
 /// `on_navigation` catches and cancels it. https (not a custom scheme) so it
@@ -67,51 +69,51 @@ const OPENER_SHIM: &str = r#"
 })();
 "#;
 
-/// Buffer the payload (URI-encoded or plain JSON — the frontend decodes both),
-/// fire a redundant live event, and close the OAuth window.
-fn deliver(app: &tauri::AppHandle, payload: String) {
-    {
-        // Bind the lock result explicitly: rustc 1.80+ tightened temporary-scope
-        // rules so `if let Ok(..) = state.pending.lock()` keeps the MutexGuard
-        // temporary alive past the `state` binding (E0597). Same pattern lib.rs
-        // uses for pending_deep_link.
-        let state = app.state::<AppState>();
-        let lock_result = state.pending_netmind_oauth.lock();
-        if let Ok(mut slot) = lock_result {
-            *slot = Some(payload.clone());
-        }
-    }
-    if let Err(e) = app.emit("netmind-oauth-callback", payload) {
-        log::warn!("emit netmind-oauth-callback failed: {e}");
-    }
-    if let Some(win) = app.get_webview_window(OAUTH_WINDOW_LABEL) {
+fn close(app: &tauri::AppHandle, id: &str) {
+    if let Some(win) = app.get_webview_window(&label(id)) {
         let _ = win.close();
     }
 }
 
-/// Open NetMind's OAuth page in a child webview and bridge its result back.
-/// Frontend calls this only in Tauri (the browser build keeps window.open).
-#[tauri::command]
-pub async fn open_netmind_oauth(app: tauri::AppHandle, url: String) -> Result<(), String> {
-    if let Some(existing) = app.get_webview_window(OAUTH_WINDOW_LABEL) {
-        let _ = existing.close();
+fn deliver(app: &tauri::AppHandle, id: &str, payload: String) {
+    let state = app.state::<AppState>();
+    if let Ok(mut slots) = state.pending_netmind_oauth.lock() {
+        slots.deliver(id, payload);
     }
-    // Clear any stale buffered result from a previous attempt. Explicit lock
-    // binding for the same rustc-1.80 temporary-scope reason as deliver().
-    {
-        let state = app.state::<AppState>();
-        let lock_result = state.pending_netmind_oauth.lock();
-        if let Ok(mut slot) = lock_result {
-            *slot = None;
-        }
-    }
+    close(app, id);
+}
 
+#[tauri::command]
+pub async fn cancel_netmind_oauth(app: tauri::AppHandle, attempt_id: String) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    state
+        .pending_netmind_oauth
+        .lock()
+        .map_err(|_| "OAuth state unavailable")?
+        .cancel(&attempt_id);
+    close(&app, &attempt_id);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn open_netmind_oauth(
+    app: tauri::AppHandle,
+    url: String,
+    attempt_id: String,
+) -> Result<(), String> {
     let parsed = url
         .parse()
         .map_err(|e| format!("invalid oauth url {url:?}: {e}"))?;
 
+    let state = app.state::<AppState>();
+    state
+        .pending_netmind_oauth
+        .lock()
+        .map_err(|_| "OAuth state unavailable")?
+        .open(&attempt_id)?;
+    let id = attempt_id.clone();
     let app_for_nav = app.clone();
-    WebviewWindowBuilder::new(&app, OAUTH_WINDOW_LABEL, WebviewUrl::External(parsed))
+    WebviewWindowBuilder::new(&app, label(&attempt_id), WebviewUrl::External(parsed))
         .title("Sign in with NetMind")
         .inner_size(600.0, 720.0)
         .focused(true)
@@ -121,7 +123,7 @@ pub async fn open_netmind_oauth(app: tauri::AppHandle, url: String) -> Result<()
             // encodeURIComponent(JSON.stringify({type,code,state})).
             if target.host_str() == Some(SENTINEL_HOST) {
                 let payload = target.fragment().unwrap_or("").to_string();
-                deliver(&app_for_nav, payload);
+                deliver(&app_for_nav, &id, payload);
                 return false; // cancel the sentinel navigation
             }
             // Path 2 (primary, opener-independent): the provider redirected back
@@ -139,15 +141,19 @@ pub async fn open_netmind_oauth(app: tauri::AppHandle, url: String) -> Result<()
             }
             if let (Some(code), Some(state)) = (code, state) {
                 let json =
-                    serde_json::json!({ "type": "auth", "code": code, "state": state })
-                        .to_string();
-                deliver(&app_for_nav, json);
+                    serde_json::json!({ "type": "auth", "code": code, "state": state }).to_string();
+                deliver(&app_for_nav, &id, json);
                 return false; // cancel — we exchange code/state ourselves
             }
             true
         })
         .build()
-        .map_err(|e| format!("failed to open oauth window: {e}"))?;
+        .map_err(|e| {
+            if let Ok(mut slots) = state.pending_netmind_oauth.lock() {
+                slots.cancel(&attempt_id);
+            }
+            format!("failed to open oauth window: {e}")
+        })?;
 
     Ok(())
 }
@@ -158,10 +164,11 @@ pub async fn open_netmind_oauth(app: tauri::AppHandle, url: String) -> Result<()
 #[tauri::command]
 pub async fn take_netmind_oauth_result(
     state: tauri::State<'_, AppState>,
+    attempt_id: String,
 ) -> Result<Option<String>, String> {
     let mut slot = state
         .pending_netmind_oauth
         .lock()
         .map_err(|e| format!("pending_netmind_oauth mutex poisoned: {e}"))?;
-    Ok(slot.take())
+    Ok(slot.take(&attempt_id))
 }

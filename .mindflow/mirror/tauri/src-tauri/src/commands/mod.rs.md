@@ -1,7 +1,11 @@
 ---
 code_file: tauri/src-tauri/src/commands/mod.rs
-last_verified: 2026-09-03
+last_verified: 2026-12-22
 ---
+
+## 2026-12-22 — Verification shortcuts
+
+Expose power_challenge for native verification menu commands.
 # mod.rs — Module declaration for the commands directory
 
 ## 2026-09-03（批 2d.2）— `pub mod plugin_scheme;`

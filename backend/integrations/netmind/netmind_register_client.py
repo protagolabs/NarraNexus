@@ -17,7 +17,7 @@ of the page's network tab.
 
 SECRET DISCIPLINE (spec, "注意事项"): the password and the verification code
 must never reach logs, metrics or error reports. Every log line here names the
-email only, and the exception types carry upstream *messages*, never the request
+email only, and the exception types carry fixed error categories, never the request
 body. Do not add a debug log of the payload — that is the whole reason this
 client wraps the HTTP call instead of callers doing it inline.
 """
@@ -35,7 +35,6 @@ _DEFAULT_TIMEOUT_S = 15.0
 # Fixed by the upstream contract; see the API doc. Named so a future reader does
 # not have to guess what a bare `1` or `2` meant.
 _CODE_TYPE_REGISTER = 1
-_CK_TYPE_REGISTER = 2
 
 # 2 = subscribe to the newsletter, 1 = do not. We send 1: the signup form asks
 # for three fields and a newsletter opt-in is not one of them, so subscribing
@@ -51,7 +50,7 @@ _SPECIAL_RE = re.compile(r"[^A-Za-z0-9]")
 class RegistrationError(Exception):
     """Upstream refused the request for a reason the USER can act on.
 
-    Carries the upstream message verbatim (e.g. "verification code error",
+    Carries a fixed message (e.g. "verification code error",
     "email already registered"); routes surface it as 400.
     """
 
@@ -110,7 +109,10 @@ class NetmindRegisterClient:
         )
         logger.info(f"[signup-funnel] verification code requested for {email}")
 
-    async def register(self, email: str, password: str, verify_code: str) -> None:
+    async def register(
+        self, email: str, password: str, verify_code: str,
+        *, recaptcha_token: str, recaptcha_key: str,
+    ) -> None:
         """Create the account. Raises on any refusal.
 
         Note what is NOT logged here.
@@ -121,7 +123,10 @@ class NetmindRegisterClient:
                 "email": email,
                 "password": password,
                 "verifyCode": verify_code,
-                "ckType": _CK_TYPE_REGISTER,
+                "ckType": 1,  # Power requires Enterprise verification.
+                "recaptchaToken": recaptcha_token,
+                "recaptchaKey": recaptcha_key,
+                "recaptchaAction": "register",
                 "subscribeFlag": _SUBSCRIBE_NO,
             },
             email=email,
@@ -148,41 +153,39 @@ class NetmindRegisterClient:
                         "netmind-language": "en",
                     },
                 )
-        except Exception as e:  # noqa: BLE001 — transport-level
-            # `e` here can only be an httpx transport error, which never
-            # contains the request body. Do not widen this to log `form`.
-            raise RegistrationUpstreamError(f"netmind {path} unreachable: {e!r}") from e
+        except httpx.HTTPError:
+            raise RegistrationUpstreamError(f"netmind {path} unreachable") from None
 
-        if resp.status_code >= 500:
-            # A response body never contains the request form, so a short
-            # snippet is safe — and it is the difference between "500" and
-            # an actionable post-mortem (2026-08-01: signup 400x17 with no
-            # record of what upstream actually said).
-            snippet = resp.text[:200].replace("\n", " ")
-            logger.warning(
-                f"[signup-funnel] upstream 5xx path={path} status={resp.status_code} "
-                f"email={email} body={snippet!r}"
-            )
-            raise RegistrationUpstreamError(f"netmind {path} -> {resp.status_code}")
+        status = resp.status_code
+        if status >= 500 or status in (408, 429) or resp.is_redirect:
+            logger.warning(f"[signup-funnel] upstream unavailable path={path} status={status}")
+            raise RegistrationUpstreamError(f"netmind {path} -> {status}")
         try:
             payload = resp.json()
-        except Exception as e:  # noqa: BLE001
-            snippet = resp.text[:200].replace("\n", " ")
-            logger.warning(
-                f"[signup-funnel] upstream non-JSON path={path} "
-                f"status={resp.status_code} email={email} body={snippet!r}"
-            )
-            raise RegistrationUpstreamError(f"netmind {path} returned non-JSON") from e
-
-        # NetMind answers 200 + {success:false, msg} for user-fixable refusals
-        # (bad code, duplicate email), so status alone is not the verdict.
-        if payload.get("success") is False or resp.status_code >= 400:
-            msg = (payload.get("msg") or "").strip()
-            # The one log line that buckets a 400 storm: upstream's own msg
-            # (their error string — never the form, per the module discipline).
+        except ValueError:
+            raise RegistrationUpstreamError(f"netmind {path} returned non-JSON") from None
+        if not isinstance(payload, dict) or (
+            not isinstance(payload.get("success"), bool) and "errcode" not in payload
+        ):
+            raise RegistrationUpstreamError(f"netmind {path} invalid envelope")
+        code = payload.get("errcode", 0)
+        if payload.get("success") is False or str(code) != "0":
+            # Never forward upstream prose, even partially. Errors can contain
+            # escaped or truncated copies of the original form.
+            reason = str(payload.get("msg", "")).lower()
+            if "captcha" in reason or "human verification" in reason:
+                message = "Human verification failed. Please try again."
+            elif "verification code" in reason or "verify code" in reason:
+                message = "Email verification code error. Please try again."
+            elif "already registered" in reason:
+                message = "Email already registered."
+            else:
+                message = "Registration failed. Please try again."
             logger.warning(
                 f"[signup-funnel] upstream refusal path={path} "
-                f"status={resp.status_code} email={email} msg={msg[:120]!r}"
+                f"status={status} email={email} category={message}"
             )
-            raise RegistrationError(msg or "Registration failed. Please try again.")
+            raise RegistrationError(message)
+        if not resp.is_success:
+            raise RegistrationUpstreamError(f"netmind {path} -> {status}")
         return payload.get("data") or {}

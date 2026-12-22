@@ -2507,6 +2507,7 @@
     "retry": "Réessayer"
   },
   "common": {
+    "retry": "Réessayer",
     "close": "Fermer",
     "cancel": "Annuler",
     "save": "Enregistrer",

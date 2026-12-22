@@ -2507,6 +2507,7 @@
     "retry": "Tentar novamente"
   },
   "common": {
+    "retry": "Tentar novamente",
     "close": "Fechar",
     "cancel": "Cancelar",
     "save": "Salvar",

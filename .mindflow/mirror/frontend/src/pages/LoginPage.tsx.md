@@ -1,8 +1,22 @@
 ---
 code_file: frontend/src/pages/LoginPage.tsx
-last_verified: 2026-10-30
+last_verified: 2026-12-22
 stub: false
 ---
+
+## 2026-12-22 — Power authentication
+
+Prevent the default Enter action on Power submit so it cannot activate the newly focused cancel button. The verification hook owns the modal.
+
+## 2026-12-22 — Power verification review
+
+Changing tabs, signing up or opening password recovery invalidates the previous OAuth callback. The cancel action remains below the challenge frame.
+
+## 2026-12-22 — Power reCAPTCHA Enterprise
+
+验证提示复用通用操作译文，避免在首屏加载额外的登录专属文案。
+
+回车和点击共享邮箱格式校验与验证流程。验证期间允许取消，避免切换到其他登录方式。注册成功后将表单转到登录页，便于自动登录验证失败后重试。
 
 ## 2026-10-30 — 登录后默认选中改用 `pickDefaultAgent`
 

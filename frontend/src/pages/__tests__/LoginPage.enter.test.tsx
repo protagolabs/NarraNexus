@@ -52,7 +52,7 @@ test('pressing Enter in the Power form submits when email + password are present
   render(<MemoryRouter><LoginPage /></MemoryRouter>);
   fireEvent.change(screen.getByLabelText(/email/i), { target: { value: 'a@b.com' } });
   fireEvent.change(screen.getByLabelText(/password/i), { target: { value: 'secret' } });
-  fireEvent.keyDown(screen.getByLabelText(/password/i), { key: 'Enter' });
+  expect(fireEvent.keyDown(screen.getByLabelText(/password/i), { key: 'Enter' })).toBe(false);
   expect(emailLogin).toHaveBeenCalledWith('a@b.com', 'secret');
 });
 

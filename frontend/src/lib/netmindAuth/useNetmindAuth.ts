@@ -5,16 +5,17 @@
  * bandType binding — all converge on `api.netmindLogin(loginToken)` which
  * trades the NetMind loginToken for our own JWT. The caller's onSuccess
  * receives the backend response AND the raw loginToken (to stash for
- * Phase 2/3). reCAPTCHA is intentionally absent: ckType=2 skips it.
+ * Phase 2/3).
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { usePowerCaptcha } from './usePowerCaptcha';
 import i18n from '@/i18n';
 import { api } from '@/lib/api';
 import type { NetmindLoginResponse } from '@/types/api';
 import { NetmindApiError, netmindPost } from './request';
 import { baseRequestParams } from './constants';
 import { getNetmindConfig } from '@/lib/runtimeConfig';
-import { isTauri, openNetmindOAuth, takeNetmindOAuthResult } from '@/lib/tauri';
+import { isTauri, invokeTauri } from '@/lib/tauri';
 import { encryptPassword, generateRandomString } from './crypto';
 import type { AuthBindInfo, NetmindUser } from './types';
 
@@ -65,6 +66,7 @@ export function useNetmindAuth({ source, onSuccess }: Options = {}) {
     ((code: string, state: string) => Promise<void>) | null
   >(null);
   // Guards the desktop OAuth poll interval so a second click doesn't stack loops.
+  const attemptRef = useRef<string | null>(null);
   const oauthPollRef = useRef<number | null>(null);
   // The browser popup this page opened; the only window whose `auth` message counts.
   const oauthPopupRef = useRef<Window | null>(null);
@@ -77,60 +79,66 @@ export function useNetmindAuth({ source, onSuccess }: Options = {}) {
     [source, onSuccess],
   );
 
+  const { verify } = usePowerCaptcha('login');
+  const signingIn = useRef(false);
+  const abandonOAuth = useCallback(() => {
+    oauthPopupRef.current = null;
+    const id = attemptRef.current;
+    attemptRef.current = null;
+    if (id) void invokeTauri('cancel_netmind_oauth', { attemptId: id }).catch(() => {});
+    if (oauthPollRef.current !== null) window.clearInterval(oauthPollRef.current);
+    oauthPollRef.current = null;
+  }, []);
+
   const emailLogin = useCallback(
     async (email: string, password: string) => {
+      if (signingIn.current || bindInfo) return;
+      signingIn.current = true;
+      abandonOAuth();
       setLoading(true);
       setError('');
-      // Two try blocks on purpose: only the FIRST call goes browser->NetMind
-      // directly, i.e. is invisible to our server and needs the report. The
-      // exchange afterwards hits our own backend, which already logs its
-      // failures as [login-funnel] — reporting it here too would double-count
-      // it under the wrong label.
-      let loginToken = '';
+      let stage: 'verification' | 'credentials' | 'exchange' = 'verification';
       try {
+        const proof = await verify();
+        if (!proof) return; // cancelled
+        stage = 'credentials';
         const signStr = generateRandomString();
         const data = await netmindPost<NetmindLoginPayload>('/user/emailLogin', {
           ...baseRequestParams(),
           email,
           password: encryptPassword(password, signStr),
           signStr,
-          ckType: 2,
+          ...proof,
+          ckType: 1, // Power requires Enterprise verification.
         });
-        // "success but no token" is a protocol break, not a credential
-        // rejection — a bare Error routes it to connectionFailed ("try again"),
-        // NOT invalidCredentials (which would send the user to change a password
-        // that was never wrong, straight into the reset dead-loop).
-        if (!data.loginToken) throw new Error('Login failed');
-        loginToken = data.loginToken;
+        if (!data?.loginToken) throw new Error('Missing login token');
+        stage = 'exchange';
+        await exchange(data.loginToken);
       } catch (e) {
-        const message = e instanceof Error ? e.message : 'Login failed';
-        // A real upstream rejection (NetmindApiError) → one generic credential
-        // message, so NetMind's distinct "user not found" vs "wrong password"
-        // text can't enumerate registered emails. A transport failure (offline
-        // / DNS / a 502 gateway page) is NOT the user's password being wrong —
-        // show connectionFailed so an outage doesn't read as "you typed it
-        // wrong". The real message always goes to the funnel for diagnosis.
-        setError(
-          e instanceof NetmindApiError
-            ? i18n.t('pages.login.invalidCredentials')
-            : i18n.t('pages.login.connectionFailed'),
-        );
-        api.reportAuthFunnel('netmind_email_login_failed', email, message);
-        setLoading(false);
-        return;
-      }
-      try {
-        await exchange(loginToken);
-      } catch (e) {
-        setError(e instanceof Error ? e.message : 'Login failed');
+        if (stage === 'exchange') {
+          setError(e instanceof Error ? e.message : 'Login failed');
+          return;
+        }
+        const rejected = e instanceof NetmindApiError;
+        const captcha = stage === 'verification' ||
+          (rejected && /captcha|human verification/i.test(e.message));
+        const category = captcha ? 'verification_failed' : rejected ? 'credentials_rejected' : 'connection_failed';
+        setError(captcha ? `reCAPTCHA — ${i18n.t('common.retry')}` :
+          i18n.t(rejected ? 'pages.login.invalidCredentials' : 'pages.login.connectionFailed'));
+        // Only allowlisted categories leave the browser. An upstream message
+        // can contain an escaped or partial copy of a password or proof.
+        api.reportAuthFunnel('netmind_email_login_failed', email, category);
       } finally {
+        signingIn.current = false;
         setLoading(false);
       }
     },
-    [exchange],
+    [abandonOAuth, bindInfo, exchange, verify],
   );
 
   const startOAuth = useCallback((type: OAuthType) => {
+    if (signingIn.current) return;
+    abandonOAuth();
     const { accountsUrl, authApi } = getNetmindConfig();
     sessionStorage.setItem('nm-oauth-type', type);
     const url = `${accountsUrl}/auth.html?authApi=${authApi}/user/loginMsg/${type}`;
@@ -143,31 +151,51 @@ export function useNetmindAuth({ source, onSuccess }: Options = {}) {
     // Desktop: the Rust bridge opens auth.html in a child webview and buffers
     // the {code,state} result. Poll for it (delivery that doesn't depend on a
     // live Tauri event listener). Stop on first result or after ~3 min.
-    void openNetmindOAuth(url);
-    if (oauthPollRef.current !== null) {
-      window.clearInterval(oauthPollRef.current);
+    // macOS 12.0 WKWebView provides getRandomValues but lacks randomUUID.
+    let id: string;
+    try {
+      const bytes = crypto.getRandomValues(new Uint8Array(16));
+      bytes[6] = (bytes[6] & 15) | 64;
+      bytes[8] = (bytes[8] & 63) | 128;
+      id = Array.from(bytes, (b, i) =>
+        ([4, 6, 8, 10].includes(i) ? '-' : '') + b.toString(16).padStart(2, '0'),
+      ).join('');
+    } catch {
+      setError(i18n.t('pages.login.connectionFailed'));
+      return;
     }
+    attemptRef.current = id;
+    void invokeTauri('open_netmind_oauth', { url, attemptId: id }).then(() => {
+      // Cancellation may have arrived before native window creation.
+      if (attemptRef.current !== id) void invokeTauri('cancel_netmind_oauth', { attemptId: id }).catch(() => {});
+    }).catch(() => {
+      if (attemptRef.current !== id) return;
+      abandonOAuth();
+      setError(i18n.t('pages.login.connectionFailed'));
+    });
     let elapsed = 0;
     const iv = window.setInterval(async () => {
       elapsed += 800;
-      const raw = await takeNetmindOAuthResult();
+      const raw = await invokeTauri<string | null>('take_netmind_oauth_result', { attemptId: id }).catch(() => null);
+      if (oauthPollRef.current !== iv || attemptRef.current !== id) return;
       if (raw) {
-        window.clearInterval(iv);
-        oauthPollRef.current = null;
+        abandonOAuth();
         const msg = decodeOAuthPayload(raw);
         if (msg?.type === 'auth' && msg.code && msg.state) {
           void handleAuthCallbackRef.current?.(msg.code, msg.state);
         }
       } else if (elapsed >= 180000) {
-        window.clearInterval(iv);
-        oauthPollRef.current = null;
+        abandonOAuth();
       }
     }, 800);
     oauthPollRef.current = iv;
-  }, []);
+  }, [abandonOAuth]);
 
   const handleAuthCallback = useCallback(
     async (code: string, state: string) => {
+      if (signingIn.current || bindInfo) return;
+      signingIn.current = true;
+      abandonOAuth();
       setLoading(true);
       setError('');
       try {
@@ -191,24 +219,24 @@ export function useNetmindAuth({ source, onSuccess }: Options = {}) {
           setBindInfo(data as AuthBindInfo);
         }
       } catch (e) {
-        const message = e instanceof Error ? e.message : 'OAuth failed';
-        // Transport failure → connectionFailed (not bare "Failed to fetch");
-        // an upstream OAuth rejection keeps its message. Report either way.
-        setError(e instanceof NetmindApiError ? message : i18n.t('pages.login.connectionFailed'));
+        const message = e instanceof NetmindApiError ? 'request_rejected' : 'connection_failed';
+        setError(i18n.t(e instanceof NetmindApiError ? 'pages.login.loginFailed' : 'pages.login.connectionFailed'));
         // Direct browser->NetMind call — report or the server never sees it.
         api.reportAuthFunnel('netmind_oauth_failed', undefined, message);
       } finally {
+        signingIn.current = false;
         setLoading(false);
       }
     },
-    [exchange],
+    [abandonOAuth, bindInfo, exchange],
   );
   // Keep the ref current so the desktop poll loop always calls the latest.
   handleAuthCallbackRef.current = handleAuthCallback;
 
   const submitBind = useCallback(
     async (extra: { email?: string; verifyCode?: string } = {}) => {
-      if (!bindInfo) return;
+      if (!bindInfo || signingIn.current) return;
+      signingIn.current = true;
       setLoading(true);
       setError('');
       try {
@@ -229,10 +257,9 @@ export function useNetmindAuth({ source, onSuccess }: Options = {}) {
         setBindInfo(null);
         await exchange(data.loginToken);
       } catch (e) {
-        // Upstream rejection (wrong verify code) is actionable — keep it;
-        // transport failure → connectionFailed.
-        setError(e instanceof NetmindApiError ? e.message : i18n.t('pages.login.connectionFailed'));
+        setError(i18n.t(e instanceof NetmindApiError ? 'pages.login.loginFailed' : 'pages.login.connectionFailed'));
       } finally {
+        signingIn.current = false;
         setLoading(false);
       }
     },
@@ -252,7 +279,7 @@ export function useNetmindAuth({ source, onSuccess }: Options = {}) {
       await netmindPost('/register/sendCode', { ...baseRequestParams(), email, type: 2 });
       return true;
     } catch (e) {
-      const message = e instanceof Error ? e.message : 'Failed to send code';
+      const message = e instanceof NetmindApiError ? 'request_rejected' : 'connection_failed';
       api.reportAuthFunnel('netmind_reset_code_failed', email, message);
       // Anti-enumeration: masking the TEXT isn't enough — whether the UI
       // advances to the code-entry step is itself a clean registered/not signal.
@@ -288,8 +315,8 @@ export function useNetmindAuth({ source, onSuccess }: Options = {}) {
         // "email not registered". Both map to the SAME actionable generic —
         // echoing "email not registered" verbatim would re-open enumeration,
         // and a bad code is fixed the same way ("request a new one"). Transport
-        // → connectionFailed. Real reason → funnel (this step's only trace).
-        const message = e instanceof Error ? e.message : 'Failed to reset password';
+        // → connectionFailed. Safe category → funnel (this step's only trace).
+        const message = e instanceof NetmindApiError ? 'request_rejected' : 'connection_failed';
         setError(
           i18n.t(
             e instanceof NetmindApiError
@@ -327,15 +354,13 @@ export function useNetmindAuth({ source, onSuccess }: Options = {}) {
     window.addEventListener('message', onMessage);
     return () => {
       window.removeEventListener('message', onMessage);
-      if (oauthPollRef.current !== null) {
-        window.clearInterval(oauthPollRef.current);
-        oauthPollRef.current = null;
-      }
     };
   }, [handleAuthCallback]);
 
+  useEffect(() => abandonOAuth, [abandonOAuth]);
+
   return {
-    loading, error, bindInfo,
+    loading, error, bindInfo, abandonOAuth,
     emailLogin, startOAuth, handleAuthCallback, submitBind, closeBind,
     sendResetCode, resetPassword,
   };

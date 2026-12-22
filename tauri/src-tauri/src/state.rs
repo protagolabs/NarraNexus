@@ -417,7 +417,7 @@ pub struct AppState {
     /// OAuth, so delivery never depends on a live Tauri event listener (which
     /// requires `window.__TAURI__` and can silently no-op). See
     /// `commands::netmind_oauth`.
-    pub pending_netmind_oauth: Arc<StdMutex<Option<String>>>,
+    pub pending_netmind_oauth: Arc<StdMutex<crate::commands::netmind_oauth::attempts::Attempts>>,
     /// Single source of truth for the auto-updater state machine. All three
     /// entry points (startup auto-check, tray "Check for Updates…", Settings
     /// page button) mutate this same field; the UI surfaces (global banner,
@@ -447,7 +447,7 @@ impl Default for AppState {
             tray_handle: Arc::new(StdMutex::new(None)),
             claude_login_pid: Arc::new(StdMutex::new(None)),
             pending_deep_link: Arc::new(StdMutex::new(None)),
-            pending_netmind_oauth: Arc::new(StdMutex::new(None)),
+            pending_netmind_oauth: Default::default(),
             updater_state: Arc::new(StdMutex::new(
                 crate::commands::updater::UpdaterState::Idle,
             )),

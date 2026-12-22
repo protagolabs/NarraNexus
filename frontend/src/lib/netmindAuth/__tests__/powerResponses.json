@@ -1,0 +1,19 @@
+[
+  {"status":404,"body":{"success":true},"outcome":"unavailable"},
+  {"status":400,"body":{"errcode":0},"outcome":"unavailable"},
+  {"status":400,"body":{"errcode":"0"},"outcome":"unavailable"},
+  {"status":400,"body":{"success":false},"outcome":"rejected"},
+  {"status":408,"body":{"success":false},"outcome":"unavailable"},
+  {"status":200,"body":{"success":true},"outcome":"ok"},
+  {"status":200,"body":{"errcode":"0"},"outcome":"ok"},
+  {"status":200,"body":{"errcode":0},"outcome":"ok"},
+  {"status":200,"body":{"errcode":null},"outcome":"rejected"},
+  {"status":200,"body":{"errcode":4,"msg":"reCAPTCHA invalid"},"outcome":"rejected"},
+  {"status":200,"body":{"success":false,"errcode":0},"outcome":"rejected"},
+  {"status":429,"body":{"success":false},"outcome":"unavailable"},
+  {"status":502,"body":{"errcode":3},"outcome":"unavailable"},
+  {"status":503,"body":"not JSON","outcome":"unavailable"},
+  {"status":200,"body":{},"outcome":"unavailable"},
+  {"status":200,"body":[],"outcome":"unavailable"},
+  {"status":400,"body":{},"outcome":"unavailable"}
+]
