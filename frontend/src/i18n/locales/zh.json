@@ -1689,8 +1689,6 @@
       "forgotResetIntro": "我们会向你的 NetMind 账号邮箱发送验证码。",
       "forgotCodeSentHint": "如果该邮箱已注册，我们已发送验证码。",
       "useDifferentEmail": "换个邮箱",
-      "captchaFailed": "人机验证未完成，请重新提交以重试。",
-      "cancelCaptcha": "取消验证",
       "connectionFailed": "连接失败，请重试。",
       "resetPasswordDone": "密码已更新",
       "resetPasswordDoneBody": "现在可以用新密码登录了。",
@@ -3025,6 +3023,7 @@
     "agentCount_one": "{{count}} 个智能体"
   },
   "common": {
+    "retry": "重试",
     "close": "Close",
     "cancel": "取消",
     "save": "保存",

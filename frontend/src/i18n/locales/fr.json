@@ -1328,8 +1328,6 @@
       "forgotResetIntro": "Nous enverrons un code de vérification à l'e-mail de votre compte NetMind.",
       "forgotCodeSentHint": "Si un compte existe pour cet e-mail, nous avons envoyé un code de vérification.",
       "useDifferentEmail": "Utiliser un autre e-mail",
-      "captchaFailed": "Vérification incomplète. Veuillez réessayer.",
-      "cancelCaptcha": "Annuler la vérification",
       "connectionFailed": "Échec de la connexion. Veuillez réessayer.",
       "resetPasswordDone": "Mot de passe mis à jour",
       "resetPasswordDoneBody": "Vous pouvez maintenant vous connecter avec votre nouveau mot de passe.",
@@ -2510,6 +2508,7 @@
     "livePreview": "Aperçu en direct"
   },
   "common": {
+    "retry": "Réessayer",
     "close": "Fermer",
     "cancel": "Annuler",
     "save": "Enregistrer",

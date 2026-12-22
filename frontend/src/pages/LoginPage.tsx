@@ -331,7 +331,7 @@ export function LoginPage() {
       </div>
 
       {netmind.checking && (
-        <button type="button" onClick={netmind.cancel}>{t('pages.login.cancelCaptcha')}</button>
+        <button type="button" onClick={netmind.cancel}>reCAPTCHA · {t('common.cancel')}</button>
       )}
       {(netmind.error || error) && (
         <p

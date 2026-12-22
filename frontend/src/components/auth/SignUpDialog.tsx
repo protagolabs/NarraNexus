@@ -139,7 +139,7 @@ export function SignUpDialog({ onClose, onRegistered }: Props) {
     try {
       const proof = await verify();
       if (!proof) {
-        setError(t('pages.login.captchaFailed'));
+        setError(`reCAPTCHA — ${t('common.retry')}`);
         return;
       }
       const res = await api.signup(email.trim().toLowerCase(), password, code.trim(), proof);
@@ -317,7 +317,7 @@ export function SignUpDialog({ onClose, onRegistered }: Props) {
           {submitting ? t('pages.signup.creating') : t('pages.signup.submit')}
         </Button>
         {checking && (
-          <button type="button" onClick={cancel}>{t('pages.login.cancelCaptcha')}</button>
+          <button type="button" onClick={cancel}>reCAPTCHA · {t('common.cancel')}</button>
         )}
 
         <p className="text-center text-xs" style={{ color: 'var(--nm-ink50)' }}>

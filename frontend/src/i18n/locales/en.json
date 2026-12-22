@@ -1689,8 +1689,6 @@
       "forgotResetIntro": "We'll email a verification code to your NetMind account.",
       "forgotCodeSentHint": "If an account exists for that email, we've sent a verification code.",
       "useDifferentEmail": "Use a different email",
-      "captchaFailed": "Verification incomplete. Submit again to retry.",
-      "cancelCaptcha": "Cancel verification",
       "connectionFailed": "Connection failed. Please try again.",
       "resetPasswordDone": "Password updated",
       "resetPasswordDoneBody": "You can now sign in with your new password.",
@@ -3025,6 +3023,7 @@
     "agentCount_one": "{{count}} agent"
   },
   "common": {
+    "retry": "Retry",
     "close": "Close",
     "cancel": "Cancel",
     "save": "Save",

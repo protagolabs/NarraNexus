@@ -6,6 +6,8 @@ stub: false
 
 ## 2026-12-22 — Power reCAPTCHA Enterprise
 
+验证提示复用通用操作译文，避免在首屏加载额外的登录专属文案。
+
 邮箱登录和注册后自动登录都先申请独立的 login 凭证。等待期间阻止重复提交，验证失败时保留输入并提示重试。
 
 ## 2026-10-30 — OAuth postMessage 校验来源

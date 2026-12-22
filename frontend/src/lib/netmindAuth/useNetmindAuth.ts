@@ -90,7 +90,7 @@ export function useNetmindAuth({ source, onSuccess }: Options = {}) {
       if (!proof) {
         signingIn.current = false;
         setLoading(false);
-        setError(i18n.t('pages.login.captchaFailed'));
+        setError(`reCAPTCHA — ${i18n.t('common.retry')}`);
         return;
       }
       // Two try blocks on purpose: only the FIRST call goes browser->NetMind
@@ -124,7 +124,7 @@ export function useNetmindAuth({ source, onSuccess }: Options = {}) {
         // wrong". The real message always goes to the funnel for diagnosis.
         const captchaFailure = /captcha|human verification|人机验证/i.test(message);
         setError(
-          captchaFailure ? i18n.t('pages.login.captchaFailed') :
+          captchaFailure ? `reCAPTCHA — ${i18n.t('common.retry')}` :
           e instanceof NetmindApiError
             ? i18n.t('pages.login.invalidCredentials')
             : i18n.t('pages.login.connectionFailed'),

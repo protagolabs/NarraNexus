@@ -89,7 +89,7 @@ test('captcha refusal prompts retry and redacts an echoed proof', async () => {
   netmindPost.mockRejectedValue(new NetmindApiError('reCAPTCHA failed: proof'));
   const { result } = renderHook(() => useNetmindAuth());
   await act(async () => { await result.current.emailLogin('a@b.com', 'pw'); });
-  expect(result.current.error).toMatch(/captchaFailed|verification incomplete/i);
+  expect(result.current.error).toMatch(/reCAPTCHA — (common.retry|retry)/i);
   expect(reportAuthFunnel).toHaveBeenCalledWith(
     'netmind_email_login_failed', 'a@b.com', 'reCAPTCHA failed: [redacted]',
   );
