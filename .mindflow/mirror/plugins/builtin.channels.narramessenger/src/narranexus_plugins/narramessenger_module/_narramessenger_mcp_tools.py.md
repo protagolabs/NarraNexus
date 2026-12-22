@@ -202,35 +202,33 @@ in the room".
 ## Why it exists
 
 The agent-callable MCP tools for NarraMessenger. Registered on the module's
-FastMCP server (port 7833) via `register_narramessenger_mcp_tools`.
+FastMCP server (mounted on the shared MCP host, no port of its own) via `register_narramessenger_mcp_tools`.
 
 ## Tools
 
-- **`narra_reply(agent_id, invocation_id, text)`** — the REPLY path for an
-  inbound message. Calls `/invocations/{id}/reply`, which delivers AND closes
-  the invocation (so the platform does NOT fire the 15-min timeout). The
-  `invocation_id` comes from the turn's identity block (threaded by
-  `build_extra_data` from the poll payload).
-- **`narra_send(agent_id, room_id, text)`** — PROACTIVE send via `/chat/send`
-  (no invocation to close, no time limit). For agent-initiated messages (Jobs,
-  follow-ups) — NOT for replying to a message you were invoked on.
-- **`narra_bind(agent_id, bind_command)`** — bind from a pasted bind link;
-  delegates to `_narramessenger_service.do_bind` (Gateway bind + write row).
-- **`narra_status(agent_id)`** — sanitised binding view (no token) + live
-  `/status` check.
+- **`narra_reply(agent_id, text)`** — reply to the inbound message. A marker: it only checks that the text
+  is not empty; `MatrixTrigger` delivers the text to the originating room.
+- **`speak(agent_id, text)`** — the reply on a real-time voice call. Also a marker; the trigger's voice
+  bridge consumes the streamed arguments and delivers them.
+- **`narra_send(agent_id, room_id, text)`** — proactive text, sent here through `matrix_room_send`.
+- **`narra_send_media(agent_id, room_id, file_path, caption="")`** — sends a file from the agent's
+  workspace through `send_media_impl`.
+- **`narra_bind(agent_id, bind_command="")`** — without a bind command it returns the setup guide and binds
+  nothing. With one it calls `ChannelCredentialStore.bind`.
+- **`narra_cli(agent_id, command)`** — narra-cli passthrough for rooms, history, attachments, speech,
+  explore and status. `sanitize_command` checks the command before `run_narra_cli` starts it.
+- **`narra_guide(agent_id)`** — returns the bundled narra-cli command reference.
 
 ## Design decisions
 
-- Credential is fetched via `XYZBaseModule.get_mcp_db_client()` (the dev MCP
-  server is multi-tenant; agent_id is a tool argument, not verified here —
-  same model as telegram/slack).
-- **reply vs send split (2026-06-18)**: replies MUST close the invocation, so
-  they go through `narra_reply`→`/reply`; proactive messages have no invocation
-  and go through `narra_send`→`/chat/send`. Using `/chat/send` for a reply was
-  the cause of the 15-min "agent did not reply" timeout.
+- **No direct DB access.** Credentials, the agent's owner and the bind go through
+  `get_channel_credential_store()`: direct locally, over the backend's owner-gated routes in the cloud.
+- **Reply and proactive send are separate tools.** The trigger owns reply delivery, which is why
+  `narra_reply` takes no room id. A turn the trigger does not run (a job, the owner's web chat, a managed
+  turn) has to use `narra_send`.
+- **Binding status is a `narra_cli("status")` query**, not a tool of its own.
 
 ## Gotchas
 
-- Tool names are load-bearing: the trigger's `extract_output` and the
-  MessageSourceRegistry handler both match on `"narra_reply"` / `"narra_send"`.
-  Renaming requires updating both.
+- Renaming a reply tool means updating `reply_tools` in `descriptor.py`, the extractor
+  `_extract_narramessenger_reply` and the tool-name tuples in `narramessenger_module.py`, and the trigger.
