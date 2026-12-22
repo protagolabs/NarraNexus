@@ -94,6 +94,12 @@
       "cache_read_per_1m": 0.016
     },
     {
+      "id": "Qwen/Qwen4-Max",
+      "input_per_1m": 1.5,
+      "output_per_1m": 4.5,
+      "cache_read_per_1m": 0.075
+    },
+    {
       "id": "XiaomiMiMo/MiMo-V2.5",
       "input_per_1m": 0.14,
       "output_per_1m": 0.28,
@@ -230,6 +236,12 @@
       "cache_read_per_1m": 0.006
     },
     {
+      "id": "doubao/seed-2.0-pro",
+      "input_per_1m": 0.5,
+      "output_per_1m": 3.0,
+      "cache_read_per_1m": 0.1
+    },
+    {
       "id": "google/gemini-2.5-flash",
       "input_per_1m": 0.3,
       "output_per_1m": 2.5,
@@ -290,6 +302,30 @@
       "cache_read_per_1m": 0.075
     },
     {
+      "id": "google/gemini-4-argon",
+      "input_per_1m": 4.0,
+      "output_per_1m": 20.0,
+      "cache_read_per_1m": 0.2
+    },
+    {
+      "id": "google/gemini-4-carbon",
+      "input_per_1m": 4.0,
+      "output_per_1m": 20.0,
+      "cache_read_per_1m": 0.2
+    },
+    {
+      "id": "google/gemini-4-hydrogen",
+      "input_per_1m": 1.5,
+      "output_per_1m": 7.5,
+      "cache_read_per_1m": 0.075
+    },
+    {
+      "id": "google/gemini-4-neon",
+      "input_per_1m": 3.0,
+      "output_per_1m": 15.0,
+      "cache_read_per_1m": 0.15
+    },
+    {
       "id": "minimax/minimax-m2.5",
       "input_per_1m": 0.3,
       "output_per_1m": 1.2,
@@ -308,6 +344,18 @@
       "cache_read_per_1m": 0.06
     },
     {
+      "id": "minimax/minimax-m3.1-flash",
+      "input_per_1m": 0.15,
+      "output_per_1m": 0.6,
+      "cache_read_per_1m": 0.015
+    },
+    {
+      "id": "minimax/minimax-m4",
+      "input_per_1m": 0.8,
+      "output_per_1m": 3.1,
+      "cache_read_per_1m": 0.05
+    },
+    {
       "id": "moonshotai/Kimi-K2.5",
       "input_per_1m": 0.548,
       "output_per_1m": 2.877,
@@ -324,6 +372,18 @@
       "input_per_1m": 3.0,
       "output_per_1m": 15.0,
       "cache_read_per_1m": 0.3
+    },
+    {
+      "id": "moonshotai/Kimi-K3.1-Pro",
+      "input_per_1m": 2.0,
+      "output_per_1m": 10.0,
+      "cache_read_per_1m": 0.2
+    },
+    {
+      "id": "moonshotai/Kimi-K3.1-Pro-Highspeed",
+      "input_per_1m": 4.0,
+      "output_per_1m": 20.0,
+      "cache_read_per_1m": 0.2
     },
     {
       "id": "netmind/smart-model-claude-based",
@@ -464,10 +524,46 @@
       "cache_read_per_1m": 0.1
     },
     {
+      "id": "openai/gpt-6.1-terra",
+      "input_per_1m": 1.0,
+      "output_per_1m": 5.0,
+      "cache_read_per_1m": 0.05
+    },
+    {
+      "id": "openai/gpt-6.2-astra",
+      "input_per_1m": 8.0,
+      "output_per_1m": 40.0,
+      "cache_read_per_1m": 0.4
+    },
+    {
+      "id": "openai/gpt-6.2-sol",
+      "input_per_1m": 2.0,
+      "output_per_1m": 10.0,
+      "cache_read_per_1m": 0.1
+    },
+    {
+      "id": "openai/gpt-6.3-astra",
+      "input_per_1m": 8.0,
+      "output_per_1m": 40.0,
+      "cache_read_per_1m": 0.4
+    },
+    {
       "id": "tencent/hy3",
       "input_per_1m": 0.14,
       "output_per_1m": 0.58,
       "cache_read_per_1m": 0.05
+    },
+    {
+      "id": "tencent/hy4",
+      "input_per_1m": 0.484,
+      "output_per_1m": 1.45,
+      "cache_read_per_1m": 0.0244
+    },
+    {
+      "id": "tencent/hy4-flash",
+      "input_per_1m": 0.0812,
+      "output_per_1m": 0.325,
+      "cache_read_per_1m": 0.00348
     },
     {
       "id": "tencent/hy4-preview",

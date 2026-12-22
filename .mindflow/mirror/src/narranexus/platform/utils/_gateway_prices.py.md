@@ -1,6 +1,6 @@
 ---
 code_file: src/narranexus/platform/utils/_gateway_prices.py
-last_verified: 2026-12-03
+last_verified: 2026-12-22
 stub: false
 ---
 
@@ -21,3 +21,7 @@ stub: false
 deploy 侧的漂移检查不在这里做。
 
 不 import litellm（静态测试守着）。
+
+## 2026-12-22 — Gateway catalogue update
+
+Regenerated from deploy PR #99. The 106 entries include GPT-6.3 Astra and 15 other additions that passed both protocol probes. Existing rates are unchanged. Multi-tier models use the gateway's first price tier, so this fallback is an estimate for longer contexts. The probe ledger still controls per-protocol availability.
