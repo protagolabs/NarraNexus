@@ -2507,6 +2507,7 @@
     "livePreview": "ライブプレビュー"
   },
   "common": {
+    "retry": "再試行",
     "close": "閉じる",
     "cancel": "キャンセル",
     "save": "保存",

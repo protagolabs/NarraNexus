@@ -1,3 +1,4 @@
+import { ApiError } from '@/lib/apiError';
 /**
  * @file_name: SignUpDialog.test.tsx
  * @description: Signup form behaviour.
@@ -66,7 +67,7 @@ test('the code is capped at 6 characters', () => {
   expect(codeField().value).toBe('ABCDEF');
 });
 
-test('submit stays disabled until every field is valid', async () => {
+async function submitVerifiedSignup() {
   const onRegistered = renderDialog();
   const submit = screen.getByRole('button', { name: /pages.signup.submit/i });
   expect(submit).toBeDisabled();
@@ -87,8 +88,36 @@ test('submit stays disabled until every field is valid', async () => {
   expect(submit).not.toBeDisabled();
 
   fireEvent.click(submit);
+  const frame = document.querySelector<HTMLIFrameElement>('iframe[title="reCAPTCHA"]')!;
+  expect(mockSignup).not.toHaveBeenCalled();
+  const post = vi.spyOn(frame.contentWindow!, 'postMessage').mockImplementation(() => {});
+  frame.dispatchEvent(new Event('load'));
+  const [params, , ports] = post.mock.calls[0] as unknown as [
+    { siteKey: string; action: string }, string, MessagePort[],
+  ];
+  expect(params.action).toBe('register');
+  ports[0].postMessage({ phase: 'checking' });
+  ports[0].postMessage({ phase: 'verified', token: 'signup-proof' });
   await vi.waitFor(() => expect(mockSignup).toHaveBeenCalled());
-  expect(mockSignup).toHaveBeenCalledWith('a@b.com', 'Aa1!aaaa', 'A1B2C3');
+  expect(mockSignup).toHaveBeenCalledWith('a@b.com', 'Aa1!aaaa', 'A1B2C3', {
+    recaptchaToken: 'signup-proof', recaptchaAction: 'register', recaptchaKey: params.siteKey,
+  });
+  return onRegistered;
+}
+
+test.each([
+  ['SIGNUP_INVALID_INPUT', 'pages.signup.failed'],
+  ['SIGNUP_INVALID_PROOF', 'reCAPTCHA — common.retry'],
+])('handles %s without echoing the raw error', async (detail, text) => {
+  mockSignup.mockRejectedValue(new ApiError(422, 'raw response', detail));
+  const onRegistered = await submitVerifiedSignup();
+  expect(await screen.findByText(text)).toBeTruthy();
+  expect(onRegistered).not.toHaveBeenCalled();
+  expect(screen.queryByText('raw response')).toBeNull();
+});
+
+test('submit stays disabled until every field is valid', async () => {
+  const onRegistered = await submitVerifiedSignup();
   await vi.waitFor(() => expect(onRegistered).toHaveBeenCalled());
 });
 
@@ -156,7 +185,7 @@ test('Escape does NOT close while a request is in flight', async () => {
   expect(onClose).not.toHaveBeenCalled();
 });
 
-test('a send-code failure shows a generic message but reports the real reason', async () => {
+test('a send-code failure shows a generic message and reports only a category', async () => {
   mockSendCode.mockReset().mockRejectedValue(new Error('email already registered'));
   renderDialog();
   fireEvent.change(emailField(), { target: { value: 'Probe@X.com' } });
@@ -164,9 +193,9 @@ test('a send-code failure shows a generic message but reports the real reason', 
   // UI must not echo the enumerating upstream message.
   await waitFor(() => expect(screen.getByText('pages.signup.sendFailed')).toBeTruthy());
   expect(screen.queryByText(/already registered/i)).toBeNull();
-  // But the real reason (with a normalised email) reaches the funnel.
+  // Only a fixed category (with a normalised email) reaches the funnel.
   expect(mockReportFunnel).toHaveBeenCalledWith(
-    'signup_send_code_failed', 'probe@x.com', 'email already registered',
+    'signup_send_code_failed', 'probe@x.com', 'connection_failed',
   );
 });
 

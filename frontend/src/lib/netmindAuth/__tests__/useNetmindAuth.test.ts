@@ -4,6 +4,13 @@ import { useNetmindAuth } from '../useNetmindAuth';
 import { NetmindApiError } from '../request';
 import { getNetmindConfig } from '@/lib/runtimeConfig';
 
+const verifyLogin = vi.fn(async () => ({
+  recaptchaAction: 'login', recaptchaToken: 'proof', recaptchaKey: 'key',
+}));
+vi.mock('../usePowerCaptcha', () => ({
+  usePowerCaptcha: () => ({ verify: verifyLogin }),
+}));
+
 const netmindPost = vi.fn();
 // Keep the real NetmindApiError (the hook does `instanceof`); override the call.
 vi.mock('../request', async (importOriginal) => ({
@@ -33,8 +40,9 @@ describe('useNetmindAuth.emailLogin', () => {
     await act(async () => { await result.current.emailLogin('a@b.com', 'pw'); });
 
     expect(netmindPost).toHaveBeenCalledWith('/user/emailLogin', expect.objectContaining({
-      email: 'a@b.com', ckType: 2,
+      email: 'a@b.com', recaptchaAction: 'login', recaptchaToken: 'proof', recaptchaKey: 'key',
     }));
+    expect(netmindPost.mock.calls[0][1]).toHaveProperty('ckType', 1);
     expect(netmindLogin).toHaveBeenCalledWith('nm-tok', undefined);
     expect(onSuccess).toHaveBeenCalledWith(expect.objectContaining({ success: true }), 'nm-tok');
   });
@@ -52,7 +60,7 @@ describe('useNetmindAuth.emailLogin', () => {
     // The browser->NetMind failure must be reported server-side — this call
     // is the only trace the funnel gets (Base recvre9LlfwXAP).
     expect(reportAuthFunnel).toHaveBeenCalledWith(
-      'netmind_email_login_failed', 'a@b.com', 'Invalid password',
+      'netmind_email_login_failed', 'a@b.com', 'credentials_rejected',
     );
   });
 
@@ -80,14 +88,14 @@ describe('useNetmindAuth.emailLogin', () => {
 
 describe('useNetmindAuth.handleAuthCallback reporting split', () => {
   test('a NetMind-direct callback rejection reports netmind_oauth_failed', async () => {
-    // An upstream rejection (NetmindApiError) keeps its message; a transport
+    // An upstream rejection (NetmindApiError) gets a fixed message; a transport
     // failure would show connectionFailed. Both still report to the funnel.
     netmindPost.mockRejectedValue(new NetmindApiError('oauth upstream down'));
     const { result } = renderHook(() => useNetmindAuth());
     await act(async () => { await result.current.handleAuthCallback('code', 'state'); });
-    expect(result.current.error).toBe('oauth upstream down');
+    expect(result.current.error).not.toBe('oauth upstream down');
     expect(reportAuthFunnel).toHaveBeenCalledWith(
-      'netmind_oauth_failed', undefined, 'oauth upstream down',
+      'netmind_oauth_failed', undefined, 'request_rejected',
     );
   });
 
@@ -136,9 +144,9 @@ describe('useNetmindAuth password reset', () => {
     });
     expect(result.current.error).not.toMatch(/not registered/i);
     expect(result.current.error).toMatch(/pages\.login\.resetCodeInvalid|invalid or has expired/i);
-    // The real reason is this step's only server-side trace.
+    // The category is this step's only server-side trace.
     expect(reportAuthFunnel).toHaveBeenCalledWith(
-      'netmind_reset_password_failed', 'a@b.com', 'email not registered',
+      'netmind_reset_password_failed', 'a@b.com', 'request_rejected',
     );
   });
 
@@ -160,9 +168,9 @@ describe('useNetmindAuth password reset', () => {
     // Registered vs not-registered must look identical: advance either way, no error.
     expect(advanced).toBe(true);
     expect(result.current.error).toBe('');
-    // Real reason still reaches the funnel.
+    // Only the safe category reaches the funnel.
     expect(reportAuthFunnel).toHaveBeenCalledWith(
-      'netmind_reset_code_failed', 'probe@x.com', 'email not registered',
+      'netmind_reset_code_failed', 'probe@x.com', 'request_rejected',
     );
   });
 
@@ -216,6 +224,18 @@ describe('useNetmindAuth OAuth popup message', () => {
     const { result } = renderHook(() => useNetmindAuth());
     return { popup, open, result };
   }
+
+  test('starting email invalidates the open OAuth popup even if verification fails', async () => {
+    const { popup, result } = setup();
+    act(() => result.current.startOAuth('GOOGLE'));
+    verifyLogin.mockRejectedValueOnce(new Error('unavailable'));
+    await act(async () => { await result.current.emailLogin('a@b.com', 'pw'); });
+    await post({ origin: accounts(), source: popup, data: AUTH });
+    expect(netmindPost).not.toHaveBeenCalled();
+    expect(result.current.loading).toBe(false);
+    await act(async () => { await result.current.emailLogin('a@b.com', 'pw'); });
+    expect(netmindLogin).toHaveBeenCalledTimes(1);
+  });
 
   async function post(init: MessageEventInit) {
     await act(async () => {
@@ -336,4 +356,51 @@ describe('useNetmindAuth.submitBind', () => {
     expect(bindCallBody).not.toHaveProperty('verifyCode');
     expect(netmindLogin).toHaveBeenCalledWith('bind-tok-3', undefined);
   });
+});
+
+test.each([[404, { success: true }], [400, { errcode: 0 }]] as const)(
+  'reset code never advances on contradictory HTTP %i success', async (status, body) => {
+    const actual = await vi.importActual<typeof import('../request')>('../request');
+    netmindPost.mockImplementationOnce(actual.netmindPost);
+    const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify(body), { status }));
+    try {
+      const { result } = renderHook(() => useNetmindAuth());
+      await act(async () => {
+        expect(await result.current.sendResetCode('a@b.com')).toBe(false);
+      });
+      expect(fetch).toHaveBeenCalled();
+      expect(reportAuthFunnel).toHaveBeenCalledWith('netmind_reset_code_failed', 'a@b.com', 'connection_failed');
+    } finally {
+      fetch.mockRestore();
+    }
+  },
+);
+
+test('desktop attempts stay distinct without randomUUID and RNG failure is recoverable', async () => {
+  const invoke = vi.fn().mockResolvedValue(null);
+  const getRandomValues = vi.fn(crypto.getRandomValues.bind(crypto));
+  vi.stubGlobal('crypto', { getRandomValues });
+  window.__TAURI_INTERNALS__ = { invoke };
+  vi.useFakeTimers();
+  try {
+    const { result, unmount } = renderHook(() => useNetmindAuth());
+    await act(async () => { result.current.startOAuth('GOOGLE'); });
+    const first = invoke.mock.calls[0][1].attemptId;
+    expect(first).toMatch(/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/);
+    await act(async () => { result.current.startOAuth('GOOGLE'); });
+    const second = invoke.mock.calls.filter(([cmd]) => cmd === 'open_netmind_oauth')[1][1].attemptId;
+    expect(second).not.toBe(first);
+    expect(invoke).toHaveBeenCalledWith('cancel_netmind_oauth', { attemptId: first });
+    await act(async () => { await vi.advanceTimersByTimeAsync(800); });
+    expect(invoke).toHaveBeenLastCalledWith('take_netmind_oauth_result', { attemptId: second });
+    getRandomValues.mockImplementationOnce(() => { throw new Error('unavailable'); });
+    act(() => result.current.startOAuth('GOOGLE'));
+    expect(result.current.error).toBeTruthy();
+    expect(invoke).toHaveBeenLastCalledWith('cancel_netmind_oauth', { attemptId: second });
+    unmount();
+  } finally {
+    delete window.__TAURI_INTERNALS__;
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  }
 });

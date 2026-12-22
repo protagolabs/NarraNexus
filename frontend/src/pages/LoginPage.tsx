@@ -132,11 +132,13 @@ export function LoginPage() {
   // One source of truth for "can the NetMind form submit" — used by BOTH the
   // Sign In button and the Enter key, so the two can't drift (a new condition
   // added to only one would let Enter bypass it).
-  const canSubmitNetmind = !netmind.loading && !!email.trim() && !!password;
+  const canSubmitNetmind = !netmind.loading && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim()) && !!password;
 
   const handleNetmindKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === 'Enter' && canSubmitNetmind) {
-      void netmind.emailLogin(email, password);
+      // The new modal focuses Cancel before the browser handles Enter.
+      e.preventDefault();
+      void netmind.emailLogin(email.trim(), password);
     }
   };
 
@@ -181,9 +183,11 @@ export function LoginPage() {
           <button
             key={key}
             type="button"
+            disabled={netmind.loading}
             role="tab"
             aria-selected={active}
             onClick={() => {
+              netmind.abandonOAuth?.();
               setAuthTab(key);
               setError('');
             }}
@@ -321,7 +325,8 @@ export function LoginPage() {
       <div className="flex justify-end -mt-1">
         <button
           type="button"
-          onClick={() => setShowForgot(true)}
+          disabled={netmind.loading}
+          onClick={() => { netmind.abandonOAuth?.(); setShowForgot(true); }}
           className="text-xs opacity-60 hover:opacity-100 transition-opacity"
         >
           {t('pages.login.forgotPassword')}
@@ -345,7 +350,7 @@ export function LoginPage() {
       <Button
         variant="primary"
         size="lg"
-        onClick={() => void netmind.emailLogin(email, password)}
+        onClick={() => void netmind.emailLogin(email.trim(), password)}
         disabled={!canSubmitNetmind}
         loading={netmind.loading}
         className="w-full"
@@ -390,7 +395,7 @@ export function LoginPage() {
           login form with no indication of what had happened. */}
       <Button
         variant="secondary"
-        onClick={() => setShowSignUp(true)}
+        onClick={() => { netmind.abandonOAuth?.(); setShowSignUp(true); }}
         disabled={netmind.loading}
         className="w-full"
       >
@@ -506,7 +511,9 @@ export function LoginPage() {
             // navigates away — leaving the dialog mounted through that would
             // flash it over the destination.
             setShowSignUp(false);
-            await netmind.emailLogin(email, password);
+            setEmail(email);
+            setPassword(password);
+            await netmind.emailLogin(email.trim(), password);
           }}
         />
       )}

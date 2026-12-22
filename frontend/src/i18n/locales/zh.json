@@ -3023,6 +3023,7 @@
     "agentCount_one": "{{count}} 个智能体"
   },
   "common": {
+    "retry": "重试",
     "close": "Close",
     "cancel": "取消",
     "save": "保存",

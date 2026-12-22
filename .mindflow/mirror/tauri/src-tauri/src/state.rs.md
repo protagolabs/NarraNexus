@@ -1,7 +1,11 @@
 ---
 code_file: tauri/src-tauri/src/state.rs
-last_verified: 2026-09-04
+last_verified: 2026-12-22
 ---
+
+## 2026-12-22 — Power authentication
+
+pending_netmind_oauth stores Attempts under the shared mutex. Each active OAuth window has an independent result slot.
 
 ## 2026-08-28 — resolve_bundled_node_bins 也吐插件 CLI 目录
 
@@ -28,12 +32,6 @@ seven. `is_required_service` in [[process_manager.rs]] was updated to
 service. Startup-path alignment is guarded by
 `tests/channel/test_trigger_startup_alignment.py`.
 
-## 2026-07-13 — pending_netmind_oauth buffer
-
-Added `pending_netmind_oauth: Arc<StdMutex<Option<String>>>` — the buffered
-desktop NetMind OAuth result, drained by `take_netmind_oauth_result`. Same
-pattern/rationale as `pending_deep_link`: poll-based delivery so it never depends
-on a live Tauri event listener. Written by [[netmind_oauth.rs]]'s on_navigation.
 
 ## 2026-07-08 — six channel triggers consolidated into one `channel_triggers` service
 

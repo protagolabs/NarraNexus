@@ -1,8 +1,22 @@
 ---
 code_file: frontend/src/lib/netmindAuth/request.ts
-last_verified: 2026-10-30
+last_verified: 2026-12-22
 stub: false
 ---
+
+## 2026-12-22 — Power authentication
+
+An HTTP failure with a success envelope is a transport error. Only explicit business refusals can advance password recovery under the anti-enumeration policy.
+
+POST sets redirect to error. Arrays and envelopes missing both a Boolean success and an errcode are transport failures.
+
+## 2026-12-22 — Power verification review
+
+Classify HTTP 408, 429 and 5xx before parsing the envelope. Only numeric or string zero is a valid explicit success code. The shared response fixture covers both web and proxy behavior.
+
+## 2026-12-22 — Power reCAPTCHA Enterprise
+
+HTTP 错误或非零 errcode 不能作为成功响应处理。含一次性凭证的请求不自动重放。
 
 ## 2026-08-12 — `NetmindApiError`：区分「上游拒绝」与「传输失败」（Mark item 1）
 

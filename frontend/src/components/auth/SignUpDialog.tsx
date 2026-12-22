@@ -19,6 +19,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Check, X } from 'lucide-react';
+import { ApiError } from '@/lib/apiError';
+import { usePowerCaptcha } from '@/lib/netmindAuth/usePowerCaptcha';
 import { Button, FormField, TextInput } from '@/components/nm';
 import { api } from '@/lib/api';
 import { PASSWORD_RULES } from '@/lib/netmindAuth/passwordPolicy';
@@ -48,6 +50,7 @@ export function SignUpDialog({ onClose, onRegistered }: Props) {
   const [confirm, setConfirm] = useState('');
   const [code, setCode] = useState('');
   const [sending, setSending] = useState(false);
+  const { verify } = usePowerCaptcha('register');
   const [submitting, setSubmitting] = useState(false);
   const [codeSent, setCodeSent] = useState(false);
   const [cooldown, setCooldown] = useState(0);
@@ -103,7 +106,7 @@ export function SignUpDialog({ onClose, onRegistered }: Props) {
     failedRules.length === 0 &&
     passwordsMatch &&
     code.trim().length === 6 &&
-    !submitting;
+    !busy;
 
   const sendCode = useCallback(async () => {
     setError('');
@@ -118,9 +121,11 @@ export function SignUpDialog({ onClose, onRegistered }: Props) {
       // already registered" would let the send-code form enumerate accounts.
       // But DON'T discard the reason — a transport failure never even reaches
       // the server, so the funnel is the only trace it gets (mirrors
-      // useNetmindAuth's reportAuthFunnel). Only email + message go to
+      // useNetmindAuth's reportAuthFunnel). Only email + category go to
       // analytics — never the code (see this file's header).
-      const message = e instanceof Error ? e.message : 'send code failed';
+      const status = e instanceof ApiError ? e.status : 0;
+      const message = status === 429 ? 'rate_limited' :
+        status >= 400 && status < 500 ? 'signup_code_rejected' : 'connection_failed';
       setError(t('pages.signup.sendFailed'));
       api.reportAuthFunnel('signup_send_code_failed', email.trim().toLowerCase(), message);
       // NOTE: this masks the UI only. Fully closing registration enumeration
@@ -135,17 +140,26 @@ export function SignUpDialog({ onClose, onRegistered }: Props) {
     setError('');
     setSubmitting(true);
     try {
-      const res = await api.signup(email.trim().toLowerCase(), password, code.trim());
+      const proof = await verify().catch(() => {
+        setError(`reCAPTCHA — ${t('common.retry')}`);
+        return null;
+      });
+      if (!proof) return;
+      const res = await api.signup(email.trim().toLowerCase(), password, code.trim(), proof);
       if (res?.success === false) throw new Error(res.error || '');
       // Hand the credentials straight to the page's sign-in — asking someone to
       // re-type them one second later would be theatre.
       await onRegistered(email.trim().toLowerCase(), password);
     } catch (e) {
-      setError(e instanceof Error && e.message ? e.message : t('pages.signup.failed'));
+      if (e instanceof ApiError && (e.detail === 'SIGNUP_INVALID_PROOF' || e.detail === 'Human verification failed. Please try again.')) {
+        setError(`reCAPTCHA — ${t('common.retry')}`);
+      } else {
+        setError(e instanceof ApiError && e.status !== 422 ? e.message : t('pages.signup.failed'));
+      }
     } finally {
       setSubmitting(false);
     }
-  }, [email, password, code, onRegistered, t]);
+  }, [email, password, code, onRegistered, t, verify]);
 
   return (
     <div
@@ -200,6 +214,7 @@ export function SignUpDialog({ onClose, onRegistered }: Props) {
 
         <FormField label={t('pages.signup.email')} required>
           <TextInput
+            disabled={submitting}
             type="email"
             autoComplete="email"
             value={email}
@@ -210,6 +225,7 @@ export function SignUpDialog({ onClose, onRegistered }: Props) {
 
         <FormField label={t('pages.signup.password')} required>
           <TextInput
+            disabled={submitting}
             type="password"
             autoComplete="new-password"
             value={password}
@@ -245,6 +261,7 @@ export function SignUpDialog({ onClose, onRegistered }: Props) {
           }
         >
           <TextInput
+            disabled={submitting}
             type="password"
             autoComplete="new-password"
             value={confirm}
@@ -264,6 +281,7 @@ export function SignUpDialog({ onClose, onRegistered }: Props) {
             className="flex-1"
           >
             <TextInput
+              disabled={submitting}
               autoComplete="one-time-code"
               maxLength={6}
               value={code}
@@ -280,7 +298,7 @@ export function SignUpDialog({ onClose, onRegistered }: Props) {
           <Button
             variant="secondary"
             onClick={sendCode}
-            disabled={!emailLooksValid || sending || cooldown > 0}
+            disabled={!emailLooksValid || busy || cooldown > 0}
             className="whitespace-nowrap"
           >
             {cooldown > 0

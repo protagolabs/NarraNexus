@@ -1,8 +1,18 @@
 ---
 code_file: backend/integrations/netmind/netmind_register_client.py
-last_verified: 2026-08-05
+last_verified: 2026-12-22
 stub: false
 ---
+
+## 2026-12-22 — Power authentication
+
+An HTTP failure with a success envelope is a transport error. Only explicit business refusals can advance password recovery under the anti-enumeration policy.
+
+Treat arrays and missing success indicators as transport failures. Registration and login share response fixtures.
+
+## 2026-12-22 — Power reCAPTCHA Enterprise
+
+仅 registerUser 附带验证三字段，保留表单编码。拒绝非零 errcode，日志和错误提示脱敏上游回显的凭证。
 
 # netmind_register_client.py — 自建注册页要的两个接口
 
@@ -22,7 +32,7 @@ stub: false
 ## 密钥纪律(文档「注意事项」明确要求)
 
 **密码和验证码绝不能进日志、埋点、错误上报。** 这里每一条日志只带 email;异常
-类型携带的是上游的 **message**,永远不是请求体。
+类型只携带固定的错误类别。
 
 **不要**在这里加一行「调试用」的 payload 日志 —— 把 HTTP 调用包在这个 client 里
 而不是让调用方内联,唯一的理由就是这个。
@@ -36,12 +46,10 @@ stub: false
 
 前端有一份实时清单是为了**反馈**,这里这份是**保证**。客户端校验从来不是保证。
 
-## 2026-08-05 — 上游拒绝/异常全部落结构化日志（[signup-funnel]）
+## 2026-12-22 — Untrusted errors
 
-8/1 活动 signup 400×17 无法分桶的直接修复：`_post` 现在对三类非成功路径各落
-一条 `[signup-funnel]` warning——refusal（带上游 msg）、5xx（带响应片段）、
-非 JSON（带响应片段）。`_post` 新增 keyword `email` 仅作日志上下文。
+Upstream messages can echo escaped or truncated credentials. Log only request metadata, status and fixed categories. Never include response snippets or exception text. Treat HTTP 408, 429 and 5xx as service errors. A refusal inside a 200 response still fails registration.
 
-密钥纪律不变且被测试钉住：日志携带的是**响应**（上游 msg/响应片段），永远
-不是请求体——密码和验证码在响应里不可能出现,在日志断言里被显式排除
-（tests/backend/test_auth_funnel_observability.py）。
+## 2026-12-22 — Power contract confirmation
+
+Power requires ckType=1 alongside a fresh Enterprise proof. The application sets this constant directly and never accepts a caller-supplied override.

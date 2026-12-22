@@ -2507,6 +2507,7 @@
     "livePreview": "실시간 미리보기"
   },
   "common": {
+    "retry": "재시도",
     "close": "닫기",
     "cancel": "취소",
     "save": "저장",

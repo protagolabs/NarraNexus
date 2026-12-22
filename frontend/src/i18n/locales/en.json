@@ -3023,6 +3023,7 @@
     "agentCount_one": "{{count}} agent"
   },
   "common": {
+    "retry": "Retry",
     "close": "Close",
     "cancel": "Cancel",
     "save": "Save",

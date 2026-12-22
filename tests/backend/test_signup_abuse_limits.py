@@ -45,6 +45,7 @@ from backend.integrations.netmind.netmind_register_client import (
 )
 from backend.routes._rate_limiter import SlidingWindowRateLimiter, env_limit
 
+PROOF = {"recaptchaToken": "proof", "recaptchaAction": "register", "recaptchaKey": "key"}
 GOOD_PW = "Aa1!aaaa"
 PROXY_HOP = "172.18.0.5"  # the caddy container nginx appends
 
@@ -116,7 +117,7 @@ def _send_code(client, email, ip):
 def _signup(client, email, ip):
     return client.post(
         "/api/auth/signup",
-        json={"email": email, "password": GOOD_PW, "verify_code": "123456"},
+        json={"email": email, "password": GOOD_PW, **PROOF, "verify_code": "123456"},
         headers=_xff(ip),
     )
 
@@ -327,7 +328,7 @@ def test_weak_password_does_not_spend_the_ip_bucket(client, upstream):
     for _ in range(SIGNUP_PER_HOUR + 2):
         r = client.post(
             "/api/auth/signup",
-            json={"email": "a@example.com", "password": "weak", "verify_code": "1"},
+            json={"email": "a@example.com", "password": "weak", **PROOF, "verify_code": "1"},
             headers=_xff("51.0.0.7"),
         )
         assert r.status_code == 400

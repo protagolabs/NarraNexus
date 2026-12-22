@@ -2508,6 +2508,7 @@
     "livePreview": "Pré-visualização ao vivo"
   },
   "common": {
+    "retry": "Tentar novamente",
     "close": "Fechar",
     "cancel": "Cancelar",
     "save": "Salvar",

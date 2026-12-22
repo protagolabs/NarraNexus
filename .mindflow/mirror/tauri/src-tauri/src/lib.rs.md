@@ -1,7 +1,23 @@
 ---
 code_file: tauri/src-tauri/src/lib.rs
-last_verified: 2026-09-03
+last_verified: 2026-12-22
 ---
+
+## 2026-12-22 — Native reservation
+
+Register the synchronous reserve_power_challenge command alongside the menu command.
+
+## 2026-12-22 — Verification menu ownership
+
+Delegate native verification menu events to power_challenge::dispatch to resolve the active attempt at dispatch time.
+
+## 2026-12-22 — Verification shortcuts
+
+Register power_challenge_menu and forward attempt-specific cancel and focus menu events to main.
+
+## 2026-12-22 — Power authentication
+
+Register cancel_netmind_oauth alongside open and take to discard the matching pending result and close its window.
 
 ## 2026-09-03（批 2d.2）— 注册 `plugin` scheme + 显式 CSP
 

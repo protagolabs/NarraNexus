@@ -19,6 +19,8 @@ import jwt
 from time import monotonic
 from uuid import uuid4
 from fastapi import APIRouter, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.routing import APIRoute
 from pydantic import BaseModel, EmailStr, Field
 from loguru import logger
 
@@ -88,7 +90,7 @@ from narranexus.platform.channel.binding_tables import bound_channels_query, cha
 
 from pydantic import BaseModel
 from narranexus.platform.repository.user_settings_repository import UserSettingsRepository
-from typing import Iterable, Optional
+from typing import Iterable, Literal, Optional
 
 
 router = APIRouter()
@@ -310,6 +312,9 @@ class SignupRequest(BaseModel):
     email: EmailStr
     password: str
     verify_code: str = Field(min_length=1, max_length=6)
+    recaptcha_token: str = Field(alias="recaptchaToken", pattern=r"\S", repr=False)
+    recaptcha_key: str = Field(alias="recaptchaKey", pattern=r"\S")
+    recaptcha_action: Literal["register"] = Field(alias="recaptchaAction")
 
 
 def _register_client():
@@ -322,7 +327,31 @@ def _register_client():
     return NetmindRegisterClient()
 
 
-@router.post("/signup/send-code")
+class _SignupRoute(APIRoute):
+    """Never serialize FastAPI validation inputs, which may include the whole form."""
+
+    def get_route_handler(self):
+        handle = super().get_route_handler()
+
+        async def safe_signup(request: Request):
+            try:
+                return await handle(request)
+            except RequestValidationError as exc:
+                proof_fields = {"recaptchaToken", "recaptchaAction", "recaptchaKey"}
+                errors = exc.errors()
+                only_proof = errors and all(
+                    len(err["loc"]) >= 2 and err["loc"][1] in proof_fields for err in errors
+                )
+                code = "SIGNUP_INVALID_PROOF" if only_proof else "SIGNUP_INVALID_INPUT"
+                raise HTTPException(422, detail=code) from None
+
+        return safe_signup
+
+
+_signup_router = APIRouter(route_class=_SignupRoute)
+
+
+@_signup_router.post("/signup/send-code")
 async def send_signup_code(payload: SendSignupCodeRequest, request: Request) -> dict:
     """Email a 6-digit registration code.
 
@@ -364,7 +393,7 @@ async def send_signup_code(payload: SendSignupCodeRequest, request: Request) -> 
     return {"success": True}
 
 
-@router.post("/signup")
+@_signup_router.post("/signup")
 async def register_account(payload: SignupRequest, request: Request) -> dict:
     """Create a NetMind account from our own signup form.
 
@@ -415,7 +444,11 @@ async def register_account(payload: SignupRequest, request: Request) -> dict:
                 _signup_attempt_limiter, email, "Too many attempts. Please try again later."
             )
         try:
-            await client.register(email, payload.password, payload.verify_code.strip())
+            await client.register(
+                email, payload.password, payload.verify_code.strip(),
+                recaptcha_token=payload.recaptcha_token,
+                recaptcha_key=payload.recaptcha_key,
+            )
         except RegistrationError as e:
             # The refusal detail is already logged at the source (_post).
             raise HTTPException(status_code=400, detail=str(e))
@@ -432,6 +465,9 @@ async def register_account(payload: SignupRequest, request: Request) -> dict:
         if not created:
             _signup_ip_limiter.refund(ip)
     return {"success": True}
+
+
+router.include_router(_signup_router)
 
 
 # The browser talks to NetMind DIRECTLY for the login step (emailLogin /
