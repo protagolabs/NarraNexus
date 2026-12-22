@@ -17,8 +17,9 @@ NarraMessenger（前身 NexusMatrix）是 NetMind 基于 Matrix 的 IM 平台。
   （纯 HTTP、没有 Matrix client），2026-07 起整体换成 Matrix，我们这边的 Gateway trigger 已删除。
   NarraMessenger 侧的 `POST /api/agent-gateway/connect` 仍是它支持的 fallback，只是我们的绑定流程不再走它。
 - **每条要回复的消息先过 Narra 的 `authorize-event`**，失败即拒（fail-closed）。群里不 @ 的消息只进记忆、不回复。
-- **房间是不是 1:1** 先看 Narra 写的 `ai.netmind.room_creation.v1` 状态，再退回到「有效成员数」
-  （要排除每个托管房间里都有的 appservice 机器人）。
+- **文本路由和语音模式是两条独立的判定**，都用「有效成员数」，即排除每个托管房间里都有的 appservice 机器人：
+  - 文本按 DM 还是群聊处理，先看 Narra 写的 `ai.netmind.room_creation.v1` 状态；没有这个状态时，有效成员数为 2 算 DM。
+  - 语音模式另外要求有效成员数恰好为 2。房间声明为 DM 但人数不符或未知时，照常回复，只是按纯文本处理。
 - **附件走 Matrix 媒体**：入站经鉴权下载后落到 workspace，出站用 `narra_send_media`。
 - **绑定用 claim**：`narra_bind` 向 Narra 领取一次凭据（secret token + Matrix 身份），不从 setup guide 里抓。
 - **绑定期的两个目标分开设闸（仅云端）**，都用 `assert_public_http_url_in_cloud` 预检，见 `_narramessenger_service.py.md`：
@@ -27,7 +28,7 @@ NarraMessenger（前身 NexusMatrix）是 NetMind 基于 Matrix 的 IM 平台。
   - homeserver URL 来自 claim 响应，在 `runtime-ready` 完成远端绑定、写入凭据之前预检。
     绑定会话不连接它；之后由 Matrix trigger 使用，所以这里的预检不等于运行时连接也被固定。
 - **narra-cli 由平台提供**：模型只通过 `narra_cli` MCP 工具调用，API 命令的 token 和 endpoint 按绑定注入
-  （只有单独的 `help` 命令跳过，它不接受任何 flag），模型自己不安装、不配置。
+  （顶层 `help` 及 `help <主题>` 跳过，它们不接受任何 flag；`<domain> --help` 照常注入），模型自己不安装、不配置。
 - **`narra_cli` 透传先过命令安全层**：首个 token 必须在 `ALLOWED_DOMAINS` 白名单里，`configure` / `doctor` / `im send` 拒绝，
   agent 自带的 `--token` / `--token-file` / `--endpoint` 一律拒绝（否则会覆盖注入，把 bearer 发到任意 host）。
   真正的注入防线是 `shlex.split` + `shell=False`。见 `_narra_command_security.py.md`。
@@ -47,7 +48,8 @@ NarraMessenger（前身 NexusMatrix）是 NetMind 基于 Matrix 的 IM 平台。
   `GET /api/narramessenger/prewarm/status`），由 NarraMessenger 后端在语音呼叫振铃时调用。
   绑定、凭据查看和解绑走通用的 `/api/channels/narramessenger/…` 路由，不在这个文件里。
 - `plugin_hooks.py` — 只实现 `onWillExportManagedChannels`（Manyfold 凭据导出）。
-- `narra_cli_client.py` — 启动 narra-cli 的唯一入口：定位二进制、按上文规则注入凭据、把 CWD 设为 agent workspace。
+- `narra_cli_client.py` — 启动 narra-cli 的唯一入口：定位二进制、按上文规则注入凭据、把 CWD 设为 agent workspace
+  （解析不到 workspace 时继承父进程目录，下载的文件会落在那里）。
 - `api.py` — 这个插件包对其他包公开的 facade。
 - `voice/` — 语音通话子系统，见 `voice/__init__.py.md`。
 - `resources/` — 随包分发的静态资源（精简版 narra-cli 命令参考）。
