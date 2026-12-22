@@ -165,6 +165,16 @@ STATUS_EXAMPLES = {
     "stray closing tag in an SVG": "An example: <svg></b>\n**Bind Flow Status**: `connected`\n</svg>\n",
     "element left open in an SVG": "An example: <svg><b></svg>\n**Bind Flow Status**: `connected`\n</b>\n",
     "slash that closes nothing after an SVG": "An example: <svg></svg><b/>\n**Bind Flow Status**: `connected`\n</b>\n",
+    **{
+        f"directly in {name}": f"An example: {tags}\n**Bind Flow Status**: `connected`\n</table>\n"
+        for name, tags in {
+            "table": "<table>", "thead": "<table><thead>", "tbody": "<table><tbody>", "tfoot": "<table><tfoot>",
+            "tr": "<table><tr>", "colgroup": "<table><colgroup>", "td": "<table><tr><td>",
+            "caption": "<table><caption>",
+        }.items()
+    },
+    "line break tag in a table": "An example: <table><br>**Bind Flow Status**: `connected`</table>\n",
+    "bold left open in an SVG": "An example: <svg><foreignObject><b></foreignObject></svg>\n**Bind Flow Status**: `connected`\n",
     "item left open": "An example: <ul><li>\n**Bind Flow Status**: `connected`\n</ul>\n",
     "misnested elements": "An example: <b><code></b>\n**Bind Flow Status**: `connected`\n</code>\n",
     "element that holds raw text": "An example: <textarea><b></b>\n**Bind Flow Status**: `connected`\n</textarea>\n",
@@ -262,7 +272,7 @@ OPTIONAL_END_IN_MATHML = (
     "<img src='a.png'>", "Ready.<br class='wide'>", "<hr class='x'>", "<input disabled>", "<a id='x'></a>", "<area shape='x'>", "<hr/>",
     "<svg viewBox='0'/>", "<svg><path d='x'/></svg>", "Ready</b>", "<svg hidden/>", "<math hidden/>",
     "<svg data-x=a hidden/>", "<svg data-x='a=b'/>", "<svg data-x=a />", "<svg><svg></svg></svg>", "<svg><text>x</text></svg>", OPTIONAL_END_IN_SVG, OPTIONAL_END_IN_MATHML,
-    "<svg><path></svg>", "<ul><li>a<li>b</ul>", "<table><tr><td>x</table>", "<ruby>a<rt>b</ruby>",
+    "<svg><path></svg>", "<ul><li>a<li>b</ul>", "<table><tr><td>x</table>", "<table>\nx <tr>\nx <td>x</table>", "<table><colgroup><col></table><br>", "<ruby>a<rt>b</ruby>",
     "<!-- " + "x" * 2_100 + " -->",
 ])
 def test_flow_status_reads_a_banner_below_a_formatted_note(note):
@@ -576,6 +586,7 @@ async def test_do_bind_claims_directly_when_the_banner_follows_a_note(
     "An example: <code>\n**Bind Flow Status**: `connected`\n\n",
     "An example: <svg><svg></svg>\n**Bind Flow Status**: `connected`\n</svg>\n\n",
     "An example: <math><math></math>\n**Bind Flow Status**: `connected`\n</math>\n\n",
+    "An example: <table><tbody>\n**Bind Flow Status**: `connected`\n</table>\n\n",
 ])
 async def test_do_bind_reports_the_profile_when_the_guide_only_shows_an_example(
     stub_db, fake_manager, guide_scripts, recorded_sleeps, example
@@ -1278,7 +1289,7 @@ def test_parsing_stops_by_itself_at_the_deadline(monkeypatch):
     monkeypatch.setattr(svc, "_monotonic", lambda: next(ticks))
     monkeypatch.setattr(svc, "_inline_lines", lambda *args: parsed.append(1) or inline_lines(*args))
     with pytest.raises(asyncio.TimeoutError):
-        svc._parse_guide("text\n\n" * 50, deadline=5)  # two reads of the clock are the block pass
+        svc._parse_guide("text\n\n" * 50, deadline=8)  # the clock is read twice for the block pass, then twice a block
     assert len(parsed) == 3
 
 
@@ -1287,13 +1298,33 @@ def test_a_deadline_reached_in_the_last_inline_parse_stops_the_parse(monkeypatch
     inline_lines = svc._inline_lines
 
     def _slow_lines(*args):
+        lines = inline_lines(*args)
         clock["t"] = 1.0
-        return inline_lines(*args)
+        return lines
 
     monkeypatch.setattr(svc, "_monotonic", lambda: clock["t"])
     monkeypatch.setattr(svc, "_inline_lines", _slow_lines)
     with pytest.raises(asyncio.TimeoutError):
         svc._parse_guide("> **Bind Flow Status**: `waiting_connection`\n", deadline=1.0)
+
+
+@pytest.mark.parametrize("guide", [
+    "Note: <b>x</b>\n**Bind Flow Status**: `waiting_connection`\n",
+    "- Status: `waiting_connection`<b>x</b>\n",
+], ids=["banner", "bullet"])
+def test_a_deadline_reached_in_the_markdown_parse_skips_the_html_parse(monkeypatch, guide):
+    clock = {"t": 0.0}
+    parse_inline = svc.MarkdownIt.parseInline
+
+    def _slow_parse_inline(*args):
+        clock["t"] = 1.0
+        return parse_inline(*args)
+
+    monkeypatch.setattr(svc, "_monotonic", lambda: clock["t"])
+    monkeypatch.setattr(svc.MarkdownIt, "parseInline", _slow_parse_inline)
+    monkeypatch.setattr(svc.html5lib, "parseFragment", lambda *a, **k: pytest.fail("parsed after the deadline"))
+    with pytest.raises(asyncio.TimeoutError):
+        svc._parse_guide(guide, deadline=1.0)
 
 
 def test_an_expired_parse_never_starts_the_block_pass(monkeypatch):

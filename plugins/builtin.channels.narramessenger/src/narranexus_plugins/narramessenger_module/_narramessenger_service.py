@@ -56,6 +56,7 @@ import math
 import re
 import time
 from typing import Any, Literal, NamedTuple, Optional, Tuple
+from xml.etree.ElementTree import Comment
 
 import aiohttp
 import html5lib
@@ -263,12 +264,20 @@ def _tag_name(token: Token) -> str:
     return tag.group(1).lower() if tag else ""
 
 
+def _check_deadline(deadline: float) -> None:
+    if _monotonic() >= deadline:
+        raise asyncio.TimeoutError
+
+
 def _enclosed_breaks(tokens: list[Token]) -> set[int]:
     """The line breaks that are inside an HTML element, as indexes into ``tokens``.
 
     An HTML parser decides, because where an element ends depends on more than
-    its own tags. It reads the block's tags with a number as the text after each
-    break; a number that is not at the top level is inside an element.
+    its own tags. It reads the block's tags with each break marked twice, and a
+    break is outside only when both marks end up at the top level. A comment
+    stays where the break is, while text put straight into a table is moved in
+    front of it. Text reopens bold and the like after a misnested end tag, which
+    a comment does not.
     """
     breaks: set[int] = set()
     html: list[str] = []
@@ -280,15 +289,16 @@ def _enclosed_breaks(tokens: list[Token]) -> set[int]:
             html.append(token.content)
         if token.type in _BREAKS or name == "br":
             breaks.add(i)
-            html.append(f"{i};")
+            html.append(f"<!--{i}-->{i};")
     if not has_tags:
         return set()
     root = html5lib.parseFragment("".join(html), container="div", namespaceHTMLElements=False)
-    top_level = (root.text or "") + "".join(child.tail or "" for child in root)
-    return breaks - {int(i) for i in re.findall(r"\d+", top_level)}
+    comments = {int(child.text) for child in root if child.tag is Comment}
+    text = (root.text or "") + "".join(child.tail or "" for child in root)
+    return breaks - (comments & {int(i) for i in re.findall(r"\d+", text)})
 
 
-def _inline_lines(text: str, parser: MarkdownIt, env: dict) -> list[list[_Part]]:
+def _inline_lines(text: str, parser: MarkdownIt, env: dict, deadline: float) -> list[list[_Part]]:
     """The non-blank lines a block shows, each as its text, bold and code parts.
 
     Read from inline tokens, so an escaped or quoted mark is only text, and a
@@ -298,6 +308,7 @@ def _inline_lines(text: str, parser: MarkdownIt, env: dict) -> list[list[_Part]]
     status field.
     """
     tokens = parser.parseInline(text, env)[0].children or []
+    _check_deadline(deadline)
     lines: list[list[_Part]] = [[]]
     bold = 0
     enclosed = _enclosed_breaks(tokens)
@@ -343,11 +354,6 @@ def _field_value(line: list[_Part], label: str, *, plain_label: bool) -> str:
     return rest[0][1] if not value and len(rest) == 1 and rest[0][0] == "code" else ""
 
 
-def _check_deadline(deadline: float) -> None:
-    if _monotonic() >= deadline:
-        raise asyncio.TimeoutError
-
-
 def _flow_status(blocks: _GuideBlocks, env: dict, deadline: float) -> str:
     """The guide's bind status as a bare identifier, or "" when it shows none.
 
@@ -364,7 +370,7 @@ def _flow_status(blocks: _GuideBlocks, env: dict, deadline: float) -> str:
             _check_deadline(deadline)
             if kind != wanted or len(text) > _INLINE_BLOCK_MAX_CHARS:
                 continue
-            lines = _inline_lines(text, parser, env)
+            lines = _inline_lines(text, parser, env, deadline)
             if kind == "item" and len(lines) != 1:
                 continue
             for line in lines:
