@@ -131,8 +131,9 @@ class LoopAssembly:
             # Retrying a failed STEP (rate limit, transient 5xx) is cheap:
             # the ledger already holds the history, so a retry costs one
             # step, not a turn. Distinct from turn ceilings, which the
-            # framework never has (iron rule #14).
-            object.__setattr__(self, "retry", StepRetry())
+            # framework never has (iron rule #14). It watches this turn's
+            # cancel signal so a Stop during a retry wait lands at once.
+            object.__setattr__(self, "retry", StepRetry(cancel=self.cancel))
         if self.hooks is None:
             object.__setattr__(self, "hooks", HookRegistry.empty())
         if self.wait is None:
@@ -327,7 +328,7 @@ async def run_turn_events(
         total = ledger.total_usage()
         return {
             "steps": ledger.num_steps(),
-            "input_tokens_last_step": ledger.last_input_tokens(),
+            "context_tokens_last_step": ledger.last_context_tokens(),
             "context_window": profile.context_window,
             "total": total.as_legacy_dict(),
             **cache_hit_metrics(total),
@@ -413,14 +414,15 @@ async def run_turn_events(
             return "\n\n".join(p for p in parts if p)
 
         projector_seat = dataclasses.replace(seat, base_messages=base_messages, tail=_tail)
+        errors = DefaultErrorClassifier()
         assembly = LoopAssembly(
-            model=LiteLLMModelClient(profile, LitellmClient()),
+            model=LiteLLMModelClient(profile, LitellmClient(), errors=errors),
             tools=dispatcher,
             projector=ep.resolve_one(ep.PROJECTOR, projector_seat),
             log=log or NullEventLogWriter(),
             cancel=cancel,
             expression=expression,
-            errors=DefaultErrorClassifier(),
+            errors=errors,
             compaction=ep.resolve_one(ep.COMPACTION, seat),
             stop=ep.resolve_one(ep.STOP, seat),
             params=params,

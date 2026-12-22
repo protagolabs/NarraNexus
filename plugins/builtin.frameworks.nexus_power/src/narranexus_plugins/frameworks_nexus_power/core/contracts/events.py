@@ -114,10 +114,15 @@ class Usage:
     and the cost-transparency surface.
     """
 
-    input_tokens: int = 0
+    input_tokens: int = 0  # uncached share only; the cache buckets are disjoint
     output_tokens: int = 0
     cache_read_tokens: int = 0
     cache_creation_tokens: int = 0
+
+    @property
+    def context_tokens(self) -> int:
+        """The whole prompt, cached or not — what fills the context window."""
+        return self.input_tokens + self.cache_read_tokens + self.cache_creation_tokens
 
     def __add__(self, other: "Usage") -> "Usage":
         if not isinstance(other, Usage):
@@ -189,6 +194,14 @@ class ToolUsePayload(TypedDict):
     args: dict[str, Any]
 
 
+class ToolUseStartPayload(TypedDict):
+    """``tool_use_start``: a tool's name, before its arguments finish
+    streaming (ui track; the later ``tool_use`` replaces it by call_id)."""
+
+    call_id: str
+    tool_name: str
+
+
 class ToolArgDeltaPayload(TypedDict):
     """``tool_arg_delta``: a streamed argument-field fragment (ui track).
 
@@ -212,7 +225,16 @@ class PlanPayload(TypedDict):
     note: str
 
 
-class ToolResultPayload(TypedDict):
+class _ToolResultImages(TypedDict, total=False):
+    # One ToolImage.describe() per image; present only when the result
+    # carries images (the bytes go to the provider view, never the log).
+    # A total=False base rather than NotRequired: under
+    # ``from __future__ import annotations`` NotRequired is invisible to
+    # the runtime __optional_keys__.
+    images: list[dict[str, Any]]
+
+
+class ToolResultPayload(_ToolResultImages):
     """``tool_result``: one tool outcome on the model track."""
 
     call_id: str
@@ -247,7 +269,14 @@ class TurnDonePayload(TypedDict):
     model: str
     num_steps: int
     structured_output: Any  # per TurnOptions.output_schema; None otherwise
-    cost_usd: float | None  # priced by the model client; None = unknown price
+    # Times the loop decided to continue: text the output cap cut, and text
+    # a broken stream had emitted before a retry. Diagnostic, never a cap.
+    continuations: int
+    # Steps whose request asked for the rest and that added nothing (no
+    # text, no call) and ended without the output cap stopping them (that
+    # shape is replayed / reported as truncated, and not counted here).
+    # Diagnostic, never a cap and never a failure.
+    empty_continuations: int
 
 
 class ErrorPayload(TypedDict):
@@ -256,3 +285,11 @@ class ErrorPayload(TypedDict):
     error_type: str  # ErrorType.value
     message: str
     retryable: bool
+    fatal: bool  # the turn delivered nothing (see the loop's ``_fail``)
+
+
+class SteerConsumedPayload(TypedDict):
+    """``steer_consumed``: steer_inbox row ids the loop drained (transient
+    control signal, not a ledger row; see TYPE_STEER_CONSUMED)."""
+
+    ids: list[str]

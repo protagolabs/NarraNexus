@@ -47,9 +47,9 @@ if TYPE_CHECKING:
 # otherwise (5s timeout, then a bundled fallback). That call sits on the
 # cold-start path of every runner process — an outbound request from a
 # hardened executor container, on the one path we spent the warm pool to
-# make fast. The bundled map ships with the pinned litellm version and is
-# what ``price_usage`` reads anyway. ``setdefault``, so an operator who
-# genuinely wants fresh prices can still export the opposite.
+# make fast. The runner prices nothing from the map: turns are priced by the
+# platform from the usage the runner reports. ``setdefault``, so an operator
+# can still export the opposite.
 os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
 
 
@@ -202,12 +202,18 @@ def main() -> None:
     stdin lines are live-steering injections (``{"steer": …}``)."""
     import threading
 
+    from narranexus.platform.utils.logging import setup_stderr_logging
     from narranexus_plugins.frameworks_nexus_power.core._nexus_power_impl.harness.steering import (
         QueueSteeringInlet,
     )
     from narranexus_plugins.frameworks_nexus_power.core._nexus_power_impl.session.event_log import (
         ndjson_line,
     )
+
+    # This process runs a whole turn (helper replies, user input) and never
+    # calls setup_logging(): keep loguru's stderr sink, minus frame locals
+    # in tracebacks.
+    setup_stderr_logging()
 
     async def _run() -> int:
         # This process runs the turn: the framework's own seats
@@ -263,8 +269,8 @@ def main() -> None:
         def _reader_body() -> None:
             # Thread-side fire-and-forget: catch so a stray exception collapses
             # to ONE line instead of a multi-line traceback (incident lesson #2,
-            # thread variant). Honest scope: the runner never calls
-            # setup_logging(), so loguru keeps its default stderr sink — this
+            # thread variant). Honest scope: the runner keeps a stderr sink
+            # (setup_stderr_logging above, never setup_logging()) — this
             # line DOES reach stderr, and the driver may surface it in a
             # non-zero turn's stderr tail. That is a readability win over a raw
             # traceback, not stderr suppression; WARNING (not DEBUG) because it

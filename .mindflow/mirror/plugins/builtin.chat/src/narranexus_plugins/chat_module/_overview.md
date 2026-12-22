@@ -1,6 +1,6 @@
 ---
 code_dir: plugins/builtin.chat/src/narranexus_plugins/chat_module/
-last_verified: 2026-08-20
+last_verified: 2026-12-02
 ---
 
 # chat_module/ — 对话与外部接入模块
@@ -9,7 +9,7 @@ last_verified: 2026-08-20
 
 ChatModule 承担两个职责：
 
-1. **对话历史管理**：维护 Agent 与用户之间的双轨记忆（长期：当前 Narrative 的 EverMemOS 语义记忆；短期：最近 15 条跨 Narrative 消息），并在执行后把本轮对话写入持久存储。
+1. **对话历史管理**：维护 Agent 与用户之间的双轨记忆（长期：当前 Narrative 的对话历史，从 ChatModule 的 DB 存储读取，跳过 `message_type=activity` 的后台活动行，非 chat 来源（job/a2a 等）只保留 assistant 侧；短期：最近 15 条跨 Narrative 消息），并在执行后把本轮对话写入持久存储。
 
 2. **外部接入门户**：`chat_trigger.py` 实现了符合 Google A2A 协议的 HTTP API Server，是整个 Agent 系统对外暴露的唯一标准入口。
 
@@ -29,6 +29,5 @@ ChatModule 承担两个职责：
 ## 和外部目录的协作
 
 - `EventMemoryModule`（`event_memory_module/`）是 ChatModule 的存储后端：长期历史通过 `search_instance_json_format_memory` 读取，`add_instance_json_format_memory` 写入
-- `MemoryModule` 把 EverMemOS 查询结果缓存在 `ctx_data.extra_data["evermemos_memories"]`，ChatModule 的 `gather` 优先读取这个缓存作为长期记忆的来源
 - `repository/InstanceRepository.get_chat_instances_by_user()` 用于短期记忆加载（查询用户在其他 Narrative 里的 Chat 实例）
 - `agent_runtime/AgentRuntime` 被 `chat_trigger.py` 直接调用来处理外部 A2A 请求

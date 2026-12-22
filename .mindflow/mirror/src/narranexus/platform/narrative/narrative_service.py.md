@@ -1,10 +1,39 @@
 ---
 code_file: src/narranexus/platform/narrative/narrative_service.py
-last_verified: 2026-08-27
+last_verified: 2026-12-02
 stub: false
 ---
 
 # narrative_service.py — Narrative 统一门面
+
+## 2026-11-26 — 凭据解析改为 `await decision_endpoint_for_turn(agent_id)`
+
+解析需要 agent id(云端先取该 agent 的网关 key,冷缓存时走一次 quota-api),所以
+变成 async 调用,返回 `TurnDecisionCredential(endpoint, skip_verdict)`;没有 endpoint
+时 `merged_skip` 直接取 `skip_verdict`(`no_credential` 或新增的
+`key_service_unavailable`,词表与取值规则见 [[merged_router]]),本文件不认识免费档。
+取不到网关 key 不算解析异常(落到下一个来源);解析抛异常仍是 `credential_error`。
+解析仍在合并路径之前(快门轮次冷缓存时也付一次取 key,每进程每 agent 一次、上限
+2s);为何不后移见 [[merged_router]]。
+
+## 2026-11-25 — 合并路径的进入条件:开关开 **且** 本轮解析到决策凭据
+
+`select()` 的提前 return 现在先调 `merged_router.decision_endpoint_for_turn()`
+(函数内 import——开关关时既不 import 也不解析):有凭据 → `_select_merged(...,
+decision_endpoint=…)`;开关开但本轮没有合格凭据(无平台 key,agent owner 的 active
+helper 槽也没有同 host 的 key)→ 记一行 debug 后落到下面的两次调用路径,原样执行;
+解析本身抛异常 → 记 warning(只含类型名)后同样走两次调用路径;开关关 → 两次调用
+路径逐字节不变。
+
+**开关开却没走合并路径的轮次在审计行里留痕**:`select()` 用局部量 `merged_skip`
+记下原因,在两次调用路径唯一的审计写入点写进 `merged_verdict`——无合格凭据 =
+`no_credential`,解析抛异常 = `credential_error`,开关关 = 空串。`merged_call`
+仍为 0(该列标的是"走了合并路径")。于是"合并路径覆盖了多少轮"是一条 SQL,不靠
+翻日志;无凭据那条日志因此降到 debug(每轮一条且内容相同),解析异常仍是 warning。
+两次调用路径的每一行(含连续性短路行)都经过这一个写入点。`_select_merged` 不再传 `awareness`(决策请求不含它;两次调用路径
+的 continuity 照旧用)。合并路径一旦选定,调用失败走 `_land_failure`,**不**回落
+到 LLM 路径。
+
 
 ## 2026-08-27(round 7)— 委托改传三个协作者
 
@@ -55,7 +84,7 @@ test_a_background_continuation_turn_is_not_recorded 钉住。这是范围选择
 走 `_select_merged`。刻意是提前 return 而不是把分支织进方法体 —— 它下面的
 所有代码就是今天的两次调用路径**原样**,于是"开关关 = 今天的行为"是一条
 可以读出来的性质,不是一句要人相信的话(测试 `test_with_the_switch_off_the_
-two_call_path_is_untouched` 连 `build_merged_prompt` 都设成地雷)。
+two_call_path_is_untouched` 把凭据解析与请求组装都设成地雷)。
 
 **为什么值得做**(spec `2026-08-25-merged-routing-design.md` §4):prod 7 天
 真人轮 n=189 里 43 轮付两次调用,串行 p50 8,924ms / 均值 13,004ms,而整个
@@ -323,7 +352,7 @@ anchor, so it's the narrative the user is actually looking at.
 
 ## 为什么存在
 
-AgentRuntime 在编排流水线时不应该知道"向量检索是怎么做的"或"embedding 是什么时候更新的"。`NarrativeService` 就是这层隔离：它把七八个私有实现类（`NarrativeCRUD`、`NarrativeRetrieval`、`NarrativeUpdater`、`InstanceHandler`、`PromptBuilder`、`ContinuityDetector`）统一包装成四类公开操作——select、update、CRUD、instance management。
+AgentRuntime 在编排流水线时不应该知道"检索是怎么做的"或"Narrative 摘要是什么时候更新的"。`NarrativeService` 就是这层隔离：它把七八个私有实现类（`NarrativeCRUD`、`NarrativeRetrieval`、`NarrativeUpdater`、`InstanceHandler`、`PromptBuilder`、`ContinuityDetector`）统一包装成四类公开操作——select、update、CRUD、instance management。
 
 ## 上下游关系
 
@@ -333,7 +362,7 @@ AgentRuntime 在编排流水线时不应该知道"向量检索是怎么做的"�
 
 ## 设计决策
 
-`select()` 的逻辑分两条路：如果 `ContinuityDetector` 判断当前 query 属于 session 里记录的那条 Narrative（连续性为真），就**直接返回那条活跃主 Narrative**（2026-06-04 起：embedding 退役后不再做「补充 Top-K 候选」的向量检索）；如果连续性为假或没有 session，则走 `NarrativeRetrieval.retrieve_top_k()`——**纯 BM25 关键词检索**（name+summary+topic_keywords），低置信度时再由 LLM unified-match 仲裁。整条路径零向量、零 EverMemOS。主 Narrative 强制排在第一位这个设计是有意的，确保 AgentRuntime 的 step_2 在 contextruntime 组装时总能优先渲染主线 events。
+`select()` 的逻辑分两条路：如果 `ContinuityDetector` 判断当前 query 属于 session 里记录的那条 Narrative（连续性为真），就**直接返回那条活跃主 Narrative**（2026-06-04 起：embedding 退役后不再做「补充 Top-K 候选」的向量检索）；如果连续性为假或没有 session，则走 `NarrativeRetrieval.retrieve_top_k()`——**纯 BM25 关键词检索**（name+summary+topic_keywords），低置信度时再由 LLM unified-match 仲裁。整条路径零向量。主 Narrative 强制排在第一位这个设计是有意的：下游一律把 `narrative_list[0]` 当主线（`RunContext.main_narrative`）。
 
 `update_with_event()` 有两个重要 flag：`is_main_narrative` 控制是否做完整的 LLM 动态更新（更新 name、current_summary、topic_keywords），`is_default_narrative` 控制是否只加 event_id 而跳过一切其他更新（default Narrative 是全局共享的兜底分类，不允许被某一次对话"污染"摘要）。
 
@@ -341,7 +370,7 @@ AgentRuntime 在编排流水线时不应该知道"向量检索是怎么做的"�
 
 ## Gotcha / 边界情况
 
-`_updater.set_vector_store(self._retrieval.vector_store)` 曾经是为了让 `_retrieval` 和 `_updater` 共享同一个 `VectorStore`，保证 embedding 更新后检索侧立刻可见。**2026-06-04 起这层耦合已失效**：随统一记忆改造，narrative 路由改为 BM25（name+summary+keywords 词法匹配），`_updater` 不再维护任何 embedding/VectorStore，`check_and_update_embedding` / `force_update_embedding` / `_async_embedding_update` 全部删除。这行 `set_vector_store` 目前是无害的遗留物，待读路径向量代码一并清理时移除——不再有"别删掉"的理由。
+`_retrieval` 和 `_updater` 之间曾经靠 `set_vector_store` 共享同一个 `VectorStore`，保证 embedding 更新后检索侧立刻可见。随 2026-06 统一记忆改造，narrative 路由改为 BM25，`VectorStore` 和 `set_vector_store` 已不在代码中，这条接线随之消失；两者现在都经 `set_event_service()` 注入同一个 `EventService`。
 
 连续性检测失败（LLM 报错）会静默 fallback 到"不连续"，不会抛出异常。这意味着偶发的 LLM 调用超时不会影响主流程，但会导致该轮对话建出一个新 Narrative，引起记忆碎片化。高并发下值得监控 `"Continuity detection failed"` 日志。
 

@@ -151,6 +151,12 @@ class ProviderConfig(BaseModel):
 # Slot Configuration
 # =============================================================================
 
+#: The neutral thinking switch an agent slot stores: "" = auto (the adapter
+#: passes nothing), "on", "off". Frameworks that carry the value past their
+#: adapter (NexusPower's wire contracts) type it with this same alias.
+ThinkingSetting = Literal["", "on", "off"]
+
+
 class SlotConfig(BaseModel):
     """
     Assignment of a provider + model to a functional slot.
@@ -166,7 +172,7 @@ class SlotConfig(BaseModel):
     """
     provider_id: str = Field(..., description="Reference to ProviderConfig.provider_id")
     model: str = Field(..., description="Model name, e.g. 'BAAI/bge-m3'")
-    thinking: Literal["", "on", "off"] = Field(
+    thinking: ThinkingSetting = Field(
         default="",
         description="Neutral thinking switch: '' = auto (adapter passes nothing)",
     )

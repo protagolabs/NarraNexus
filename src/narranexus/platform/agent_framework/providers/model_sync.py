@@ -632,4 +632,10 @@ async def refresh_free_tier_models(db, *, ledger: dict[str, Any] | None = None) 
 
 if __name__ == "__main__":
     import sys
+
+    from narranexus.platform.utils.logging import setup_stderr_logging
+
+    # Operator CLI (make target): loguru's stderr sink, minus frame locals
+    # in tracebacks (the sync frames hold provider keys).
+    setup_stderr_logging()
     sys.exit(asyncio.run(_cli()))

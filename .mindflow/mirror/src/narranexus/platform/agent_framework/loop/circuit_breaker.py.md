@@ -1,8 +1,44 @@
 ---
 code_file: src/narranexus/platform/agent_framework/loop/circuit_breaker.py
-last_verified: 2026-09-11
+last_verified: 2026-12-06
 stub: false
 ---
+
+## 2026-12-06 — 逗号计数与连字符 id 不再触发 AUTH / TRANSIENT；与 Job 层的分歧核实
+
+AUTH 一步读 `is_auth_like_error`，其 401/403 模式原先把逗号分组数字的尾巴（`prompt is 12,401 characters long`）和连字符 id
+（`req-401-9f`）当成状态码：连续 3 次就 PAUSE 并让 owner 换一把好 key；而 Job 层 `_is_auth_failure`（共享谓词）对
+`12,401` 早就不中——这是一处生产文本能触发的真实分歧，现在由 [[failure.py]] 两套匹配器共用逗号 / 连字符边界消除（连字符只认 ASCII 单词：`请求失败-401` 这类中文词隔着连字符的报文两边仍都判 AUTH）。TRANSIENT
+一步的 `mentions_http_status` 不再把 `trace-503-7` 当 503。`_looks_transient` 统一把小写后的文本交给两种检查（模式本身
+`IGNORECASE`，行为不变）。
+
+12-03 条目记的「已知不一致」（`http_401`、`status_401`、句末 `HTTP 401.`、复数、紧挨中文的 401：熔断器判 BUSINESS、
+Job 判 AUTH）核实后不改代码：两边的错误文本来自同一批 provider 报错，而 `http_{status}` / `status_{...}` 只由渠道客户端
+（Slack / Telegram / Narra 的发送结果，进的是工具输出）、decision model 的 `category`（只记日志、turn 照常）和 Job 的
+`run_once`（`status_` 后面是 Job 状态字符串，不是数字）拼出，不会成为一个 turn 的错误消息；litellm / openai / anthropic /
+httpx / aiohttp 客户端代码里也没有这种渲染。真实 401 文本总带 `Unauthorized` / `authentication` / `invalid api key` 等词，
+两边一致判 AUTH。
+
+锁：`test_agent_circuit_breaker.py` 的 `test_comma_groups_and_hyphen_ids_are_not_statuses_for_the_breaker`、
+`test_a_comma_grouped_401_never_pauses_the_agent`（经 `record_failure` 落库：BUSINESS + COOLING，无暂停原因）。
+
+## 2026-12-03 — TRANSIENT 的状态码按整数匹配，不再按数字子串
+
+`_TRANSIENT_MARKERS` 原先含裸 `"429"/"502"/"503"/"504"`，任何文本只要**包含**这几位数字就判
+TRANSIENT：provider URL 的端口（50443 含 504）、token 数（1504）、时间戳、带日期的模型 id、请求 id。
+因为 TRANSIENT 先于 AUTH，一个挂在这种端口后面的 401 永远只 COOLING、不 PAUSE（死 key 不停重试、
+owner 收到的是「transient 连击」而不是暂停+重配提示）；BUSINESS 被误判时，第 5 次的连击告警从
+平台内部审计改投 owner。现在词表只留文字 marker，状态码走 [[failure.py]] 的
+`mentions_http_status(text, 429, 502, 503, 504)`（Job 层的 401、AND 组里的 `HttpStatus` 用的也是它）。独立出现的状态码
+（`Error code: 429`、`'503 Service Unavailable'`、`status 502`、`API Error: 504 {...}`、句末
+`HTTP 503.`、`http_502`）仍判 TRANSIENT；分类顺序与各类别的处置不变。锁：
+`test_agent_circuit_breaker.py` 的 `test_a_status_code_alone_still_classifies_transient`、
+`test_digits_inside_a_longer_number_do_not_make_a_failure_transient`、
+`test_a_dead_key_behind_a_digit_port_pauses`，以及 `tests/nexus_power/test_provider_error_retry.py`
+里真实假 provider 分别监听含 401 / 402 / 403 / 504 端口的 `test_a_status_digit_inside_the_provider_port_flips_no_platform_verdict`。
+已知不一致（本次不动）：AUTH 一步用的是 `is_auth_like_error`（底下是 `_CREDENTIAL_STATUS_PATTERN`）和
+`response_processor._is_auth_failure`，前者不认 `http_401`、句末 `HTTP 401.`、紧挨中文的 401——这类只有状态码、没有凭据词的报文
+熔断器判 BUSINESS，而 Job 层 `_is_auth_failure` 会按 401 暂停。
 
 ## 2026-09-11（PR #394 rebase 到 #396 之后）— 探测结算与三道豁免并存
 

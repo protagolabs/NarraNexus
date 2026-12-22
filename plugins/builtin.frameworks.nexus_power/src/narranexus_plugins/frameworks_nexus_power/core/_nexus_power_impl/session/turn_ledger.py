@@ -10,7 +10,9 @@ illegal paths simply do not exist as methods):
   1. tool_use/tool_result pairing — an interruption can only close open
      calls through ``synthesize_interrupted_results``;
   2. role alternation in the projected provider messages — assistant
-     blocks fold at step boundaries, tool messages follow their calls;
+     blocks fold at step boundaries, a step that follows a text-only
+     assistant message (the loop's continuation of cut text) folds into
+     that message, tool messages follow their calls;
   3. seq monotonicity — this class is the only seq allocator.
 
 "Entry is schema": ``entries()`` rows persist verbatim as future
@@ -68,7 +70,7 @@ class TurnLedger:
         self._seq = (max((e.seq for e in self._entries), default=-1)) + 1
         self._open: dict[str, ToolCall] = {}
         self._usage = Usage()
-        self._last_input_tokens = 0
+        self._last_context_tokens = 0
         self._steps = 0
         # Projection state: provider messages appended this turn, plus the
         # seq -> message-index map compaction substitution keys off.
@@ -127,8 +129,8 @@ class TurnLedger:
             if not isinstance(usage, Usage):
                 usage = Usage(**dict(usage))
             self._usage = self._usage + usage
-            if usage.input_tokens:
-                self._last_input_tokens = usage.input_tokens
+            if usage.context_tokens:
+                self._last_context_tokens = usage.context_tokens
             self._fold_step_message()
             self._steps += 1
             return [
@@ -226,7 +228,7 @@ class TurnLedger:
         self._turn_messages.append({"role": "tool", "tool_call_id": call_id, "content": content})
         return [event]
 
-    def discard_step(self) -> None:
+    def discard_step(self) -> tuple[str, str]:
         """Throw away the step currently being streamed.
 
         A retried MODEL_STREAM has to start from the same ledger state as
@@ -234,18 +236,39 @@ class TurnLedger:
         stream left the first attempt's text and tool calls behind: the
         replay appended its text a second time and re-emitted the same
         ``call_id``, which the duplicate guard in ``record_model_event``
-        turns into a hard failure (latent under the v1 ``NoRetry``
-        default, immediate once ``StepRetry`` is bound).
+        turns into a hard failure whenever ``StepRetry`` (the production
+        retry seat) replays such a step.
 
         Only the UNCOMMITTED step is affected — ``_fold_step_message``
         has not run, so no message has been produced yet, and calls from
         earlier steps already carry their results.
+
+        Returns the discarded ``(text, thinking)``: the loop may keep the
+        text after all (``keep_fragment``) when it resumes the step.
         """
+        discarded = "".join(self._step_text), "".join(self._step_thinking)
         for call in self._step_calls:
             self._open.pop(call.id, None)
         self._step_calls = []
         self._step_text = []
         self._step_thinking = []
+        return discarded
+
+    def keep_fragment(self, text: str, thinking: str) -> None:
+        """Commit what ``discard_step`` returned for a broken attempt — its
+        text and the CoT behind it, never its calls — as a text-only
+        assistant message: the message the loop's resumed step continues
+        and folds into. The text was already streamed, so what is stored
+        matches what the consumer received.
+
+        Precondition: called directly after ``discard_step()``, with the
+        non-blank text it returned — no step open, so no call can ride
+        along unanswered and no CoT is left behind for the next step.
+        """
+        assert text.strip() and not self._step_calls and not self._step_text, (
+            "keep_fragment must directly follow discard_step()")
+        self._step_text, self._step_thinking = [text], [thinking]
+        self._fold_step_message()
 
     def synthesize_interrupted_results(self, reason: str) -> list[LoopEvent]:
         """Close every open call with a synthetic result so pairing holds
@@ -294,10 +317,15 @@ class TurnLedger:
         *,
         model: str,
         structured_output: Any = None,
-        cost_usd: float | None = None,
+        continuations: int = 0,
+        empty_continuations: int = 0,
     ) -> LoopEvent:
         """Turn closure — the billing chain's single data source; every
-        termination path must emit exactly one of these."""
+        termination path must emit exactly one of these. ``continuations``
+        (times the loop decided to continue: cap cuts and broken-stream
+        resumes) and ``empty_continuations`` (continuation steps that added
+        nothing and were not stopped by the output cap) are diagnostics: a long reply is continued as often as it
+        is cut, never capped."""
         self._fold_step_message()
         return self._emit(
             "model",
@@ -307,7 +335,8 @@ class TurnLedger:
                 "model": model,
                 "num_steps": self._steps,
                 "structured_output": structured_output,
-                "cost_usd": cost_usd,
+                "continuations": continuations,
+                "empty_continuations": empty_continuations,
             },
             usage=self._usage,
         )
@@ -325,8 +354,12 @@ class TurnLedger:
     def total_usage(self) -> Usage:
         return self._usage
 
-    def last_input_tokens(self) -> int:
-        return self._last_input_tokens
+    @property
+    def thread_id(self) -> str:
+        return self._thread_id
+
+    def last_context_tokens(self) -> int:
+        return self._last_context_tokens
 
     def num_steps(self) -> int:
         return self._steps
@@ -362,13 +395,36 @@ class TurnLedger:
     # ------------------------------------------------------------------
 
     def _fold_step_message(self) -> None:
-        """Fold the current step's text + calls into one assistant message."""
+        """Fold the current step's text + calls into one assistant message.
+
+        When the previous turn message is an assistant message without
+        tool calls, this step continues it (the loop asked for the rest of
+        cut text; nothing else puts two steps back to back without a user
+        or tool message between them), so the step folds INTO that message:
+        text appended, this step's calls attached, and reasoning joined in
+        order with a blank line between the steps' CoTs — every step that
+        wrote part of this message's text contributes its own reasoning,
+        unlike an empty step's abandoned CoT, which is discarded. This
+        turn's projection then holds the reply as one message and roles keep
+        alternating on every route; cross-turn history is rebuilt from the
+        event log by ``history_projection``, which folds consecutive
+        monologue the same way. A message that already carries tool calls is
+        never extended — its results follow it. The merged message replaces
+        the old one rather than mutating it, since earlier requests still
+        hold the old dict."""
         if not self._step_text and not self._step_calls:
             return
         message: ProviderMessage = {"role": "assistant"}
         text = "".join(self._step_text)
-        message["content"] = text if text else None
         thinking = "".join(self._step_thinking)
+        previous = self._turn_messages[-1] if self._turn_messages else {}
+        continues = previous.get("role") == "assistant" and not previous.get("tool_calls")
+        if continues:
+            text = (previous.get("content") or "") + text
+            thinking = "\n\n".join(
+                part for part in (previous.get("reasoning_content") or "", thinking) if part
+            )
+        message["content"] = text if text else None
         if thinking:
             message["reasoning_content"] = thinking
         if self._step_calls:
@@ -385,7 +441,10 @@ class TurnLedger:
                 }
                 for call in self._step_calls
             ]
-        self._turn_messages.append(message)
+        if continues:
+            self._turn_messages[-1] = message
+        else:
+            self._turn_messages.append(message)
         self._step_text = []
         self._step_calls = []
         self._step_thinking = []

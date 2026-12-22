@@ -1,6 +1,6 @@
 ---
 code_file: src/narranexus/platform/context_runtime/context_runtime.py
-last_verified: 2026-10-30
+last_verified: 2026-12-02
 stub: false
 ---
 
@@ -576,8 +576,6 @@ Without this class, the assembly logic would bleed into `AgentRuntime` steps, ea
 **`run()` always appends the current user input as the final message.** The current turn's `input_content` (from `ctx_data`) is appended to `final_messages` after all history is inserted. If a caller accidentally includes the current turn in the `chat_history` they pass to `ContextRuntime`, the LLM will see it twice — once in the history position and once as the trailing user message. `ChatModule` is responsible for ensuring `chat_history` contains only prior turns.
 
 **Auxiliary Narrative summaries are computed twice if `extract_narrative_data()` is disabled.** The commented-out `extract_narrative_data()` call would have populated `ctx_data.extra_data["auxiliary_narratives"]`. Because it is disabled, `build_complete_system_prompt()` has a fallback that extracts the same summaries directly from `narrative_list[1:]`. Any change to the auxiliary Narrative summary format must be applied in both places (the fallback block and the `extract_narrative_data()` method body), otherwise the two paths will diverge when `extract_narrative_data()` is eventually re-enabled.
-
-**`evermemos_memories` enriches auxiliary Narrative summaries.** If the orchestrator layer passes `evermemos_memories` into `run()`, it gets injected into `ctx_data.extra_data` and later consumed inside `_build_auxiliary_narratives_prompt()` to append "Related Content" snippets. If `evermemos_memories` is `None` (the default), the section appears without enrichment and no error is raised. The enrichment path is Phase 3 functionality; leaving it `None` is the safe default.
 
 **Bootstrap detection performs a raw SQL `COUNT(*)` query.** The Bootstrap injection block bypasses the Repository layer and issues `db.execute("SELECT COUNT(*) AS cnt FROM events WHERE agent_id = %s", ...)` directly. This is intentional to avoid pulling in `EventRepository` as a dependency, but it means the query is not covered by the standard repository test harness and will silently return `event_count = 0` if the query fails, which keeps the bootstrap prompt active longer than intended.
 

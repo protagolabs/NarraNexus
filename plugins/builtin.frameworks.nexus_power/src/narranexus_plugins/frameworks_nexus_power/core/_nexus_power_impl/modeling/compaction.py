@@ -109,10 +109,10 @@ class ToolResultPruner:
         self._min_chars = min_prunable_chars
 
     def should_compact(self, ledger: LedgerView, profile: ProviderProfile) -> bool:
-        last_input = ledger.last_input_tokens()
-        if not last_input:
+        last_context = ledger.last_context_tokens()
+        if not last_context:
             return False
-        return last_input >= profile.context_window * self._trigger_ratio
+        return last_context >= profile.context_window * self._trigger_ratio
 
     async def compact(
         self, ledger: LedgerView, profile: ProviderProfile
@@ -150,7 +150,7 @@ class ToolResultPruner:
 
     def _target_savings_chars(self, ledger: LedgerView, profile: ProviderProfile) -> int:
         overflow_tokens = max(
-            0, ledger.last_input_tokens() - int(profile.context_window * 0.5)
+            0, ledger.last_context_tokens() - int(profile.context_window * 0.5)
         )
         return overflow_tokens * _CHARS_PER_TOKEN
 

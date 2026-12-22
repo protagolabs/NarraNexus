@@ -1,10 +1,35 @@
 ---
 code_file: src/narranexus/platform/narrative/models.py
-last_verified: 2026-09-04
+last_verified: 2026-12-02
 stub: false
 ---
 
 # models.py — Narrative 模块所有数据模型的唯一来源
+
+## 2026-11-26(补)— 再多一个取值 `key_service_unavailable`
+
+本部署有 per-agent 决策 key 服务、它这一轮给不出 key、且没有别的凭据合格时,两次
+调用路径的行写 `key_service_unavailable`(而非 `no_credential`);`no_credential` 只
+留给没有 key 服务的部署。合并覆盖率的分母因此是三个取值。列宽 `VARCHAR(32)` 装得下
+(23 字符,有测试钉住全部 `VERDICT_*` 都 ≤ 32)。
+
+## 2026-11-26 — `merged_verdict` 在两次调用路径上多了两个取值
+
+开关开但本轮没走合并路径时,两次调用路径的审计行把原因写进 `merged_verdict`:
+`no_credential`(没有合格的决策凭据)/ `credential_error`(解析凭据时抛异常);
+开关关仍是空串,`merged_call` 仍是 0。合并路径上的取值不变(`continue_anchor |
+match | participant | new | no_topic | failed`)。读法:合并覆盖率 =
+`merged_call = 1` 的行数 ÷(它 + 这两个取值的行数)。快速路径的行
+(`selection_method='fast'`)不看开关,始终是空串,所以空串不等于"开关关"。
+
+## 2026-11-25 — `merged_input_chars` / `merged_truncated` 的口径随决策模型改变
+
+合并路径的判决改由决策模型作出后:`merged_input_chars` = 序列化后的决策请求
+(state + 全部问题)的字符数(原为 LLM instructions + user_input);
+`merged_truncated` 的字段码变为 prev_response / prev_query / query / participants
+(awareness 与 anchor_summary 不再出现)。开关在 prod 从未开过,没有存量行受影响;
+列类型与可空性不变。合并行现在只写在"开关开且本轮有决策凭据"的轮上。
+
 
 ## 2026-08-26 — `RoutingAudit` 的合并路由八列(全部可空、纯增量)
 
@@ -224,25 +249,21 @@ Narrative、Event、ConversationSession 三个核心数据结构原本分散在�
 
 ## 设计决策
 
-**Narrative 是路由索引，不是内容容器。** `Narrative.routing_embedding` 是用来"找到这条线"的，`event_ids` 是指向事件列表的引用而非事件内容本身。实际的对话内容存在 Event 里，Narrative 只存摘要（`topic_hint`、`dynamic_summary`）。这个设计让 Narrative 对象保持轻量，可以整体加载进内存；Event 按需批量加载。
+**Narrative 是路由索引，不是内容容器。** 用来"找到这条线"的是 `searchable_text()`（name + current_summary + 尚无真实 summary 时的 description（创建占位 summary 不算，见 `description_if_unsummarised()`）+ topic_keywords，BM25 路由与 unified memory 索引共用这一个定义）；`routing_embedding` 已无模型字段，也已从 `schema_registry` 注销，代码不再读写；仓库里没有删列迁移，所以老库里可能仍留着这一物理列。`event_ids` 是指向事件列表的引用而非事件内容本身。实际的对话内容存在 Event 里，Narrative 只存摘要（`narrative_info.current_summary`、`dynamic_summary`）。`topic_hint` 是创建时写入一次的首条查询，不参与路由；除持久化 / bundle 导出外，已知读者有 `backend/routes/me.py`（返回给前端展示）和 `context_runtime.extract_narrative_data()` 拿它做辅助 Narrative 摘要的首选值（为空才退到 `current_summary`）——后者与 `models.py` 字段注释「never feed it to … a prompt」相抵触，属代码侧问题，不在本文档范围。这个设计让 Narrative 对象保持轻量，可以整体加载进内存；Event 按需批量加载。
 
 `NarrativeActorType.PARTICIPANT` 是 2026-01-21 新增的类型，专门支持"目标客户"场景——Job 的目标用户会以 PARTICIPANT 身份加入 Narrative 的 actors，让该用户发消息时也能匹配到这条 Narrative。这条逻辑在 `services/instance_sync_service.py` 的 `_add_participant_to_narrative()` 里实现。
 
 `Narrative.main_chat_instance_id` 字段标注为 Deprecated（2026-01-21），保留仅为数据库兼容性，不要在新代码里读写它。
 
-`NarrativeSelectionResult.evermemos_memories` 是 Phase 2 引入的 EverMemOS 缓存透传字段，格式自由度高（`Dict[str, Any]`）。如果 EverMemOS 未启用，这个字段是空 dict，不影响正常流程。
-
 ## Gotcha / 边界情况
 
 `Narrative.is_special` 字段默认是 `"other"`，只有系统预置的 8 个默认 Narrative 会被设为 `"default"`。`ContinuityDetector` 对 default Narrative 有更严格的判断逻辑（一旦用户提到具体话题就切换 Narrative）。如果通过 API 手动创建 Narrative 并设置 `is_special="default"`，会导致这条 Narrative 被连续性检测器异常对待。
 
-`Event.env_context` 是自由 dict，里面存了模型名、执行参数等信息。`EmbeddingMigrationService` 在重建 Event embedding 时会从 `env_context.input` 字段读取输入内容，字段名必须匹配——如果某个触发路径没有在 `env_context` 里写入 `input` key，该 Event 的 embedding 重建会退化到用 final_output 估算。
+`Event.env_context` 是自由 dict，`EventCRUD.create()` 创建 Event 时写入 `input` / `anchor` / `timestamp`。`context_runtime.extract_narrative_data()` 从 `env_context["input"]` 取用户输入拼回 user/assistant 消息对——`input` 为空时，该 Event 在这组消息里只贡献 assistant 那一半。（旧的 `EmbeddingMigrationService` 已随 embedding 子系统删除。）
 
 ## 新人易踩的坑
 
 `ConversationSession` 和 `Narrative` 的关联是单向的：Session 持有 `current_narrative_id`，但 Narrative 里没有"谁的 session"字段。查"某用户的当前 Narrative"要通过 SessionService，不要去查 Narrative 表。
-
-`NarrativeSearchResult` 的 `episode_summaries` 和 `episode_contents` 是 EverMemOS 的专有字段，在纯向量检索路径下始终为空列表，不代表 Narrative 没有事件。
 
 ## 2026-09-04 · `TriggerType` is open (batch 4e)
 

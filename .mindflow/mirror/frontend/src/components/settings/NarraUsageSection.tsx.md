@@ -1,6 +1,6 @@
 ---
 code_file: frontend/src/components/settings/NarraUsageSection.tsx
-last_verified: 2026-08-19
+last_verified: 2026-12-03
 stub: false
 ---
 
@@ -25,7 +25,7 @@ stub: false
 ## 三个不能动的决定
 
 - **金额必须标成估算（`≈`）并说明原因。** `cost_records.total_cost_usd` 用 litellm
-  的**公开牌价**计价，而 NetMind 是聚合商、不按厂商直营价出账（[[model_pricing.py]]
+  的**公开牌价**计价（litellm 不认识的模型退回免费网关价目快照，快照可能落后于网关调价），而 NetMind 是聚合商、不按厂商直营价出账（[[model_pricing.py]]
   「LIST price, not invoice price」）。所以这个数回答的是「NarraNexus 大概消耗了多少」，
   **永远不能被呈现成能与上面的余额对账**。token 是精确测量的，所以让 token 当主角、
   金额退居说明行。

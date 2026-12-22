@@ -44,7 +44,7 @@ from narranexus.platform.utils.db.db_factory import get_db_client
 EXECUTION_STEPS = [
     {"type": "thinking", "content": "where would the deploy script live"},
     {"type": "tool_call", "tool_name": "Read",
-     "arguments": {"file_path": "/tmp/project/.evermemos/web.log"}},
+     "arguments": {"file_path": "/tmp/project/logs/web.log"}},
     {"type": "tool_output", "output": "[Errno 48] Address already in use"},
     {"type": "tool_call", "tool_name": "mcp__chat_module__send_message_to_user_directly",
      "arguments": {"agent_id": "a", "user_id": "u", "content": "端口 1995 被占用"}},

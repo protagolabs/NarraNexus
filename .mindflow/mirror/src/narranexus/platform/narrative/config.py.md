@@ -1,8 +1,44 @@
 ---
 code_file: src/narranexus/platform/narrative/config.py
-last_verified: 2026-08-27
+last_verified: 2026-12-02
 stub: false
 ---
+
+## 2026-11-26 — 凭据优先级前面多一个"agent 的网关 key"
+
+注释与 `_reject_invalid_decision_settings` 的 docstring 更新:云端配了免费档钱包服务
+(`FREE_TIER_WALLET_API_URL/_TOKEN`)时,每轮先用该 agent 的封顶网关 key(发往 quota-api
+随 key 返回的网关地址——不是 `FREE_TIER_GATEWAY_OPENAI_BASE_URL`,那是拒绝决策路由
+的沙箱代理),再平台 key,再 owner helper 槽 key。复用已有
+免费档设置,没有新增环境变量;启动校验逻辑不变——平台 key 为空依旧合法。
+
+## 2026-11-25 — 合并路由改用决策模型;凭据每轮解析;启动校验
+
+`NARRATIVE_MERGED_ROUTING_ENABLED=1` 现在的意思是"用决策模型路由"(无 LLM、无
+LLM 兜底)。新增 `NARRATIVE_DECISION_API_BASE / _API_KEY / _MODEL /
+_TIMEOUT_SECONDS` 与三个阈值 `NARRATIVE_DECISION_STAY / SWITCH / NO_TOPIC_THRESHOLD`
+(0.2 / 0.3 / 0.5),是这些值的**唯一定义**;客户端本身不读环境变量。
+
+**凭据每轮解析**(策略唯一住处 `decision_model.resolve_decision_endpoint`):平台
+key 可发送就用平台 key;否则 agent owner 的 active helper 槽 provider key(该轮
+ingress 装进 task 的配置),仅当其 base URL 的 host 等于
+`NARRATIVE_DECISION_API_BASE` 的 host;都没有 → 该轮走两次调用路径(正常部署形态,
+不是错误)。所以**开关开而平台 key 为空是合法的**;但平台 key 一旦设置就必须可发送
+(可打印 ASCII、无空白/控制字符、首尾不带引号),否则拒绝启动。
+
+**`NARRATIVE_DECISION_API_BASE` 的默认值不是硬编码**:取
+`settings.netmind_inference_url("openai")`,即本部署的 `NETMIND_INFERENCE_BASE`
+(dev 指 test.api.netmind.ai)+ openai 子路径——与 provider 卡生成 NetMind 地址同一条
+规则;显式设置该变量则覆盖。启动校验跑在派生后的值上。
+
+**启动校验**(`_reject_invalid_decision_settings`,只在开关开时):阈值不在
+[0, 1]、超时 ≤ 0、base 没有 host、平台 key 不可发送或首尾带引号(有的环境变量
+来源不剥引号,如 `docker run --env-file`;不拦的话带引号的 key 能启动但每轮 401)→ 拒绝启动。这些错不会让某一轮失败,而是静默
+关掉某个判决或所有用户 key 查找,所以在启动时拦。桶×合并互斥检查原样保留。
+
+删除 `MERGED_AWARENESS_MAX_CHARS`(决策请求不含 awareness)与
+`MERGED_ANCHOR_SUMMARY_MAX_CHARS`(锚点与其它候选一样走 `candidate_labels`)。
+注释块按新决策者重写;旧的退役条件条目指向的是已删除的合并 LLM prompt,一并移除。
 
 ## 2026-08-26 — `NARRATIVE_MERGED_ROUTING_ENABLED` + 合并 prompt 的输入预算
 
@@ -26,8 +62,7 @@ prompt 常量关时无引用;共享渲染块对 continuity/judge 字节相同(�
 是**读侧**上限:只裁 prompt 看到的内容,不改任何存储字段,全部保头。为什么
 两次调用时代不需要:那时每个 tier 只读字段的一个子集,而锚点块只在有锚点的
 轮次渲染;合并 prompt 每一轮都渲染全套,于是"某个字段偶尔很长"从一个 tier 的
-坏运气变成每一轮的延迟与账单。退役条件立单在
-`todo/2026-08-26-merged-routing-flag-retirement-condition.md`。
+坏运气变成每一轮的延迟与账单。
 
 ## 2026-08-16 — NARRATIVE_DEFAULT_BUCKETS_ENABLED（C-1 default 桶治理）
 
@@ -168,11 +203,11 @@ description 是人工撰写的、会进 judge 的候选清单,而 `GreetingAndCo
 
 ## 为什么存在
 
-Narrative 检索、连续性判断、embedding 更新是计算密集型操作，各阶段的阈值直接影响系统的记忆质量和 API 成本。把所有参数集中在一个单例对象里，有几个好处：实验调参时只需改一处；文档注释就在代码旁边，解释每个参数的含义和推荐范围；生产与开发环境可以通过替换此对象的字段来切换行为，不需要散落在各处的 if/else。
+Narrative 检索、连续性判断、LLM 动态更新是计算密集型操作，各阶段的阈值直接影响系统的记忆质量和 API 成本。把所有参数集中在一个单例对象里，有几个好处：实验调参时只需改一处；文档注释就在代码旁边，解释每个参数的含义和推荐范围；生产与开发环境可以通过替换此对象的字段来切换行为，不需要散落在各处的 if/else。
 
 ## 上下游关系
 
-**被谁用**：`_narrative_impl/retrieval.py` 读 `NARRATIVE_MATCH_HIGH_THRESHOLD`、`NARRATIVE_SEARCH_TOP_K`、`EVERMEMOS_*` 系列参数；`_narrative_impl/updater.py` 读 `NARRATIVE_LLM_UPDATE_MODEL`、`EMBEDDING_UPDATE_INTERVAL`；`_narrative_impl/continuity.py` 读 `CONTINUITY_LLM_MODEL`；`_event_impl/processor.py` 读 `MAX_RECENT_EVENTS`、`MAX_RELEVANT_EVENTS`；`session_service.py` 读 `SESSION_TIMEOUT`。
+**被谁用**（2026-12-02 按 `config.<常量>` grep 核对）：`_narrative_impl/retrieval.py` 读 `NARRATIVE_SEARCH_TOP_K`、`NARRATIVE_POOL_LIMIT`、`NARRATIVE_MATCH_RAW_FLOOR`、`NARRATIVE_MATCH_MARGIN_RATIO`、`NARRATIVE_MATCH_USE_LLM`、`NARRATIVE_DEFAULT_BUCKETS_ENABLED`、`SUMMARY_MAX_LENGTH`、`DESCRIPTION_MAX_LENGTH`；`_narrative_impl/_retrieval_llm.py` 读 `NARRATIVE_JUDGE_LLM_*`；`_narrative_impl/continuity.py` 读 `CONTINUITY_LLM_MODEL`、`CONTINUITY_LLM_REASONING_EFFORT`；`_narrative_impl/updater.py` 读 `NARRATIVE_LLM_UPDATE_*`、`DESCRIPTION_MAX_LENGTH`；`_narrative_impl/crud.py` 读 `DESCRIPTION_MAX_LENGTH`；`_narrative_impl/anchor_rules.py` 读 `NARRATIVE_DEFAULT_BUCKETS_ENABLED`；`_narrative_impl/merged_router.py` 读 `NARRATIVE_DECISION_*`、`MERGED_PREV_RESPONSE_MAX_CHARS`、`MERGED_QUERY_MAX_CHARS`；`_narrative_impl/merged_select.py` 读 `MERGED_MENU_SIZE`、`MERGED_PARTICIPANT_MAX_CANDIDATES`；`narrative_service.py` 读 `NARRATIVE_MERGED_ROUTING_ENABLED`、`NARRATIVE_SHADOW_POOL_RECORD`、`NARRATIVE_MATCH_RAW_FLOOR`、`FAST_ANCHOR_OVERRIDE_FLOOR`、`MAX_NARRATIVES_IN_CONTEXT`；`_event_impl/processor.py` 与 `context_runtime/context_runtime.py` 读 `MAX_RECENT_EVENTS`、`MAX_EVENTS_IN_CONTEXT`。
 
 **依赖谁**：无外部依赖，纯 Python 类。文件末尾导出单例 `config = NarrativeConfig()`，调用方通过 `from .config import config` 获取。
 
@@ -182,15 +217,11 @@ Narrative 检索、连续性判断、embedding 更新是计算密集型操作，
 
 `NARRATIVE_LLM_UPDATE_INTERVAL` 2026-07-24 起就在这里（NarrativeConfig 类属性）——包根那个只剩单常量的全局 config.py 已删除，narrative 是它唯一的消费者，「全局/局部」的历史分工不复存在。
 
-`EVERMEMOS_ENABLED = False` 现在是默认值——云端部署目前没有运行 EverMemOS 服务，开着会让 backend 在每次 hook 写入时打 ConnectError。打开前先确保 EverMemOS 服务已经跑起来；retrieval.py 在禁用时直接走纯向量检索路径，不会触碰 HTTP 客户端。配套的 belt-and-suspenders 在 `utils/evermemos/client.py:get_evermemos_client` 里——禁用时返回 no-op stub，覆盖那些没显式 gate 的调用方。
-
 `ENABLE_HIERARCHICAL_STRUCTURE = False` 和 `ENABLE_AUTO_SPLIT = False` 是 Phase 2 预留的功能开关，目前代码里没有对应实现，改成 True 没有效果。
 
 ## Gotcha / 边界情况
 
-`VECTOR_SEARCH_MIN_SCORE = 0.0` 意味着向量搜索没有最低分过滤，所有 Narrative 都会进入候选集再由 LLM judge 裁决。这是有意设计的，用宽松召回 + 精准 LLM 判断替代严格阈值过滤，但候选集如果很大（几百条 Narrative），LLM judge 的 prompt 会很长。如果发现 LLM judge 超出 token 限制，可以调高这个值做初步过滤。
-
-`EMBEDDING_MODEL = "text-embedding-3-small"` 修改后需要重新生成所有历史 embedding，因为新旧模型的向量空间不兼容，直接混用会导致语义检索结果完全错乱。有专门的 `EmbeddingMigrationService` 处理这种迁移，但需要手动触发。
+这里没有任何向量 / embedding 参数：`VECTOR_SEARCH_MIN_SCORE`、`EMBEDDING_MODEL` 和 `EmbeddingMigrationService` 都已随 2026-06-09 unified-memory 重构删除，检索打分是 BM25。默认路径（`NARRATIVE_MERGED_ROUTING_ENABLED` 关）下，BM25 分数门由 `NARRATIVE_MATCH_RAW_FLOOR` / `NARRATIVE_MATCH_MARGIN_RATIO` 设定（见上文条目，别调高 floor），低分时是否调用 LLM 判官由 `NARRATIVE_MATCH_USE_LLM` 决定；开启合并路由后仲裁走另一条路径。`NARRATIVE_POOL_LIMIT` 是每轮载入候选池的上限。
 
 ## 新人易踩的坑
 

@@ -1,8 +1,28 @@
 ---
 code_file: src/narranexus/platform/settings.py
-last_verified: 2026-09-10
+last_verified: 2026-12-07
 stub: false
 ---
+
+## 2026-12-07 — `os.environ` sync comment no longer cites the OpenAI Agents SDK
+
+The comment above `_ENV_SYNC` said the keys are synced "for the OpenAI Agents SDK". For `OPENAI_API_KEY` that
+was the one consumer that should NOT have it: the SDK only reads it to authenticate trace uploads to OpenAI
+(helper calls hand the SDK their own client). Tracing is now switched off in `adapters/openai_agents.py`;
+the sync itself is unchanged because other readers remain (openai/litellm clients built without an explicit
+key, child processes that inherit the environment). Comment only, no behaviour change.
+
+## 2026-11-25 — `netmind_inference_url(protocol, inference_base=None)`
+
+NetMind 的"环境可换的 base 前缀 + 协议子路径(/openai/v1、/anthropic)"规则的唯一
+定义,从 `providers/user_service.py` 上移到这里:provider 卡的派生与叙事路由
+`NARRATIVE_DECISION_API_BASE` 的默认值共用它。不传 base 时取本部署的
+`netmind_inference_base`(`NETMIND_INFERENCE_BASE`)。放在 settings 是因为它是叶子
+模块,`narrative/config.py` 在 import 期就要用,不能为此拉起 agent_framework 包。
+
+`NETMIND_INFERENCE_BASE` 被设成空字符串(部署 `.env` 里的空模板行)时回落到字段的内置
+默认值,而不是派生出没有 host 的 URL——否则打开合并路由开关的部署会在启动校验处被拒。
+
 
 ## 2026-09-09 — `claude_max_tool_use_concurrency`（默认 6，0 = CLI 默认；只对订阅 auth）
 
@@ -386,7 +406,7 @@ Before this file, configuration was loaded through scattered `load_dotenv()` + `
 
 **Consumed by:** `database.py` (`load_db_config`, `_ensure_backend`), `db_factory.py` (`get_db_client`), `agent_framework/` (LLM API keys), `narrative/`, `module/`, and the FastAPI backend. Essentially every module that needs an API key, database URL, or path configuration imports `settings`.
 
-**Also writes to `os.environ`** at the bottom of the file for `OPENAI_API_KEY`, `GOOGLE_API_KEY`, `ANTHROPIC_API_KEY`, and `ANTHROPIC_BASE_URL`, so that third-party SDKs (like OpenAI Agents SDK) that read `os.environ` directly also see the correct values.
+**Also writes to `os.environ`** at the bottom of the file for `OPENAI_API_KEY`, `GOOGLE_API_KEY`, `ANTHROPIC_API_KEY`, and `ANTHROPIC_BASE_URL`, so that code reading them from the environment instead of from `settings` also sees the correct values: client libraries constructed without an explicit key (the openai SDK, litellm) and child processes that inherit `os.environ`. The OpenAI Agents SDK is not a reason for `OPENAI_API_KEY` here: helper calls pass it their own client, and the SDK's only use of the variable would be uploading traces to OpenAI, which `adapters/openai_agents.py` switches off before every run.
 
 ## Design decisions
 

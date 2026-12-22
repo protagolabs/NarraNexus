@@ -522,6 +522,11 @@ def main() -> int:
     """CLI entry — also what the one-release ``xyz_agent_context`` path shim calls."""
     import uvicorn
 
+    from narranexus.platform.utils.logging import setup_stderr_logging
+
+    # No setup_logging() in this process: keep loguru's stderr sink, minus
+    # frame locals in tracebacks (a request's frames hold row data).
+    setup_stderr_logging()
     port = int(os.environ.get("SQLITE_PROXY_PORT", "8100"))
     logger.info(f"Starting SQLite Proxy Server on port {port}")
     uvicorn.run(

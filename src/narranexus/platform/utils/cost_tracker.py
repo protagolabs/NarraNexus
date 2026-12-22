@@ -266,11 +266,14 @@ async def record_cost(
             turn, and hard-coding None there is what kept per-turn token
             figures counting only the main loop. An explicit id always wins;
             outside a turn the fallback is None too and the column stays NULL.
-        call_type: "agent_loop" | "llm_function"
+        call_type: "agent_loop" | "llm_function" | "decision_model". Anything
+            but "agent_loop" is attributed to the helper card.
         model: Model identifier
         input_tokens: Input token count
         output_tokens: Output token count
-        sdk_cost_usd: SDK-calculated cost (used as fallback when model is unknown)
+        sdk_cost_usd: Cost reported by the framework itself (today only the
+            Claude SDK). When positive it is used INSTEAD of the price table;
+            None or 0 means the table prices the tokens.
         cache_read_tokens: Prompt-cache read tokens (defaults keep existing
             callers untouched; only agent_loop reports these today)
         cache_creation_tokens: Prompt-cache write tokens

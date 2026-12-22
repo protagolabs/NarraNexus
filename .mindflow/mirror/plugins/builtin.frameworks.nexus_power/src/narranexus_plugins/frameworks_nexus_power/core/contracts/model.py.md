@@ -1,8 +1,30 @@
 ---
 code_file: plugins/builtin.frameworks.nexus_power/src/narranexus_plugins/frameworks_nexus_power/core/contracts/model.py
-last_verified: 2026-09-10
+last_verified: 2026-12-06
 stub: false
 ---
+
+## 2026-12-06 — 契约：call_id 在 `tool_use_start` 定死
+
+`ModelEventKind` 旁写明：一个调用的 `call_id` 在 `tool_use_start` 时确定，之后该调用的每个事件（转发的 `arg_delta`、
+`tool_use`）都带同一个 id。下游（前端 chatStore 的回复气泡、pending 工具行）靠它把流式回复与完成调用接上，id 一变就
+多出一个同内容气泡。实现方是 [[model_client]]；[[loop]] 不再替生产者补 id。
+
+## 2026-12-03 — `ProviderProfile.thinking_off_refused_on`
+
+`frozenset[str]`，默认空：这个模型在哪些线上 route（"anthropic" / "openai"）上实测拒绝一切 thinking-off 参数。per-model 事实，
+只由 [[profiles]] 的 `_THINKING_OFF_REFUSED` 填；[[model_client]] 据此不发注定 400 的参数。
+
+## 2026-12-02 — `ModelParams.thinking` 改为槽位的中性三值
+
+由 `bool = False`（无人读取）改为 `ThinkingSetting = ""`（`""`/`"on"`/`"off"`，类型别名从 `provider_schema` 引入，与 `SlotConfig.thinking`
+同一份词汇）。消费方是 [[model_client]]：只有 "off" 落成线上参数。
+
+## 2026-12-02 — `ModelRequest.continued`
+
+`continued: int | None = None`：`messages` 里模型被要求接着写的那条 assistant 的下标。只由 loop 在插入续写消息
+（`CONTINUE_PREFILL`）时设置，其余构造点不传、行为不变。[[model_client]] 用它让那条消息最后一个 text 块跳过残缺开头
+转义；不参与断点规划。
 
 ## 2026-09-10（B-03）— `ProviderProfile.thinks_by_default` 与 `ModelRequest.floor_multiplier`
 

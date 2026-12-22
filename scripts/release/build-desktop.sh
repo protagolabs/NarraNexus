@@ -631,7 +631,7 @@ echo "  lark-cli: $_lark_ver"
 #                                   .worktrees
 #   Docs (served by GitHub, not by the app): docs .mindflow
 #   Deploy / CI / image dump:       deploy desktop tauri image.png
-#   Non-bundle test / session data: tests sessions .evermemos .env
+#   Non-bundle test / session data: tests sessions .env
 #   Broken dup files macOS makes:   * 2
 echo ""
 echo "--- Step 4: Copying project source ---"
@@ -642,7 +642,7 @@ rsync -a \
     --exclude='desktop' --exclude='tauri' --exclude='__pycache__' \
     --exclude='*.pyc' --exclude='.env' --exclude='logs' \
     --exclude='.claude' --exclude='.codex' --exclude='.worktrees' \
-    --exclude='.evermemos' --exclude='related_project' \
+    --exclude='related_project' \
     --exclude='reference' --exclude='.mindflow' --exclude='docs' \
     --exclude='.github' --exclude='production_plan' \
     --exclude='sessions' --exclude='deploy' --exclude='tests' \

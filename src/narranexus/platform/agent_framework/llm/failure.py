@@ -23,6 +23,8 @@ separate — classification must see the unmasked text.
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
+from functools import lru_cache
 from typing import Optional, Union
 
 from narranexus.platform.agent_framework.loop.executor_errors import EXECUTOR_INFRA_ERROR_NAMES
@@ -54,9 +56,84 @@ _CREDENTIAL_ERROR_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
     )
 )
 
+# Boundaries shared by BOTH status matchers (``_CREDENTIAL_STATUS_PATTERN`` and
+# ``mentions_http_status``), so a new boundary rule lands in both by
+# construction: a code is not a status when it is the tail of a comma-grouped
+# number ("12,401 characters" is a count) or hyphen-joined to an ASCII word
+# ("req-401-9f", "+1-401-555-0100", "503-7"). No producer of a real status
+# glues it to a word with a hyphen; ids, cache keys and phone numbers do. A
+# spaced or dangling hyphen ("Error code: 503 - {...}", "503-") and a CJK word
+# across a hyphen ("<CJK>-401") still count. The class is ASCII and
+# case-sensitive on its own ``(?-i:...)``: under IGNORECASE without re.ASCII
+# (the strict pattern) ``[A-Za-z]`` would also fold in U+017F and U+212A.
+_ASCII_WORD_CHAR = r"(?-i:[A-Za-z0-9_])"
+_NOT_COMMA_GROUPED = r"(?<!\d,)"
+_NOT_HYPHEN_JOINED_BEFORE = rf"(?<!{_ASCII_WORD_CHAR}-)"
+_NOT_HYPHEN_JOINED_AFTER = rf"(?!-{_ASCII_WORD_CHAR})"
+
 # A definite auth status takes precedence over outage wording in the body.
-# Preserve token boundaries so counts and request identifiers are not statuses.
-_CREDENTIAL_STATUS_PATTERN = re.compile(r"(?<![\w.])40[13](?![\w.])(?!\s*tokens?\b)", re.IGNORECASE)
+# Deliberately stricter than ``mentions_http_status`` beyond the shared
+# boundaries (no trailing ".", no plural, no "http_401", a CJK character glued
+# directly to the digits is a word character — hence no re.ASCII): callers use
+# this predicate for control flow.
+_CREDENTIAL_STATUS_PATTERN = re.compile(
+    rf"""
+    (?<![\w.])                    # not glued to a (Unicode) word character or a dot
+    {_NOT_COMMA_GROUPED}
+    {_NOT_HYPHEN_JOINED_BEFORE}
+    40[13]
+    (?![\w.])                     # not glued to a word character or a dot
+    {_NOT_HYPHEN_JOINED_AFTER}
+    (?!\s*tokens?\b)              # "401 tokens" is a count
+    """,
+    re.IGNORECASE | re.VERBOSE,
+)
+
+
+# Bounded: every caller passes one of a few fixed code sets.
+@lru_cache(maxsize=16)
+def _http_status_pattern(codes: tuple[int, ...]) -> re.Pattern[str]:
+    alternatives = "|".join(str(code) for code in codes)
+    return re.compile(
+        # Before: not glued to a word character or a dot ("req429", "v1.503")
+        # plus the shared boundaries — except the "http_502" / "status_502"
+        # codes the platform's own clients build, which skip all of them
+        # (the shared boundaries must stay in the FIRST alternative only).
+        # After: an optional plural "s" ("three 503s"), then not glued to a
+        # word character and not a decimal ("503.4"), plus the shared hyphen
+        # boundary; a sentence-final "HTTP 503." still counts.
+        rf"(?:(?<![\w.]){_NOT_COMMA_GROUPED}{_NOT_HYPHEN_JOINED_BEFORE}|(?<=http_)|(?<=status_))"
+        rf"(?:{alternatives})s?(?!\w|\.\d){_NOT_HYPHEN_JOINED_AFTER}",
+        # ASCII word characters only: a CJK character next to the code
+        # ("\u8fd4\u56de503") is a boundary, not part of an identifier.
+        re.IGNORECASE | re.ASCII,
+    )
+
+
+def mentions_http_status(text: Optional[str], *codes: int) -> bool:
+    """True when ``text`` names one of ``codes`` as an HTTP status: the
+    number standing on its own, as the provider SDKs render it ("Error code:
+    429", "'503 Service Unavailable'", "status 502", "API Error: 504 {...}").
+
+    The same digits inside a longer number or identifier — a URL port
+    (50443), a byte size, a unix timestamp, a dated model id, a request id,
+    a hyphen-joined id fragment ("req-401-9f") — are not a status. Status
+    digits matched as bare substrings filed such text by whichever code it
+    happened to contain.
+    """
+    if not text or not codes:
+        return False
+    return _http_status_pattern(codes).search(text) is not None
+
+
+@dataclass(frozen=True)
+class HttpStatus:
+    """An AND-group part (see ``Marker``) that matches ``code`` as a whole
+    HTTP status (``mentions_http_status``), not as a digit substring."""
+
+    code: int
+
+
 _PROVIDER_OUTAGE_PATTERN = re.compile(
     r"\b(?:temporarily unavailable|service unavailable|timed out|gateway timeout|bad gateway)\b",
     re.IGNORECASE,
@@ -215,7 +292,18 @@ _CONTEXT_WINDOW_MARKERS: tuple[str, ...] = (
 # both mislabels the turn fatal AND makes the circuit breaker skip it (see
 # agent_circuit_breaker.record_failure), so a real provider fault needing
 # breaker protection could be masked. Hence the deliberately narrow phrasing.
-Marker = Union[str, tuple[str, ...]]
+# A status code inside a group is an ``HttpStatus`` part, never a digit
+# substring: "403" is also inside ports (54031), token counts and ids.
+Marker = Union[str, tuple[Union[str, HttpStatus], ...]]
+
+# Out-of-credit wording that some provider ALSO uses for a transient limit:
+# OpenAI says "You exceeded your current quota, please check your plan and
+# billing details." when the account has no credit, and Gemini's per-minute
+# 429 opens with the same sentence. Listed by name so a caller deciding
+# whether to RETRY can set it aside when other evidence says "transient"
+# (``is_out_of_credit_message(..., ignore=...)``); this module's own verdict
+# does not change.
+AMBIGUOUS_OUT_OF_CREDIT_MARKERS: tuple[str, ...] = ("exceeded your current quota",)
 
 _INSUFFICIENT_BALANCE_MARKERS: tuple[Marker, ...] = (
     "insufficient balance",
@@ -225,7 +313,7 @@ _INSUFFICIENT_BALANCE_MARKERS: tuple[Marker, ...] = (
     "not enough balance",
     "balance not enough",  # NetMind 400 literal (word order differs from above)
     "credit balance is too low",  # Anthropic: "Your credit balance is too low..."
-    "exceeded your current quota",
+    *AMBIGUOUS_OUT_OF_CREDIT_MARKERS,
     "payment required",
     "402 payment",  # narrowed from bare "402" (token counts etc. contain 402)
     "credit_balance_exhausted",  # aggregator code folded into the message body
@@ -290,11 +378,11 @@ _INVALID_CREDENTIALS_MARKERS: tuple[Marker, ...] = (
     # Generic 403 shapes: the status code must co-occur with credential/permission
     # vocabulary. Pairing "403" with a bare "token" is NOT enough — "generated 403
     # tokens before the stream ended" satisfies it (caught in test).
-    ("403", "forbidden"),
-    ("403", "invalid token"),
-    ("403", "invalid api"),
-    ("403", "credential"),
-    ("403", "permission denied"),
+    (HttpStatus(403), "forbidden"),
+    (HttpStatus(403), "invalid token"),
+    (HttpStatus(403), "invalid api"),
+    (HttpStatus(403), "credential"),
+    (HttpStatus(403), "permission denied"),
 )
 
 # (reason, markers) in priority order — checked top-to-bottom.
@@ -312,12 +400,37 @@ _SELF_SERVICEABLE_MARKERS: tuple[tuple[str, tuple[Marker, ...]], ...] = (
 )
 
 
-def _marker_hit(marker: Marker, hay: str) -> bool:
+def marker_hit(marker: Marker, hay: str) -> bool:
     """True if ``marker`` matches ``hay``: a plain substring, or an AND-group
-    (tuple) whose every substring is present."""
+    (tuple) whose every part is present — a substring, or an ``HttpStatus``
+    named as a whole status code."""
     if isinstance(marker, tuple):
-        return all(part in hay for part in marker)
+        return all(
+            mentions_http_status(hay, part.code) if isinstance(part, HttpStatus) else part in hay
+            for part in marker
+        )
     return marker in hay
+
+
+def is_out_of_credit_message(
+    text: Optional[str], *, ignore: tuple[str, ...] = ()
+) -> bool:
+    """True when ``text`` names a spent balance or budget: the marker sets
+    behind ``OUT_OF_CREDIT_REASONS``, read without an error type.
+
+    This is the one list of out-of-credit wordings. Layers that decide
+    whether to RETRY a provider error (nexus_power's step classifier) ask
+    here, so a 429 whose body says the wallet or budget is spent is never
+    retried as a rate limit while this module files it as out-of-credit.
+    ``ignore`` names markers to leave out of this one answer (in practice
+    ``AMBIGUOUS_OUT_OF_CREDIT_MARKERS``); every other marker still counts.
+    """
+    hay = (text or "").lower()
+    return any(
+        marker_hit(m, hay)
+        for m in (*_FREE_TIER_BUDGET_MARKERS, *_INSUFFICIENT_BALANCE_MARKERS)
+        if m not in ignore
+    )
 
 
 def classify_self_serviceable(
@@ -345,14 +458,14 @@ def classify_self_serviceable(
         # Scoped to OUT_OF_CREDIT_REASONS on purpose: a context-window error is
         # not made a budget error by the word "budget" appearing in its body.
         if typed in OUT_OF_CREDIT_REASONS and any(
-            _marker_hit(m, hay) for m in _FREE_TIER_BUDGET_MARKERS
+            marker_hit(m, hay) for m in _FREE_TIER_BUDGET_MARKERS
         ):
             return SELF_SERVICEABLE_REASON_FREE_TIER_EXHAUSTED
         return typed
     if not hay.strip():
         return None
     for reason, markers in _SELF_SERVICEABLE_MARKERS:
-        if any(_marker_hit(m, hay) for m in markers):
+        if any(marker_hit(m, hay) for m in markers):
             return reason
     return None
 

@@ -22,9 +22,11 @@
  *
  * The dollar figure is deliberately an ESTIMATE
  * --------------------------------------------
- * `cost_records.total_cost_usd` prices tokens at litellm's published LIST rate;
- * NetMind is an aggregator and does not invoice at the vendor's direct rate
- * (see utils/model_pricing.py, "LIST price, not invoice price"). So this number
+ * `cost_records.total_cost_usd` prices tokens at litellm's published LIST rate,
+ * falling back to a snapshot of the free-tier gateway's price list for models
+ * litellm does not know; NetMind is an aggregator and does not invoice at the
+ * vendor's direct rate, and the snapshot can lag a gateway price refresh (see
+ * utils/model_pricing.py, "LIST price, not invoice price"). So this number
  * answers "roughly how much did NarraNexus consume" and must never be presented
  * as reconciling against the balance above. Hence `≈` plus a stated caveat —
  * and hence tokens, which ARE measured exactly, carry the display.

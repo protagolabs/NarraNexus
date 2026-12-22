@@ -1,6 +1,6 @@
 ---
 code_file: src/narranexus/platform/agent_runtime/_agent_runtime_steps/step_2_load_modules.py
-last_verified: 2026-04-10
+last_verified: 2026-12-02
 stub: false
 ---
 # step_2_load_modules.py — 流水线第 2 步：Module 决策与加载
@@ -13,11 +13,9 @@ stub: false
 
 输入：`ctx.narrative_list`（当前 Narrative 和其 active_instances）、`ctx.input_content`、`ctx.markdown_history`（历史 Instance 状态）、`ctx.awareness`。
 
-输出到 RunContext：`ctx.load_result`（`ModuleLoadResult`，包含 `active_instances`、`execution_type`、`relationship_graph`、`decision_reasoning` 等）、`ctx.module_list`（含 MemoryModule 追加后的完整模块列表，用于 Step 5 hook 执行）。
+输出到 RunContext：`ctx.load_result`（`ModuleLoadResult`，包含 `active_instances`、`execution_type`、`relationship_graph`、`decision_reasoning` 等）、`ctx.module_list`（`active_instances` 中带 `.module` 的 instance 的 module 列表，用于 Step 5 hook 执行）。
 
 `ctx.load_result.llm_error` 非 None 时说明决策时 LLM 调用失败，系统使用了 fallback（保持上次状态），同时 yield 一个 `ErrorMessage` 给前端提示。
-
-MemoryModule 在这里追加到 `ctx.module_list`——它是 agent 级别的全局模块，不通过 Instance 机制管理，但需要参与 Step 5 的 hook 执行。
 
 ## 设计决策
 
@@ -27,7 +25,7 @@ MemoryModule 在这里追加到 `ctx.module_list`——它是 agent 级别的全
 
 ## Gotcha / 边界情况
 
-- `ctx.module_list` 和 `ctx.active_instances` 的内容不对应：`active_instances` 来自 `load_result.active_instances`，`module_list` 是 `active_instances` 中有 `.module` 的 instance 的 module 属性提取 + MemoryModule。MemoryModule 在 `module_list` 里但不在 `active_instances` 里。
+- `ctx.module_list` 和 `ctx.active_instances` 不一定等长：`module_list` 只提取 `active_instances` 中 `.module` 不为 None 的 instance 的 module 属性。
 - `working_source` 被转换为字符串值传给 `load_modules()`，因为 `ModuleService` 不直接依赖 `WorkingSource` enum。
 
 ## 新人易踩的坑

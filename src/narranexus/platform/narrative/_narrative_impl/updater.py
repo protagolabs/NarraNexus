@@ -209,9 +209,6 @@ class NarrativeUpdater:
         # Save basic updates
         await self._crud.save(latest_narrative)
 
-        # EverMemOS write has been migrated to MemoryModule.after_turn()
-        # See docs/MEMORY_MODULE_REFACTOR.md
-
         # Update the passed-in object reference so subsequent code uses the latest data
         narrative = latest_narrative
 
@@ -242,9 +239,6 @@ class NarrativeUpdater:
             logger.debug(f"Skipping LLM update for auxiliary Narrative: {narrative.id}")
 
         return narrative
-
-    # _async_evermemos_write has been migrated to MemoryModule.after_turn()
-    # See docs/MEMORY_MODULE_REFACTOR.md
 
     async def _async_llm_update(
         self,

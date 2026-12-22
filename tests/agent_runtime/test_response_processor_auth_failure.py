@@ -15,10 +15,14 @@ genuinely transient errors stay ``recoverable``.
 """
 from __future__ import annotations
 
+import pytest
+
 from narranexus.platform.agent_runtime.execution_state import ExecutionState
 from narranexus.platform.agent_runtime.response_processor import (
     AUTH_EXPIRED_ERROR_TYPE,
     ResponseProcessor,
+    _AUTH_FAILURE_AND_GROUPS,
+    _AUTH_FAILURE_PHRASES,
     _is_auth_failure,
 )
 from narranexus.platform.schema import ErrorMessage
@@ -134,3 +138,38 @@ def test_transient_error_stays_recoverable():
     msg = _process(_error_event("429 too many requests", "rate_limit_error"))
     assert msg.error_type == "rate_limit_error"
     assert msg.severity == "recoverable"
+
+
+@pytest.mark.parametrize("message", [
+    "Error code: 401 - {'error': {'message': 'Invalid API key'}}",
+    "http_401: request rejected, invalid session",
+    "401 authentication required",
+])
+def test_a_401_status_with_its_word_is_an_auth_failure(message):
+    assert _is_auth_failure("api_error", message) is True
+
+
+@pytest.mark.parametrize("message", [
+    "Client error '400 Bad Request' for url "
+    "'http://127.0.0.1:50401/v1/chat/completions' invalid parameter",
+    "Error code: 400 - {'error': {'type': 'invalid_request_error'}} (http://127.0.0.1:50401/v1)",
+    "authentication of request req-a4011f skipped: invalid schema",
+])
+def test_401_digits_inside_a_port_or_id_are_not_an_auth_failure(message):
+    """The 401 must be a whole status code: next to a port (50401) or an id,
+    "invalid" / "authentication" made a 400 a dead login (fatal turn, helper
+    fallback skipped, re-login prompt)."""
+    assert _is_auth_failure("api_error", message) is False
+
+
+def test_no_401_group_is_shadowed_by_a_bare_phrase():
+    """A group whose word is already a bare phrase can never decide anything:
+    the phrase returns first. ``(401, "unauthorized")`` was such a group."""
+    for group in _AUTH_FAILURE_AND_GROUPS:
+        for part in group:
+            if isinstance(part, str):
+                assert not any(phrase in part for phrase in _AUTH_FAILURE_PHRASES), group
+
+
+def test_a_hyphen_joined_401_id_is_not_an_auth_failure():
+    assert _is_auth_failure("api_error", "request req-401-9f rejected: invalid schema") is False

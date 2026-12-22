@@ -10,19 +10,28 @@ Supports two modes:
    return <think> blocks and ignore response_format)
 """
 
+import functools
 import hashlib
 import json
 import re
+import sys
 from contextvars import ContextVar
-from typing import AsyncGenerator, Callable, Optional, Type
+from typing import Any, AsyncGenerator, Callable, Optional, Type
 
 from loguru import logger
 
 from narranexus.contracts.llm_client import resolve_helper_model
-from pydantic import BaseModel, TypeAdapter
+from pydantic import BaseModel, TypeAdapter, ValidationError
 from openai import AsyncOpenAI, DefaultAsyncHttpxClient
 
 from narranexus.platform.agent_framework.llm._prompt_probe import emit as _probe_emit
+from narranexus.platform.agent_framework.llm.helper_reply import (
+    glued,
+    log_safe_error,
+    parse_helper_reply,
+    reply_len,
+    validation_detail,
+)
 from narranexus.platform.agent_framework.api_config import OpenAIConfig, openai_config
 from narranexus.platform.utils.cost_tracker import (
     get_cost_context,
@@ -83,88 +92,214 @@ def get_last_llm_call_info() -> Optional[dict]:
     return _last_llm_call_info.get()
 
 
-def _extract_json_from_llm_output(text: str) -> Optional[str]:
-    """
-    Extract JSON from LLM output that may contain <think> blocks,
-    markdown code fences, or other wrapper text.
+# ── Agents SDK tracing: never export ─────────────────────────────────────
+#
+# The Agents SDK traces every ``Runner.run`` by default and, whenever the
+# process has a non-empty ``OPENAI_API_KEY``, a background exporter uploads
+# the spans (system prompt, user input, model output, the serving provider's
+# base_url) to OpenAI's trace ingest endpoint -- whichever provider actually
+# served the call, and also when that call failed. Helper calls carry user
+# content to the user's chosen provider only, so tracing is switched off in
+# code here rather than left to the deployment environment.
+#
+# This module is the only place in the app that imports ``agents`` (and
+# ``Runner.run`` is its only trace-producing call), so this is the one place
+# tracing is controlled. Right before every ``Runner.run``,
+# ``_disable_agents_sdk_tracing`` empties the global processor list (the
+# default OpenAI exporter included) and sets the global disabled flag, and
+# the run is given ``_untraced_run_config()``, which disables tracing for that
+# run alone. The global step is repeated on every call: if something
+# re-enabled tracing or registered a processor in between, then from the
+# start of the next helper run on (until something re-enables it again) no
+# trace or span is created and nothing reaches that processor. Emptying the
+# list does not shut a removed processor down: spans already queued in it
+# before that point are still exported by its own background thread. The
+# manual flag only ever turns tracing off, so an operator who also sets
+# ``OPENAI_AGENTS_DISABLE_TRACING`` gets the same result.
 
-    Handles:
-    - <think>...</think> reasoning blocks (minimax, deepseek)
-    - ```json ... ``` markdown code blocks
-    - Plain JSON objects
+def _disable_agents_sdk_tracing() -> None:
+    """Empty the Agents SDK's global trace processor list and set its global
+    disabled flag. Mutates SDK-wide state; called before every ``Runner.run``.
+
+    Function-level import, like every other ``agents`` import in this file
+    (importing the package costs ~0.8s per process).
     """
-    # Strip <think>...</think> blocks
-    text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
-    # Strip markdown code fences
-    text = re.sub(r"```(?:json)?\s*", "", text).strip()
-    text = text.rstrip("`").strip()
-    # Find the outermost JSON object or array. Greedy (first opener → last
-    # closer) so a single nested object like {"a": {"b": 1}} is captured whole.
-    for pattern in [r"\{[\s\S]*\}", r"\[[\s\S]*\]"]:
-        match = re.search(pattern, text)
-        if match:
-            candidate = match.group()
+    from agents import set_trace_processors, set_tracing_disabled
+
+    set_trace_processors([])
+    set_tracing_disabled(True)
+
+
+def _untraced_run_config() -> Any:
+    """A RunConfig that disables tracing for the run it is passed to. Pure:
+    the global switch is ``_disable_agents_sdk_tracing``."""
+    from agents import RunConfig
+
+    return RunConfig(tracing_disabled=True, trace_include_sensitive_data=False)
+
+
+# ── Agents SDK first pass: tolerate one surrounding code fence ───────────
+#
+# The Agents SDK validates the model's reply text as-is. Some models wrap an
+# otherwise complete, schema-valid reply in a markdown fence (dev logs
+# 2026-11-26..12-03: 5 of 9 first-pass failures were a complete object plus a
+# trailing ```), and each such reply paid a second full helper call on the
+# chat-completion ladder. Only that wrapper is removed here: at most one
+# leading fence line and one trailing fence, and only when what is left
+# parses as ONE complete JSON document. Nothing inside the document is
+# touched, and nothing else (prose, <think>, a smaller object found inside a
+# truncated reply, array or string wrappers) is recovered: those still fail
+# the first pass and take the existing single ladder retry.
+#
+# A leading fence is handled only on its own line (```json then a newline); a
+# leading fence that shares its line with the JSON is not removed. The
+# trailing fence may share the last line with the JSON.
+#
+# This is deliberately NOT the ladder's ``parse_helper_reply``
+# (``agent_framework/llm/helper_reply.py``), which also picks the answer out
+# of prose, <think> blocks and
+# repeated copies. The first pass stays strict on purpose: anything beyond a
+# fence wrapper takes the existing retry, whose lenient extraction runs on a
+# fresh reply.
+
+_LEADING_FENCE = re.compile(r"\A\s*```[ \t]*(?:json)?[ \t]*\r?\n", re.IGNORECASE)
+_TRAILING_FENCE = re.compile(r"```\s*\Z")
+
+
+def _strip_outer_code_fence(text: str) -> Optional[tuple[str, str]]:
+    """``(remainder, fences)`` for a fenced reply, or None.
+
+    ``fences`` names what was removed: ``"leading"``, ``"trailing"`` or
+    ``"both"``. None unless a fence was actually removed AND the remainder
+    parses as one complete JSON document (``json.loads`` of the whole
+    remainder; a remainder nested too deeply for ``json.loads`` counts as not
+    parsing). The leading fence line may be preceded by whitespace and may end
+    in LF or CRLF.
+    """
+    body = text
+    leading = _LEADING_FENCE.match(body)
+    if leading:
+        body = body[leading.end():]
+    trailing = _TRAILING_FENCE.search(body)
+    if trailing:
+        body = body[:trailing.start()]
+    if not leading and not trailing:
+        return None
+    body = body.strip()
+    if not body:
+        return None
+    try:
+        json.loads(body)
+    except (ValueError, RecursionError):
+        return None
+    fences = "both" if leading and trailing else ("leading" if leading else "trailing")
+    return body, fences
+
+
+@functools.cache
+def _fence_tolerant_output_schema_cls() -> type:
+    """``AgentOutputSchema`` whose validation also accepts a fenced reply.
+
+    Uses only the SDK's public surface: every validation is
+    ``AgentOutputSchema.validate_json`` itself, so the type adapter, strict
+    mode, wrapping and span error tracing are the SDK's own. The validator
+    runs a second time only when a fence was removed and the remainder is one
+    complete JSON document; if that also fails (the SDK then sets the same
+    span error again), the ORIGINAL exception is raised, so a failure has the
+    same type, message and cause as without this hook. When the second
+    validation SUCCEEDS, the span error the SDK sets on the first failed
+    validation ("Invalid JSON provided") cannot be cleared through a public
+    API; it has no effect because helper runs are untraced (see
+    ``_disable_agents_sdk_tracing``): the span is a no-op and nothing is
+    exported.
+
+    Every recovery logs one INFO line (marker
+    ``fence_stripped``, output type, which fences) with no model text, so the
+    recovery rate stays countable in long-lived processes. Built on
+    first use: importing ``agents`` at module import costs ~0.8s in every
+    process that loads this adapter.
+    """
+    from agents import AgentOutputSchema
+    from agents.exceptions import ModelBehaviorError
+
+    class _FenceTolerantOutputSchema(AgentOutputSchema):
+        def validate_json(self, json_str: str) -> Any:
             try:
-                json.loads(candidate)
-                return candidate
-            except json.JSONDecodeError:
-                continue
-    # Fallback: the greedy span didn't parse — most often because the text
-    # carries TWO concatenated objects ({...}{...}). This happens with the
-    # codex CLI helper, whose stream repeats the message (streamed increments
-    # + an item.completed full copy, sometimes slightly reworded), so greedy
-    # grabs first-{ … last-} = both objects = invalid. Return the FIRST
-    # balanced object/array instead (string- and escape-aware so braces inside
-    # JSON strings don't miscount).
-    return _first_balanced_json(text)
-
-
-def _balanced_end(text: str, start: int) -> Optional[int]:
-    """Index of the closer that balances the opener at ``text[start]``, matching
-    ``{``↔``}`` and ``[``↔``]`` via a type-checked stack (so ``{"a": 1]`` is
-    rejected, not mis-accepted), string/escape aware. ``None`` if unbalanced."""
-    pairs = {"{": "}", "[": "]"}
-    stack: list[str] = []
-    in_str = False
-    esc = False
-    for j in range(start, len(text)):
-        c = text[j]
-        if in_str:
-            if esc:
-                esc = False
-            elif c == "\\":
-                esc = True
-            elif c == '"':
-                in_str = False
-            continue
-        if c == '"':
-            in_str = True
-        elif c in "{[":
-            stack.append(pairs[c])
-        elif c in "}]":
-            if not stack or stack[-1] != c:
-                return None  # mismatched closer → not balanced from here
-            stack.pop()
-            if not stack:
-                return j
-    return None
-
-
-def _first_balanced_json(text: str) -> Optional[str]:
-    """Return the FIRST balanced ``{...}`` / ``[...]`` substring that parses as
-    JSON. Scans every opener in order; a candidate that balances but does not
-    parse falls through to the next opener (instead of giving up)."""
-    for i, c in enumerate(text):
-        if c in "{[":
-            end = _balanced_end(text, i)
-            if end is not None:
-                candidate = text[i:end + 1]
+                return super().validate_json(json_str)
+            except ModelBehaviorError as exc:
+                original = exc
+            stripped = _strip_outer_code_fence(json_str)
+            if stripped is not None:
+                body, fences = stripped
                 try:
-                    json.loads(candidate)
-                    return candidate
-                except json.JSONDecodeError:
-                    continue  # balanced but invalid → try the next opener
-    return None
+                    result = super().validate_json(body)
+                except ModelBehaviorError:
+                    pass
+                else:
+                    logger.info(
+                        f"[StructuredOutput] fence_stripped "
+                        f"output_type={self.name()} fences={fences}"
+                    )
+                    return result
+            raise original
+
+    return _FenceTolerantOutputSchema
+
+
+# The Agents SDK's ModelBehaviorError messages kept verbatim: an ALLOW-list
+# of the messages that carry only SDK text or the provider's error payload
+# (checked against every `raise ModelBehaviorError(` in openai-agents
+# 0.19.1; tests/agent_framework/test_agents_sdk_compat.py fails if an
+# installed SDK no longer contains them). llm_function's blocklist decision
+# reads the first one ("...: <the provider's error>"). Every other
+# ModelBehaviorError message -- several append the model's reply or tool
+# arguments, and a new SDK release can add more -- is omitted (fail closed);
+# one with a validation error on its chain ("Invalid JSON when parsing
+# <reply>") is described through it.
+_SDK_MESSAGES_KEPT = (
+    "ChatCompletion response has no choices",
+    "Responses stream ended",
+    "Model did not produce a final response",
+    "Model returned no final output",
+)
+# Set on the ModelBehaviorError that _try_agents_sdk raises with an already
+# redacted message, so describing it again keeps that message. A mark on the
+# instance, not a message pattern: an SDK message, whatever it starts with,
+# never carries it, so the allow-list above stays the only way an SDK
+# message is kept. Not a subclass: the logs write the type name
+# (sdk_safe_error's "Type: detail", the [TIMED] traceback).
+_REDACTED_MARK = "_nx_redacted"
+
+
+def _sdk_message_kept(message: str) -> bool:
+    """Whether an Agents SDK ModelBehaviorError message is allow-listed."""
+    return message.startswith(_SDK_MESSAGES_KEPT)
+
+
+def _sdk_safe_detail(exc: BaseException) -> str:
+    """The writable message of a failure on the Agents SDK path: a
+    validation error on the chain via ``validation_detail``; an SDK
+    ModelBehaviorError only if allow-listed or raised by ``_try_agents_sdk``
+    with its redacted message, else ``(message omitted)``; anything else
+    keeps its message."""
+    detail = validation_detail(exc)
+    if detail is not None:
+        return detail
+    message = str(exc)
+    # Not imported here: if the SDK's exceptions module was never loaded, exc
+    # cannot be one of its errors (and importing agents costs ~0.8s).
+    sdk_exceptions = sys.modules.get("agents.exceptions")
+    if sdk_exceptions is not None and isinstance(exc, sdk_exceptions.ModelBehaviorError):
+        if not (getattr(exc, _REDACTED_MARK, False) or _sdk_message_kept(message)):
+            return "(message omitted)"
+    return message
+
+
+def sdk_safe_error(exc: BaseException) -> str:
+    """``Type: detail`` for a failure on the Agents SDK path (see
+    ``_sdk_safe_detail``; the shared rule is ``helper_reply.log_safe_error``)."""
+    return f"{type(exc).__name__}: {_sdk_safe_detail(exc)}"
+
 
 
 def json_repair_note(reason: str) -> str:
@@ -173,7 +308,7 @@ def json_repair_note(reason: str) -> str:
 
     Shared by the Claude helper SDKs (AnthropicHelperSDK / CliHelperSDK), whose
     structured output is prompt-engineered (schema in the prompt + client-side
-    ``_extract_json_from_llm_output`` + ``validate_json``) rather than enforced
+    ``parse_helper_reply``) rather than enforced
     by the API. Complex nested schemas on cheaper models (Haiku, CLI one-shot)
     sometimes come back wrapped in prose / markdown or schema-divergent; a
     bounded re-prompt recovers most. Kept generic (no scenario specifics) per
@@ -211,7 +346,7 @@ _structured_output_blocklist: set[tuple[str, str]] = set()
 #   2. ``response_format = {"type": "json_object"}``
 #      Forces the API to return SOME valid JSON object (no prose). The
 #      provider doesn't validate the schema, but our subsequent
-#      `_extract_json_from_llm_output` + `validate_json` does. Supported
+#      `parse_helper_reply` does. Supported
 #      by every DeepSeek model we have tested on NetMind, plus the
 #      official OpenAI endpoint.
 #   3. No ``response_format``
@@ -419,7 +554,7 @@ class OpenAIAgentsSDK:
         # observability — no control flow changes.
         logger.info(
             f"[HelperTiming] llm_function start model={model_name} "
-            f"input_chars={len(instructions) + len(user_input)} "
+            f"{glued('input_len', len(instructions) + len(user_input))} "
             f"output_type={output_type.__name__ if output_type else 'None'}"
         )
         with timed("llm.helper.client_build", slow_threshold_ms=500):
@@ -460,21 +595,21 @@ class OpenAIAgentsSDK:
                     logger.info(
                         f"[StructuredFallback] Agents SDK structured output "
                         f"unsupported for provider={cap_key[0]} model={model_name}; "
-                        f"blocklisted, using fallback henceforth: {e}"
+                        f"blocklisted, using fallback henceforth: {sdk_safe_error(e)}"
                     )
                     await _audit_framework_downgrade(
                         "agents_sdk_blocklisted",
                         {
                             "base_url": cap_key[0],
                             "model": model_name,
-                            "error": str(e)[:500],
+                            "error": sdk_safe_error(e)[:500],
                         },
                     )
                 else:
                     logger.info(
                         f"[StructuredFallback] Agents SDK attempt failed for "
                         f"model={model_name} (transient/other — NOT blocklisted, "
-                        f"will retry SDK next call): {e}"
+                        f"will retry SDK next call): {sdk_safe_error(e)}"
                     )
 
         # Fallback: direct chat completion + manual JSON parsing
@@ -588,7 +723,7 @@ class OpenAIAgentsSDK:
 
         logger.info(
             f"[HelperLLM-Stream] completed: model={model_name} "
-            f"chars={char_count} input_tokens={input_tokens} "
+            f"{glued('reply_len', char_count)} input_tokens={input_tokens} "
             f"output_tokens={output_tokens}"
         )
 
@@ -633,7 +768,7 @@ class OpenAIAgentsSDK:
         agent = Agent(
             name="LLMFunction",
             instructions=instructions,
-            output_type=output_type,
+            output_type=_fence_tolerant_output_schema_cls()(output_type),
             model=OpenAIChatCompletionsModel(
                 model=model_name,
                 openai_client=client,
@@ -641,7 +776,31 @@ class OpenAIAgentsSDK:
             model_settings=settings,
         )
 
-        return await Runner.run(agent, user_input)
+        from agents.exceptions import ModelBehaviorError
+
+        _disable_agents_sdk_tracing()
+        try:
+            return await Runner.run(
+                agent, user_input, run_config=_untraced_run_config()
+            )
+        except ModelBehaviorError as exc:
+            # The SDK's messages (and the chained pydantic error) can embed
+            # the model's reply, and both the [TIMED] wrapper and
+            # llm_function log this exception. Anything but an allow-listed
+            # message is re-raised as the same type with the redacted
+            # message; allow-listed ones are re-raised untouched, so the
+            # blocklist decision that reads the provider's "no choices"
+            # payload is unchanged. Untouched only with no validation error
+            # anywhere on the chain: re-raising keeps the chain, and a
+            # pydantic error there renders the reply.
+            if validation_detail(exc) is None and _sdk_message_kept(str(exc)):
+                raise
+            detail = _sdk_safe_detail(exc)
+        # Raised after the except block has ended, so the original exception
+        # (and the reply it carries) is neither __cause__ nor __context__.
+        redacted = ModelBehaviorError(detail)
+        setattr(redacted, _REDACTED_MARK, True)
+        raise redacted
 
     async def _fallback_chat_completion(
         self, client: AsyncOpenAI, model_name: str,
@@ -837,32 +996,42 @@ class OpenAIAgentsSDK:
         if not output_type:
             return _SimpleResult(raw_content, resp)
 
-        # ── 6. Parse JSON. `_extract_json_from_llm_output` strips
-        # ```json fences, <think> blocks, and finds the outermost {...}.
+        # ── 6. Parse JSON with the shared lenient policy
+        # (`parse_helper_reply`: fences, <think> blocks, prose and extra
+        # objects around the answer; a truncated reply has no answer).
         # When level == "json_object" or "json_schema" the API already
         # guarantees JSON, but providers like DeepSeek-V3 still wrap
-        # their json_object response in ```json fences, so the extractor
-        # stays useful.
-        json_str = _extract_json_from_llm_output(raw_content)
-        if json_str is None:
-            logger.warning(
-                f"[StructuredFallback] could not extract JSON via {chosen_level} "
-                f"from {model_name}: head={raw_content[:200]!r}"
-            )
-            raise ValueError(
-                f"Could not extract JSON from LLM response (level={chosen_level}, "
-                f"model={model_name}): {raw_content[:200]}"
-            )
-
-        adapter = TypeAdapter(output_type)
+        # their json_object response in ```json fences, so the lenient
+        # parse stays useful.
+        failure: Optional[str] = None
         try:
-            parsed = adapter.validate_json(json_str)
-        except Exception as e:
+            parsed = parse_helper_reply(raw_content, output_type)
+        except ValidationError as e:
+            reason = log_safe_error(e)
             logger.warning(
                 f"[StructuredFallback] schema validation failed via "
-                f"{chosen_level} on {model_name}: {e!r} json={json_str[:200]!r}"
+                f"{chosen_level} on {model_name}: {reason} {reply_len(raw_content)}"
             )
-            raise
+            failure = (
+                f"Schema validation failed (level={chosen_level}, "
+                f"model={model_name}): {reason}"
+            )
+        except ValueError as e:
+            # e is NO_JSON_REASON or NO_FIELDS_REASON (no model text): keep
+            # it so "no JSON" and "JSON without the expected fields" differ.
+            logger.warning(
+                f"[StructuredFallback] could not extract JSON via {chosen_level} "
+                f"from {model_name} ({e}): {reply_len(raw_content)}"
+            )
+            failure = (
+                f"Could not extract JSON from LLM response ({e}; level={chosen_level}, "
+                f"model={model_name})"
+            )
+        if failure is not None:
+            # Raised after the except block has ended: the pydantic error
+            # (its text and traceback carry the reply) is neither __cause__
+            # nor __context__. Callers log what they catch.
+            raise ValueError(failure)
         # Stash the chosen level on the contextvar so callers / tests can
         # introspect (currently mostly used by logging-aware timed() tags).
         existing = _last_llm_call_info.get() or {}

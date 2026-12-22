@@ -1,8 +1,13 @@
 ---
 code_file: src/narranexus/platform/schema/provider_schema.py
-last_verified: 2026-10-28
+last_verified: 2026-12-02
 stub: false
 ---
+
+## 2026-12-02 — `ThinkingSetting` 类型别名
+
+`SlotConfig.thinking` 的取值 `Literal["", "on", "off"]` 提成模块级别名 `ThinkingSetting`，值域不变。NexusPower 把槽位值带过自己的
+线上契约（`TurnOptions` / `ModelParams`），用同一个别名标类型、`nexus_agent` 用它校验值，不再另抄一份字面量。
 
 ## 2026-10-28 — `ProviderSource` 是安全判定字段，不再是「信息字段」
 

@@ -1,8 +1,31 @@
 ---
 code_file: plugins/builtin.frameworks.nexus_power/src/narranexus_plugins/frameworks_nexus_power/core/contracts/protocols.py
-last_verified: 2026-09-03
+last_verified: 2026-12-02
 stub: false
 ---
+
+## 2026-12-02 — `ModelClient` 去掉 `estimate_cost_usd`
+
+模型客户端只管流式调用；定价归平台（[[loop]] 同日条目）。
+
+## 2026-12-02 — RetryPolicy docstring 改成现状
+
+生产装配绑的是 `StepRetry`（assembly 在没给 retry 座位时默认它），`NoRetry` 只是「第一错即收工」的备选；
+docstring 原来还写着「v1: NoRetry」，已改。契约签名不变。另写明：等待中被取消时 `should_retry` 仍返回 True，由 loop 以 interrupted 收工
+（返回 False 会让 loop 把一次 Stop 报成失败的 step）。
+
+## 2026-12-02 — `LedgerView.last_input_tokens` → `last_context_tokens`
+
+返回上一步整段 prompt（`Usage.context_tokens`，含缓存部分），不是 `Usage.input_tokens`（未缓存部分）。旧名与新语义
+对不上，正是这次 bug 的来源，所以直接改名（铁律 #2，不留兼容别名）；仓内读者 compaction / loop 输出钳制 /
+assembly 的 `context_status` 一并改，仓外无读者。
+
+## 2026-12-02 — ContextProjector 的尾巴契约写进协议
+
+投影末尾连续的 `role: system` 段就是本步尾巴（计划、回复规则等每步重渲的状态），且只能是尾巴：缓存规划不在它上面
+放断点，model client 的方言层会搬动它（Anthropic 线上变成历史之后带标签的 user 消息，所以内容必须是 `str`）。
+不属于尾巴的内容不得以 system 消息留在末尾。projector 是可替换扩展点（`ep.PROJECTOR` / `NX_BIND__`），这条规则
+此前只写在实现类里，替换实现的人读不到。`conversation_end`（[[projector]]）的 docstring 指回这里。签名不变。
 
 ## 2026-09-03（批 2a.5）— `ToolExecutor.model_tools()`
 

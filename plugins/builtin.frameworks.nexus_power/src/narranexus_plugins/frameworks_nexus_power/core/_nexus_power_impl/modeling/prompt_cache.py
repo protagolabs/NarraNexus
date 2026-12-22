@@ -17,6 +17,9 @@ from __future__ import annotations
 
 from typing import Any
 
+from narranexus_plugins.frameworks_nexus_power.core._nexus_power_impl.modeling.projector import (
+    conversation_end,
+)
 from narranexus_plugins.frameworks_nexus_power.core.contracts.events import Usage
 from narranexus_plugins.frameworks_nexus_power.core.contracts.model import (
     CachePlan,
@@ -45,8 +48,11 @@ def plan_cache(
     Strategy (Anthropic budget: ``profile.max_breakpoints``): one marker
     at the last system message (prompt + tools prefix), one at the last
     message before this step's dynamic tail (conversation history
-    prefix). ``prefix_auto`` / ``none`` dialects return an empty plan —
-    their caching (if any) rides on deterministic ordering alone.
+    prefix). The tail is the trailing run of system messages the projector
+    re-renders every step; a marker on it would cache bytes that change
+    and leave the history uncovered. ``prefix_auto`` / ``none`` dialects
+    return an empty plan — their caching (if any) rides on deterministic
+    ordering alone.
     """
     if profile.cache_style != "breakpoints" or not messages:
         return CachePlan()
@@ -59,14 +65,15 @@ def plan_cache(
             break
     if last_system >= 0:
         indices.append(last_system)
-    if len(messages) - 1 > last_system:
-        indices.append(len(messages) - 1)
+    history_end = conversation_end(messages) - 1
+    if history_end > last_system:
+        indices.append(history_end)
     return CachePlan(breakpoint_indices=tuple(indices[: profile.max_breakpoints]))
 
 
 def cache_hit_metrics(total: Usage) -> dict[str, Any]:
     """Cache economics from real usage (consumed by cost transparency)."""
-    denominator = total.input_tokens + total.cache_read_tokens
+    denominator = total.context_tokens
     hit_rate = (total.cache_read_tokens / denominator) if denominator else 0.0
     return {
         "cache_read_tokens": total.cache_read_tokens,

@@ -1,8 +1,81 @@
 ---
 code_file: src/narranexus/platform/agent_framework/llm/failure.py
-last_verified: 2026-10-29
+last_verified: 2026-12-07
 stub: false
 ---
+
+## 2026-12-07 — 共用边界提成模块常量（PR #467 review I1 / m2）
+
+12-06 那两条边界原先在两个正则里各写一遍（严格版显式 `[A-Za-z0-9_]`、共享版靠 `re.ASCII` 下的 `\w`），「一致」只靠注释。
+#464 正是只改了共享版、漏了严格版，才多出 #467 这一轮。现在两条规则是模块级常量 `_NOT_COMMA_GROUPED`、
+`_NOT_HYPHEN_JOINED_BEFORE`、`_NOT_HYPHEN_JOINED_AFTER`（字符类 `_ASCII_WORD_CHAR`），两个正则引用同一份源文本，新增边界规则
+天然同时进两边。严格版改写成 `re.VERBOSE`，一行一个 lookaround 带注释；全局 flag 不变（`IGNORECASE`，**不加 `re.ASCII`**——
+首尾的 `(?<![\w.])` / `(?![\w.])` 故意是 Unicode，紧挨中文的 401 不算状态码）。共享版里常量只进第一个分支；`http_` /
+`status_` 分支前一个字符是 `_`，两条后顾在那里本来就不可能命中，所以放不放进去行为都一样（变异核实过）——放在第一分支是为了
+读起来不误导。
+
+字符类写成 `(?-i:[A-Za-z0-9_])`：严格版是 IGNORECASE 且非 ASCII，裸 `[A-Za-z]` 会经大小写折叠吃进 U+017F（ſ）和 U+212A（K），
+让 `ſ-401` 在严格版不算、共享版算。局部 `-i` 只作用于这个类，`(?!\s*tokens?\b)` 仍要 IGNORECASE（`403 Tokens`）。Python 接受
+后顾里的局部 flag，宽度仍固定。
+
+行为：与上一版逐条对照两张测试表加 2 万条随机串（数字 / 连字符 / 逗号 / 点 / 下划线 / 字母 / 中文 / 两个折叠字符），结论只在
+含这两个折叠字符的串上变化，且都是严格版由 False 变 True、与共享版对齐。
+
+锁：`test_llm_failure.py` 的 `test_both_matchers_agree_across_a_non_ascii_hyphen_neighbour`（中文词与两个折叠字符隔着连字符，
+两个谓词都中）；熔断器 / Job 两侧的同一批中文连字符文本分别在 `test_agent_circuit_breaker.py` 的 `_COMMA_AND_HYPHEN_CASES` 与
+`test_job_auth_recovery.py` 的 `test_is_auth_failure_keeps_a_401_across_a_cjk_hyphen`。
+
+## 2026-12-06 — 逗号分组尾巴与连字符 id 都不算状态码（两套匹配器共用这两条边界）
+
+`_CREDENTIAL_STATUS_PATTERN`（`is_credential_error` / `is_auth_like_error` 的 401/403）补了两条边界：不是逗号分组数字的尾巴
+（`prompt is 12,401 characters long` 原先算 401——owner 收到凭据提醒，熔断器 AUTH 一步连 3 次就暂停 agent、让 owner 换一把
+好 key），也不和 ASCII 单词用连字符相连（`req-401-9f`、`+1-401-555-0100`；连字符两侧的类写成显式 `[A-Za-z0-9_]`，因为严格版不带 `re.ASCII`，用 `\w` 会让「中文词-401」也不算，与共享谓词分歧）。`mentions_http_status` 补了同一条连字符边界：数字前不是
+「ASCII 单词字符 + `-`」，数字后不是「`-` + ASCII 单词字符」（`trace-503-7`、`order-429-refund`、`HTTP-429`、`status-401`
+不算）。依据：锁文件里的 openai / anthropic SDK、litellm、httpx、aiohttp、google-genai、Claude / codex CLI 以及平台自己的
+`HTTP {status} from the provider` / `http_{status}`，没有一处把状态码用连字符贴在单词上；带空格的 `Error code: 503 - {...}`、
+`429 - Too Many Requests`、悬空的 `503-` 仍算，连字符另一侧是中文时（`re.ASCII`）共享谓词仍算边界。
+
+于是两套匹配器在逗号与连字符上一致（含中文词隔着连字符的情形：`请求失败-401`、`401-未授权`、`错误码-403` 两边都算状态码，熔断器与 Job 都判 AUTH）；其余差异保持原样且是有意的（严格版用于控制流）：严格版不认句末 `HTTP 401.`、复数
+`401s`、`http_401` / `status_401`、紧挨中文的 401，数字后跟 "token(s)" 也不算。生产文本里这些形态不会单独出现在 turn 的
+错误里（见 [[circuit_breaker.py]] 同日条目）。
+
+`_http_status_pattern` 的缓存改为有界（`maxsize=16`）：调用方只传三组固定码——(429, 502, 503, 504)、(401,)、(403,)。
+
+锁：`test_llm_failure.py` 的 `_REAL_STATUS_RENDERINGS` 正例表（401/403 三个谓词都中，429/502/503/504 共享谓词中）与
+`_NOT_A_STATUS` 反例表、`test_a_status_next_to_a_spaced_or_dangling_hyphen_still_counts`、
+`test_the_pattern_cache_is_bounded`（`maxsize <= 16`）；中文连字符用例见 12-07 条目。
+
+## 2026-12-03 — `mentions_http_status` 与 AND 组里的 `HttpStatus`
+
+新增公开谓词 `mentions_http_status(text, *codes)`，回答「这段文本是否把某个码当 HTTP 状态说出来」。
+数字前不能贴着 ASCII 单词字符（字母、数字、下划线）或点、也不能是逗号分组数字的尾巴；数字后（允许一个复数 s）不能贴着
+ASCII 单词字符、也不能是小数——所以端口 50443、`1504 tokens`、时间戳、`claude-...-20240429`、`req-a4290f`、`1.429`、
+`12,503` 都不算；`Error code: 429`、`'503 Service Unavailable'`、`status_code=504`、句末 `HTTP 503.`、复数 `503s`、
+平台自己拼的 `http_502` / `status_503`、紧挨中文的「返回503」算（`re.ASCII`：中文字符算边界）。
+
+AND 组（`Marker` 元组）里的状态码改为 `HttpStatus(code)` 部件，由公开的 `marker_hit` 统一匹配：字符串部件仍是子串，
+`HttpStatus` 部件走 `mentions_http_status`。本文件 `_INVALID_CREDENTIALS_MARKERS` 的五个 `("403", 词)` 组、
+[[response_processor.py]] `_AUTH_FAILURE_AND_GROUPS` 的三个 `("401", 词)` 组都换成了这种写法；组里的词和命中后的
+reason / 类别不变。原因：端口或 id 里带 401/403 的 400 报文会落进这些宽组被判成凭据失效——端口同时含 504 等时（`... :50401/v1 ...
+invalid parameter`）原先被 TRANSIENT 先截住，熔断器修复后才露出；`:54031`、Lark 错误码 `1000040351` 这类在 dev 上就已误判。
+现在它们落 BUSINESS / 不算 self-serviceable。`"402 payment"` 保持字面短语：
+它要求 402 后面紧跟 " payment"，URL 里的端口后面跟的是 `/` 或引号，构不成它。
+
+其他消费方：[[circuit_breaker.py]] 的 TRANSIENT 码（429/502/503/504）、[[job_trigger.py]] `_is_auth_failure` 的 401。
+`_CREDENTIAL_STATUS_PATTERN`（`is_credential_error` 的 401/403）仍是另一套边界，本次不动。相对本谓词它：数字后紧跟 `.`
+不算（`HTTP 401.` 不中）、复数 `401s` 不算、不认 `http_401` / `status_401`、数字后跟 "token(s)" 不算（`401 token invalid`
+不中）、不排除逗号分组尾巴（`12,401` 中）、不带 `re.ASCII`（紧挨中文的 401 不中）。
+锁：`test_llm_failure.py` 的 `test_a_rendered_status_code_is_mentioned` /
+`test_digits_inside_a_longer_number_or_identifier_are_not_a_status` / `test_status_groups_need_a_whole_status_code`。
+
+## 2026-12-02 — `is_out_of_credit_message`：out-of-credit 措辞的唯一出口
+
+把 `_FREE_TIER_BUDGET_MARKERS` + `_INSUFFICIENT_BALANCE_MARKERS` 作为一个谓词公开（不带 error type，只看文本）。nexus_power 的
+step 分类器用它判断「这个 429 是钱花完了，不是限流」，从而不重试——之前它自己抄了一份 8 条的副本并已漂移（网关 `ExceededBudget`
+429 被重试）。标记集合与判定口径不变，只是多一个入口；任何要决定「重不重试」的层都该问这里，而不是再抄一份。
+同批再加两样纯新增：`AMBIGUOUS_OUT_OF_CREDIT_MARKERS`（「exceeded your current quota」——OpenAI 的余额耗尽原句，Gemini 的每分钟
+限流也用它开头；仍是 `_INSUFFICIENT_BALANCE_MARKERS` 的一员，值不变）和 `is_out_of_credit_message(..., ignore=...)`，让决定重试的
+调用方在有其它「瞬时」证据时把这一句放到一边。本模块自己的判定（`classify_self_serviceable` 及其所有调用方）不变。
 
 ### 2026-10-29（管线审查 I-3）
 

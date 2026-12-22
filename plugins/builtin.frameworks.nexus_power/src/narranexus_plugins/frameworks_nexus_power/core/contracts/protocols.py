@@ -49,22 +49,13 @@ class ModelClient(Protocol):
     Default implementation wraps the repo-wide litellm entry point; a
     bypass client is written only when passthrough measurably fails for
     a dialect. Stream failures raise raw exceptions — classification is
-    ``ErrorClassifier``'s job (separation of concerns).
+    ``ErrorClassifier``'s job (separation of concerns). No pricing: the
+    loop reports usage and the platform prices it with its own table.
     """
 
     profile: ProviderProfile
 
     def stream_step(self, request: ModelRequest) -> AsyncIterator[ModelEvent]: ...
-
-    def estimate_cost_usd(self, usage: Usage, model: str) -> float | None:
-        """Turn cost in USD, or None when the model's price is unknown.
-
-        The claude CLI reports its own cost; a self-driven loop must
-        price its own tokens, or every NexusPower turn shows $0 on the
-        cost surface. Implementations should use a maintained price
-        source rather than a hand-kept table.
-        """
-        ...
 
 
 @runtime_checkable
@@ -193,8 +184,12 @@ class ErrorClassifier(Protocol):
 
 @runtime_checkable
 class RetryPolicy(Protocol):
-    """Step-level retry seam. v1: NoRetry (an error ends the turn; the
-    platform-side helper fallback still applies)."""
+    """Step-level retry seam: may the loop replay a step that failed with
+    a retryable error? Production binds ``StepRetry`` (bounded attempts
+    per step, waiting before each replay); ``NoRetry`` ends the turn on
+    the first error. A cancel during the wait still returns True: the loop,
+    which owns cancellation, then ends the turn as interrupted (False would
+    make it report the user's Stop as a failed step)."""
 
     async def should_retry(self, error: LoopError, attempt: int) -> bool: ...
 
@@ -233,7 +228,11 @@ class LedgerView(Protocol):
 
     def total_usage(self) -> Usage: ...
 
-    def last_input_tokens(self) -> int: ...
+    def last_context_tokens(self) -> int:
+        """The last step's whole prompt (``Usage.context_tokens``: cached
+        share included) — what compaction and the output clamp size
+        against the window."""
+        ...
 
 
 @runtime_checkable
@@ -257,6 +256,15 @@ class CompactionPolicy(Protocol):
 class ContextProjector(Protocol):
     """Ledger → this step's messages. v1 passes the materialized input
     through and honours compaction entries; the full projector (per-
-    provider dialects, pruning pipeline) is a later implementation swap."""
+    provider dialects, pruning pipeline) is a later implementation swap.
+
+    Tail contract: the trailing run of ``role: system`` messages of a
+    projection is the per-step tail (re-rendered state such as the plan
+    and the reply rule), and nothing else. Cache planning keeps its
+    breakpoint off it, and the model client's dialect layer relocates it
+    (on the Anthropic wire it becomes a tagged user message after the
+    history, so its content must be a ``str``). Content that is not the
+    tail must therefore not be left at the end as a system message.
+    """
 
     def project(self, ledger: LedgerView, profile: ProviderProfile) -> list[ProviderMessage]: ...

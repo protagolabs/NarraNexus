@@ -1,7 +1,14 @@
 ---
 code_file: src/narranexus/platform/utils/db/sqlite_proxy_server.py
 stub: false
+last_verified: 2026-12-07
 ---
+
+## 2026-12-07 — `main()` 起手 `setup_stderr_logging()`
+
+本进程不调 `setup_logging`，原来一直用 loguru 的默认 handler（`diagnose=True`）；各端点出错走 `logger.exception`，栈帧里有
+SQL 参数和行数据（用户内容）。现在换成同样的 stderr 输出、只关 diagnose（见 `utils/logging/_setup.py.md` 同日条目）；
+`run.sh` 与桌面版都经 `main()` 启动（旧 `xyz_agent_context` 路径的 shim 也调它），两种运行方式一致。
 
 # sqlite_proxy_server.py
 

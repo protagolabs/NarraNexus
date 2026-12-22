@@ -297,3 +297,27 @@ def test_every_out_of_credit_reason_resumes_only_on_an_edge():
     )
 
     assert OUT_OF_CREDIT_REASONS <= _EDGE_ONLY_RESUME_REASONS
+
+
+@pytest.mark.parametrize("error_message", [
+    "Error code: 403 - permission denied for this key",
+    "http_403: forbidden",
+    "403 Forbidden: invalid token",
+])
+def test_a_403_status_with_credential_words_is_invalid_credentials(error_message):
+    assert (
+        classify_self_serviceable("unknown", error_message)
+        == SELF_SERVICEABLE_REASON_INVALID_CREDENTIALS
+    )
+
+
+@pytest.mark.parametrize("error_message", [
+    "Client error '400 Bad Request' for url 'http://127.0.0.1:54031/v1' "
+    "permission denied for field tools",
+    "request req-a4031f forbidden by schema",
+])
+def test_403_digits_inside_a_port_or_id_are_not_invalid_credentials(error_message):
+    """A port (54031) or id containing 403 next to "permission denied" /
+    "forbidden" filed a 400 as a rejected key: breaker exempt, job paused,
+    owner told to rotate a key that works."""
+    assert classify_self_serviceable("unknown", error_message) is None

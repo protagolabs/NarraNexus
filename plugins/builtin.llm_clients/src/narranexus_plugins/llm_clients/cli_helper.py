@@ -39,7 +39,7 @@ from typing import AsyncGenerator, Optional, Type
 from loguru import logger
 
 from narranexus.contracts.llm_client import resolve_helper_model
-from pydantic import BaseModel, TypeAdapter
+from pydantic import BaseModel, ValidationError
 
 from narranexus.platform.agent_framework.api_config import (
     ClaudeConfig,
@@ -51,9 +51,13 @@ from narranexus.platform.agent_framework.anthropic_usage import (
 from narranexus.platform.agent_framework.adapters.openai_agents import (
     _ParsedResult,
     _SimpleResult,
-    _extract_json_from_llm_output,
     _last_llm_call_info,
     json_repair_note,
+)
+from narranexus.platform.agent_framework.llm.helper_reply import (
+    log_safe_error,
+    parse_helper_reply,
+    reply_len,
 )
 from narranexus.platform.settings import settings
 from narranexus.platform.utils.cost_tracker import (
@@ -429,28 +433,31 @@ class CliHelperSDK:
         # one-shot path (esp. Haiku) sometimes return prose / schema-divergent
         # JSON on the first try; a single throw there silently dropped the
         # caller's intent (e.g. an Instance-Decision job never got created).
-        adapter = TypeAdapter(output_type)
         attempts = max(1, settings.helper_json_repair_attempts)
         prompt_text = user_input
+        # last_reason goes back to the MODEL in the repair round (full
+        # validation text); log_reason is what we write to logs and raise
+        # with, and carries no reply text.
         last_reason = ""
+        log_reason = ""
         raw_content = ""
         for attempt in range(1, attempts + 1):
             raw_content = await _call_and_record(prompt_text)
-            json_str = _extract_json_from_llm_output(raw_content)
-            if json_str is not None:
-                try:
-                    parsed = adapter.validate_json(json_str)
-                    _last_llm_call_info.set(
-                        {"model": model_name, "structured": "cli_prompt"}
-                    )
-                    return _ParsedResult(parsed, raw_content, None)
-                except Exception as e:
-                    last_reason = f"schema validation failed: {e}"
+            try:
+                parsed = parse_helper_reply(raw_content, output_type)
+            except ValidationError as e:
+                last_reason = f"schema validation failed: {e}"
+                log_reason = f"schema validation failed: {log_safe_error(e)}"
+            except ValueError as e:
+                last_reason = log_reason = str(e)
             else:
-                last_reason = "no JSON object found in the response"
+                _last_llm_call_info.set(
+                    {"model": model_name, "structured": "cli_prompt"}
+                )
+                return _ParsedResult(parsed, raw_content, None)
             logger.warning(
                 f"[CliHelper] {framework}/{model_name} attempt {attempt}/{attempts}: "
-                f"{last_reason}; head={raw_content[:200]!r}"
+                f"{log_reason}; {reply_len(raw_content)}"
             )
             if attempt < attempts:
                 # Each CLI one-shot is a fresh, stateless subprocess (max_turns=1,
@@ -465,9 +472,9 @@ class CliHelperSDK:
                 )
 
         raise ValueError(
-            f"CLI helper did not return schema-valid JSON after {attempts} "
-            f"attempts (framework={framework}, model={model_name}): "
-            f"{last_reason}; last head={raw_content[:200]}"
+            f"CLI helper did not return schema-valid JSON after {attempts}x tries "
+            f"(framework={framework}, model={model_name}): "
+            f"{log_reason}"
         )
 
     @timed("llm.cli_helper.llm_stream", slow_threshold_ms=15000)

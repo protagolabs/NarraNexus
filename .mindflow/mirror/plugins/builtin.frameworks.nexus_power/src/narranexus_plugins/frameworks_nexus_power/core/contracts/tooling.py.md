@@ -1,8 +1,16 @@
 ---
 code_file: plugins/builtin.frameworks.nexus_power/src/narranexus_plugins/frameworks_nexus_power/core/contracts/tooling.py
-last_verified: 2026-09-24
+last_verified: 2026-12-02
 stub: false
 ---
+
+## 2026-12-02 — 失败结果也给模型看 content
+
+`as_text()` 一条规则、不分工具：成功 = content（字节不变）；失败 = `ERROR: <error>` 一行，有 content 时换行接上
+content（非字符串照旧转紧凑 JSON），没有 content 就只有这一行。之前失败只给 error，bash 非零退出时模型只看到
+`ERROR: exit code 1`，编译错误、失败的测试输出全丢了。error 行放最前：第一行就能认出是失败（UI 预览按开头截断，
+也落在这一行）；content 自己的结尾（诊断通常在那）留在最后。把输出写进 error 字符串、不设 content 的生产方
+（MCP `isError`）只显示一次，不会重复。
 
 ## 2026-09-24 浏览器视觉输入
 

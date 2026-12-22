@@ -128,7 +128,6 @@ Thumbs.db
 /.codex
 /.gemini/
 /.cursor/
-/.evermemos/
 
 # ── Tauri build artifacts ────────────────────────────────────────────────
 tauri/src-tauri/target/

@@ -110,7 +110,7 @@ def test_usage_accumulates_across_steps():
     ledger.record_model_event(_done(200, 20))
     total = ledger.total_usage()
     assert (total.input_tokens, total.output_tokens) == (300, 30)
-    assert ledger.last_input_tokens() == 200
+    assert ledger.last_context_tokens() == 200
 
     done = ledger.close_turn(EndReason.NO_MORE_ACTIONS, model="m1")
     assert done.type == TYPE_TURN_DONE
@@ -281,3 +281,112 @@ def test_thinking_folds_into_the_assistant_message_and_discard_drops_it():
     ledger.record_model_event(ModelEvent(kind="text_delta", payload={"text": "fresh"}))
     ledger.record_model_event(ModelEvent(kind="done", payload={"stop_reason": "stop"}))
     assert "reasoning_content" not in ledger.provider_messages()[-1]
+
+
+def test_a_step_after_a_text_only_message_folds_into_it():
+    """Back-to-back steps (the loop's continuation of cut text) fold into
+    one assistant message: text appended, reasoning joined in order with a
+    blank line between the steps, the continuing step's calls attached.
+    Roles keep alternating."""
+    ledger = TurnLedger("t1")
+    ledger.record_model_event(ModelEvent(kind="thinking_delta", payload={"text": "think one. "}))
+    ledger.record_model_event(_text("the first half"))
+    ledger.record_model_event(_done())
+    ledger.record_model_event(ModelEvent(kind="thinking_delta", payload={"text": "think two."}))
+    ledger.record_model_event(_text(" and the rest"))
+    ledger.record_model_event(_tool_use("c1", "bash"))
+    ledger.record_model_event(_done())
+
+    (message,) = ledger.provider_messages()
+    assert message["content"] == "the first half and the rest"
+    assert message["reasoning_content"] == "think one. \n\nthink two."
+    assert [c["id"] for c in message["tool_calls"]] == ["c1"]
+
+
+def test_discarding_a_continuation_step_keeps_the_fragment():
+    """A continuation attempt that broke mid-stream is discarded before it
+    folds; the fragment it was continuing stays as it was."""
+    ledger = TurnLedger("t1")
+    ledger.record_model_event(_text("the first half"))
+    ledger.record_model_event(_done())
+    ledger.record_model_event(_text(" broken attempt"))
+    ledger.discard_step()
+    ledger.record_model_event(_text(" and the rest"))
+    ledger.record_model_event(_done())
+
+    assert [m["content"] for m in ledger.provider_messages()] == ["the first half and the rest"]
+
+
+def test_discard_step_hands_back_the_broken_steps_text_and_cot():
+    """What the loop needs to resume a broken stream; the step itself is
+    gone exactly as before (no message, no open call)."""
+    ledger = TurnLedger("t1")
+    ledger.record_model_event(ModelEvent(kind="thinking_delta", payload={"text": "plan "}))
+    ledger.record_model_event(_text("Hello "))
+    ledger.record_model_event(_text("wor"))
+    ledger.record_model_event(_tool_use("c1", "bash"))
+
+    assert ledger.discard_step() == ("Hello wor", "plan ")
+    assert ledger.provider_messages() == []
+    assert not ledger.open_tool_calls()
+    assert ledger.discard_step() == ("", "")
+
+
+def test_a_kept_fragment_and_its_continuation_fold_into_one_message():
+    """The fragment commits as a text-only message with its CoT and none
+    of the broken attempt's calls; the resumed step folds into it."""
+    ledger = TurnLedger("t1")
+    ledger.record_model_event(ModelEvent(kind="thinking_delta", payload={"text": "plan A"}))
+    ledger.record_model_event(_text("Hello wor"))
+    ledger.record_model_event(_tool_use("c1", "bash"))
+    ledger.keep_fragment(*ledger.discard_step())
+    assert ledger.provider_messages() == [
+        {"role": "assistant", "content": "Hello wor", "reasoning_content": "plan A"}
+    ]
+
+    ledger.record_model_event(ModelEvent(kind="thinking_delta", payload={"text": "plan B"}))
+    ledger.record_model_event(_text("ld."))
+    ledger.record_model_event(_tool_use("c2", "bash"))
+    ledger.record_model_event(_done())
+    (message,) = ledger.provider_messages()
+    assert message["content"] == "Hello world."
+    assert message["reasoning_content"] == "plan A\n\nplan B"
+    assert [c["id"] for c in message["tool_calls"]] == ["c2"]
+    assert [c.id for c in ledger.open_tool_calls()] == ["c2"]
+
+
+@pytest.mark.parametrize("open_step", [
+    [_text("still streaming")],
+    [_tool_use("c1", "bash")],
+], ids=["text", "call"])
+def test_keep_fragment_refuses_an_open_step(open_step):
+    """Precondition, not convention: called with a step still open, the
+    fragment would carry that step's call without a result (or its text
+    twice). It must directly follow discard_step()."""
+    ledger = TurnLedger("t1")
+    for event in open_step:
+        ledger.record_model_event(event)
+    with pytest.raises(AssertionError, match="directly follow discard_step"):
+        ledger.keep_fragment("Hello wor", "")
+
+
+def test_keep_fragment_refuses_blank_text():
+    """A blank fragment would fold nothing and leave its CoT buffered for
+    the next step."""
+    ledger = TurnLedger("t1")
+    with pytest.raises(AssertionError, match="directly follow discard_step"):
+        ledger.keep_fragment(" \n", "orphan CoT")
+
+
+def test_a_message_with_tool_calls_is_never_extended():
+    """Its results belong right after it; a later step never folds into it
+    (even with the results still outstanding)."""
+    ledger = TurnLedger("t1")
+    ledger.record_model_event(_tool_use("c1", "bash"))
+    ledger.record_model_event(_done())
+    ledger.record_model_event(_text("done"))
+    ledger.record_model_event(_done())
+
+    messages = ledger.provider_messages()
+    assert len(messages) == 2 and messages[1]["content"] == "done"
+    assert "tool_calls" not in messages[1]

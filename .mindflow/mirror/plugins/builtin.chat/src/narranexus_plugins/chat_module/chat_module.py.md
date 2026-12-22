@@ -1,7 +1,14 @@
 ---
 code_file: plugins/builtin.chat/src/narranexus_plugins/chat_module/chat_module.py
-last_verified: 2026-09-10
+last_verified: 2026-12-02
 ---
+
+## 2026-12-02 — stale long-term-memory comment removed
+
+The comment above the long-term load in `gather` still described a separate
+"Relevant Memory" prompt section fed by an external memory service. That
+section no longer exists; the comment is gone. No behavior change: long-term
+history is always read from the ChatModule DB store.
 
 ## 2026-09-10 — no-reply markers are a cross-repo contract
 
@@ -466,7 +473,7 @@ ChatModule 解决两个核心问题：让 Agent 在对话中访问过去的交�
 
 ## 设计决策
 
-**双轨记忆的优先级**：EverMemOS 语义记忆（`ctx_data.extra_data["evermemos_memories"]`）优先于 DB 事件记忆。如果 EverMemOS 没有数据（新 Narrative、EverMemOS 不可用），则 fallback 到直接从 `EventMemoryModule` 读取历史。EverMemOS 路径不依赖 `EventMemoryModule`，是更高质量的语义压缩记忆。
+**长期记忆只有一个来源**：`gather` 始终通过 `self.event_memory_module`（`EventMemoryRepository`）从 DB 读取当前 Narrative 的对话历史，没有外部记忆服务，也没有 `ctx_data.extra_data` 缓存的优先路径。
 
 **短期记忆移除了时间窗口限制**（2026-02-09 优化）：早期版本限制 30 分钟内的跨 Narrative 消息，但这导致非活跃用户的短期记忆总是空。改为直接取最近 15 条（`SHORT_TERM_MAX_MESSAGES = 15`），不论时间。
 

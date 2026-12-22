@@ -1,8 +1,24 @@
 ---
 code_file: src/narranexus/platform/agent_runtime/response_processor.py
-last_verified: 2026-09-11
+last_verified: 2026-12-06
 stub: false
 ---
+
+## 2026-12-06 — 删掉永远走不到的 `(HttpStatus(401), "unauthorized")` 组
+
+`"unauthorized"` 本身就在 `_AUTH_FAILURE_PHRASES` 里，短语先返回 True，与它配对 401 的组不可能决定任何结果，删除。剩下两组
+`(HttpStatus(401), "authentication")` / `(HttpStatus(401), "invalid")` 的词单独不是认证失败，401 才有意义。401 走
+[[failure.py]] 的 `mentions_http_status`，连字符 id（`req-401-9f ... invalid schema`）不再被判登录失效。锁：
+`test_response_processor_auth_failure.py` 的 `test_no_401_group_is_shadowed_by_a_bare_phrase`、
+`test_a_hyphen_joined_401_id_is_not_an_auth_failure`。
+
+## 2026-12-03 — `_AUTH_FAILURE_AND_GROUPS` 的 401 必须是独立状态码
+
+三组 `("401", 词)` 改为 `(HttpStatus(401), 词)`，由 [[failure.py]] 的 `marker_hit` 匹配：词照旧是子串，401 走
+`mentions_http_status`。原来 401 是数字子串，端口 50401 加上一个 400 的 "invalid parameter" 就被判成登录失效
+（turn 致命、跳过兜底、提示重新登录；熔断器判 AUTH，3 次后暂停）。熔断器 TRANSIENT 改按整数状态码后，这类报文
+不再先停在 TRANSIENT，这条宽组就露出来了，所以同批收紧。真实 401 形态（`Error code: 401 - {... Invalid API key}`、
+`401 Unauthorized`、httpx / aiohttp / litellm 文本、`http_401`）判定不变。
 
 ## 2026-09-09 — `ErrorMessage.self_serviceable` 出线
 
