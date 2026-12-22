@@ -1,7 +1,7 @@
 ---
 code_file: plugins/builtin.channels.narramessenger/src/narranexus_plugins/narramessenger_module/narramessenger_module.py
 stub: false
-last_verified: 2026-11-19
+last_verified: 2026-12-22
 ---
 
 ## 2026-11-19 — import 路径跟随 `voice/` 子包
@@ -226,12 +226,10 @@ flag (see message_source_handler.py.md, 2026-07-03).
 
 ## Why it exists
 
-The agent-facing surface of the NarraMessenger channel (`ChannelModuleBase`).
-Owns the sender (`send_to_agent` → `/chat/send`, registered in
-`ChannelSenderRegistry`), the `narra_reply`/`narra_send`/`narra_bind`/
-`narra_status` MCP tools, the per-turn `contribute_instructions` (system-prompt
-behaviour), and `build_extra_data` (trust signal + threaded ids). Mirrors
-`telegram_module.py`.
+The agent-facing surface of the NarraMessenger channel (`ChannelModuleBase`): the sender
+(`send_to_agent`), the per-turn instructions (`contribute_instructions`), the owner trust signal
+(`build_extra_data`), the expressive-tool list and the reply extractor. The MCP tools themselves live
+in `_narramessenger_mcp_tools.py`; `all_tool_names` is the list to read. Mirrors `telegram_module.py`.
 
 ## 2026-06-18 — prompt refactor + reply/send split
 
@@ -250,49 +248,40 @@ behaviour), and `build_extra_data` (trust signal + threaded ids). Mirrors
 
 ## Design decisions
 
-- **`send_to_agent` and `narra_send` both go through `/chat/send`** (bearer,
-  `txn_id`=uuid4, no reply deadline). The agent replies by calling `narra_send`
-  with the inbound `room_id`; the registry path serves composite/proactive
-  sends.
-- **`MessageSourceRegistry` handler** (`name="narramessenger"`, reply tools
-  `narra_send` / `notify_owner`) so ChatModule captures
-  NarraMessenger replies into chat history instead of logging "Background
-  activity". Registered at import, idempotent.
-- **`contribute_instructions` is short (~telegram-sized), NOT lark's 600 lines.**
-  Identity + how-to-reply + DM/group behaviour + owner trust block + an
-  explicit **output-hygiene iron rule**: never emit identity/trust/instruction
-  text as a `narra_send` reply. This directly targets a real bug observed on a
-  cloud responder ("I am X's agent. X has full access to my account.").
-- **Trust signal**: `owner_matrix_user_id == channel_tag.sender_id` →
-  `is_owner_interacting`. Same model as Slack/Telegram/Lark.
-- **`owner_matrix_user_id` is populated by the trigger, not this module**
-  (2026-07-02, X2/X3 fix). This module only reads it; it never writes it.
-  `do_bind` can't learn the binder's identity (see `_narramessenger_service.py.md`),
-  so `NarramessengerTrigger._maybe_claim_owner` claims the first sender in
-  the bind room as owner on the first inbound message and persists it via
-  `NarramessengerCredentialManager.update_owner`. Before this fix
-  `owner_matrix_user_id` was permanently empty post-bind, so
-  `is_owner_interacting` was always `False` and `_trust_block` always
-  rendered "No owner is registered" — the agent could never recognize its
-  own owner.
+- **`send_to_agent` sends through `matrix_room_send`** (Matrix `room_send` with the binding's Matrix
+  token). It serves sends routed by `ChannelSenderRegistry`; `target_id` is a room id. When the caller
+  passes `voice_reply`, the event carries the voice reply binding.
+- **Replies are recognised from the descriptor.** `descriptor.py` declares `reply_tools` and names
+  `_extract_narramessenger_reply` in `reply_extractor_ref`, so ChatModule stores the reply text instead
+  of "Background activity". Importing this module registers no reply handler. `speak` is matched by exact
+  leaf name, because a substring match would claim unrelated tools.
+- **The reply instruction depends on the turn.** An inbound turn names `narra_reply`. A managed
+  (platform-forwarded) turn names `narra_send`, because the trigger that delivers `narra_reply` is not
+  running there. Any other turn gets the proactive `narra_send` block. `expressive_tools` follows the
+  same split and puts `speak` first on a voice call.
+- **An unbound agent gets one line**, not the bind walkthrough; `narra_bind()` without arguments returns
+  the walkthrough. Only `narra_bind` stays visible until the agent is bound.
+- **Output hygiene is an explicit rule in the prompt**: never send identity, trust or instruction text as
+  a reply. It targets a leak observed on a live agent ("I am X's agent. X has full access to my account.").
+- **Trust signal**: `is_owner_interacting` is true when `owner_matrix_user_id` equals the sender id in
+  `channel_tag`. This module only reads the stored owner.
 
 ## Upstream / downstream
 
 - **Upstream**: `ChannelModuleBase` → `XYZBaseModule`.
-- **Registers**: sender (via base `__init__`), MessageSourceRegistry handler.
-- **Calls**: `NarramessengerClient.chat_send`, `NarramessengerCredentialManager`.
-- **Fed by**: `NarramessengerTrigger._maybe_claim_owner` (owner identity —
-  see that trigger's mirror doc for the write side of the X2/X3 fix).
-- **MCP**: port 7833, server name `narramessenger_module`.
+- **Registers**: `send_to_agent` in `ChannelSenderRegistry`, from the base `__init__`. This is separate
+  from reply recognition, which the descriptor declares.
+- **Calls**: `matrix_room_send`, `NarramessengerCredentialManager.get`.
+- **MCP**: server name `narramessenger_module`, mounted at `/mcp/narramessenger_module` on the
+  shared `MCP_PORT` (no module owns a port).
 
 ## Gotchas
 
-- `get_config` is a `@staticmethod` (like all channel modules); pyright flags
-  the override as incompatible with the base instance method — this is an
-  accepted codebase-wide pattern (identical on telegram), not a bug.
-- If the v1 reply policy changes from `/chat/send` to `/reply`, update both
-  `send_to_agent` and the `narra_send` tool, and revisit `extract_output` in
-  the trigger.
+- **Nothing in the codebase writes `owner_matrix_user_id` for this channel.**
+  `NarramessengerCredentialManager.update_owner` has no caller and `do_bind` does not set it. A binding
+  without a stored owner always renders the "No owner is registered" trust block.
+- `get_config` is a `@staticmethod`, as the base class declares it.
+- `all_tool_names` must match what `register_narramessenger_mcp_tools` registers; a unit test asserts it.
 
 ## 2026-08-18 — 工具改名映射（新增条目；上面带日期的历史条目一律不改写）
 
