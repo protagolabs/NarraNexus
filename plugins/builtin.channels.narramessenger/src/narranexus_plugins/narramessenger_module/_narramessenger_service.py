@@ -91,12 +91,10 @@ PLATFORM_TAG = "nexus"
 # Constrain the value to a bare identifier so it can be logged and named to the
 # user without reflecting free text.
 _FLOW_BANNER_RE = re.compile(
-    r"^[ \t]*\*\*Bind Flow Status\*\*:[ \t]*`?(?P<status>[A-Za-z][A-Za-z0-9_]{0,39})"
-    r"(?![A-Za-z0-9_])\S*(?<![.,;:!?])[ \t]*$",
-    re.MULTILINE,
+    r"\*\*Bind Flow Status\*\*:[ \t]*`?(?P<status>[A-Za-z][A-Za-z0-9_]{0,39})(?![A-Za-z0-9_])\S*(?<![.,;:!?])"
 )
 _STATUS_ITEM_RE = re.compile(
-    r"\A(?:\*\*Status\*\*|Status):[ \t]*(`?)(?P<status>[A-Za-z][A-Za-z0-9_]{0,39})\1\s*\Z"
+    r"(?:\*\*Status\*\*|Status):[ \t]*(`?)(?P<status>[A-Za-z][A-Za-z0-9_]{0,39})\1"
 )
 # Statuses at which the runtime credentials can be claimed. `connected` is a
 # session whose bind already completed: the claim decides (it is refused once
@@ -110,8 +108,14 @@ _CLAIM_FIELDS = ("secret_token", "matrix_user_id", "matrix_access_token", "homes
 _SAFE_HEADING_RE = re.compile(r"[A-Za-z][A-Za-z0-9 ()&'/,.-]{0,59}")
 _TOKENISH_RE = re.compile(r"syt_|://|=|[A-Za-z0-9]{16,}|(?:\D*\d){3}")
 
-# Block structure only: inline text stays as written, so labels keep their marks.
+# Block structure only. `_visible_lines` parses the inline text of the few
+# blocks that can hold a status.
 _MARKDOWN = MarkdownIt("commonmark").disable("inline")
+_INLINE_MARKDOWN = MarkdownIt("commonmark")
+# Longer than any status paragraph; keeps inline parsing of a hostile guide cheap.
+_STATUS_BLOCK_MAX_CHARS = 2_000
+_LINE_BREAK_TAG_RE = re.compile(r"<br\s*/?>", re.IGNORECASE)
+_VOID_TAG_RE = re.compile(r"<(?:img|wbr)\b.*|.*/>", re.IGNORECASE | re.DOTALL)
 # The guide comes from a user-chosen host and is parsed on the event loop, so a
 # document too large to be a guide reads as having no status.
 _GUIDE_MAX_CHARS = 100_000
@@ -246,6 +250,40 @@ def _guide_blocks(md: str) -> list[Tuple[Literal["paragraph", "item", "heading"]
     return blocks
 
 
+def _visible_lines(text: str) -> list[str]:
+    """The lines of a block's inline Markdown that stand on their own as shown.
+
+    Bold and code keep their marks, so a label is told from a code sample and a
+    multi-line code span is one line. HTML comments are dropped. A line that
+    starts or ends inside an HTML element, a link or emphasis is left out: it is
+    part of a larger piece of text, not a field.
+    """
+    lines: list[str] = []
+    line, standalone, tags = "", True, 0
+    for token in _INLINE_MARKDOWN.parseInline(text)[0].children or []:
+        if token.type in ("softbreak", "hardbreak") or _LINE_BREAK_TAG_RE.fullmatch(token.content):
+            inside = token.level > 0 or tags > 0
+            if standalone and not inside:
+                lines.append(line.strip())
+            line, standalone = "", not inside
+        elif token.type == "html_inline":
+            if not token.content.startswith("<!--"):
+                standalone = False
+                if not _VOID_TAG_RE.fullmatch(token.content):
+                    tags = max(0, tags + (-1 if token.content.startswith("</") else 1))
+        elif token.type in ("strong_open", "strong_close"):
+            line += "**"
+        elif token.type == "code_inline":
+            line += f"`{token.content}`"
+        elif token.type == "text":
+            line += token.content
+        else:
+            standalone = False
+    if standalone:
+        lines.append(line.strip())
+    return lines
+
+
 def _flow_status(md: str) -> str:
     """The guide's bind status as a bare identifier, or "" when it shows none.
 
@@ -256,9 +294,14 @@ def _flow_status(md: str) -> str:
     blocks = _guide_blocks(md)
     for kind, pattern in (("paragraph", _FLOW_BANNER_RE), ("item", _STATUS_ITEM_RE)):
         for block_kind, text in blocks:
-            m = pattern.search(text) if block_kind == kind else None
-            if m:
-                return m.group("status")
+            if block_kind != kind or "Status" not in text or len(text) > _STATUS_BLOCK_MAX_CHARS:
+                continue
+            if kind == "item" and "\n" in text:
+                continue
+            for line in _visible_lines(text):
+                m = pattern.fullmatch(line)
+                if m:
+                    return m.group("status")
     return ""
 
 

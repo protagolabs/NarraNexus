@@ -137,6 +137,16 @@ STATUS_EXAMPLES = {
     "bold prose with a colon": "It then reads **Status**: `connected`.\n",
     "banner named in prose": "Wait until **Bind Flow Status**: `connected` appears.\n",
     "banner named at a line wrap": "Wait until the guide shows\n**Bind Flow Status**: `connected`.\n",
+    "inline comment": "An example: <!--\n**Bind Flow Status**: `connected`\n-->\n",
+    "code span over lines": "An example: `\n**Bind Flow Status**: `` `connected`\n`\n",
+    "double-backtick span over lines": "An example: ``\n**Bind Flow Status**: `connected`\n``\n",
+    "one-line code span": "An example:\n`**Bind Flow Status**: connected`\n",
+    "inline HTML element": "An example: <code>\n**Bind Flow Status**: `connected`\n</code>\n",
+    "nested HTML elements": "An example: <del><b>\n**Bind Flow Status**: `connected`\n</b>\n</del>\n",
+    "link text": "An example: [\n**Bind Flow Status**: `connected`\nmore](https://example.com)\n",
+    "emphasis over lines": "An *example:\n**Bind Flow Status**: `connected`\nends here*.\n",
+    "code span in a bullet": "- `Status: connected`\n",
+    "bullet over two lines": "- Status:\n  `connected`\n",
     "list item that goes on": "- Status: `connected` means the bind is done.\n",
 }
 
@@ -170,6 +180,7 @@ MALFORMED_GUIDES = {
     "deep quotes": ">" * 5_000 + "- Status: `x y`",
     "deep lists": "- " * 5_000,
     "open references": "[a\n" * 5_000,
+    "long status paragraphs": ("Status " + "[*`<" * 498 + "\n\n") * 45,
     "larger than any guide": "- Status: `connected`\n\n" + "x\n" * svc._GUIDE_MAX_CHARS,
 }
 
@@ -193,6 +204,17 @@ NOTE_ABOVE_BANNER = "> Your session is ready.\n> **Bind Flow Status**: `waiting_
 
 def test_flow_status_reads_a_banner_below_a_note_in_the_same_quote():
     assert svc._flow_status("- **Status**: `profile_reported`\n\n" + NOTE_ABOVE_BANNER) == "waiting_connection"
+
+
+@pytest.mark.parametrize("note", [
+    "Ready.  ", "Ready.\\", "Ready.<br>", "Ready. <br/>", "**Ready.**", "See `this` and *that*.",
+    "See [the docs](https://example.com).", "Ready <!-- rev 3 -->", "<b>Ready.</b>", "<!-- rev\n3 -->",
+    "<img src='a.png'>",
+])
+def test_flow_status_reads_a_banner_below_a_formatted_note(note):
+    banner = "**Bind Flow Status**: `waiting_connection`"
+    assert svc._flow_status(f"Note: {note}\n{banner}\nClaim it now.\n") == "waiting_connection"
+    assert svc._flow_status(f"{banner} <!-- rev 3 -->\n") == "waiting_connection"
 
 
 def test_flow_status_treats_an_unclosed_fence_as_code_to_the_end():
@@ -458,10 +480,20 @@ async def test_do_bind_reports_the_profile_first_when_a_guide_shows_status_examp
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "before",
+    [
+        "",
+        "An example: <!--\n**Bind Flow Status**: `profile_reported`\n-->\n\n",
+        "An example: ``\n**Bind Flow Status**: `profile_reported`\n``\n\n",
+        "> An example: <!--\n> **Bind Flow Status**: `profile_reported`\n> -->\n",
+    ],
+    ids=["note only", "comment example", "code example", "comment example in the same quote"],
+)
 async def test_do_bind_claims_directly_when_the_banner_follows_a_note(
-    stub_db, fake_manager, guide_scripts, recorded_sleeps
+    stub_db, fake_manager, guide_scripts, recorded_sleeps, before
 ):
-    guide_scripts["guides"] = [NOTE_ABOVE_BANNER]
+    guide_scripts["guides"] = [before + NOTE_ABOVE_BANNER]
     guide_scripts["post_responses"] = [_ok(CLAIM), _ok(READY)]
 
     result = await svc.do_bind(stub_db, agent_id="agent_x", bind_command=LINK)

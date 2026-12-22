@@ -23,11 +23,14 @@ HTML blocks are other token types, so an example never counts however lists, quo
 Nested bullets, ordered steps and later paragraphs of a bullet explain or illustrate and are left out.
 `_flow_status` takes the `Bind Flow Status` banner first, then a `**Status**:` / `Status:` bullet; the
 banner's line and the whole bullet must hold nothing after the value, so a sentence about a status never counts.
-The banner may start any line of its paragraph, because Markdown joins it with a note written right above it. An example read as
+The banner may start any line of its paragraph, because Markdown joins it with a note written right above it.
+`_visible_lines` decides what a line is from the inline tokens, not the raw text: comments are dropped, a code
+span is one piece, and a line inside an HTML element, a link or emphasis is not a field. An example read as
 `connected` would skip report-profile and spend the claim on a session that is not ready.
-`_guide_shape` takes its headings from the same blocks. Inline parsing is off (labels are matched with
-their marks), and a document over `_GUIDE_MAX_CHARS` reads as having no status, because the host is
-user-chosen and parsing runs on the event loop. markdown-it-py is declared in the root
+`_guide_shape` takes its headings from the same blocks. The block pass skips inline parsing; only
+blocks that mention a status and fit `_STATUS_BLOCK_MAX_CHARS` get it, and a document over
+`_GUIDE_MAX_CHARS` reads as having no status, because the host is user-chosen and parsing runs on the
+event loop. markdown-it-py is declared in the root
 `pyproject.toml` next to the other channel libraries.
 
 A connected session skips profile submission and must still claim and persist credentials before success.
